@@ -1,0 +1,165 @@
+import { describe, test, expect } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import {
+  buildConsumerExpr,
+  monthBuckets,
+  MetricsService,
+  M_INPUT,
+  M_OUTPUT,
+  M_COUNT,
+} from '../src/lib/metrics/metricsService'
+
+const fx = (name: string) => JSON.parse(readFileSync(join(__dirname, 'fixtures', name), 'utf8'))
+
+describe('metricsService 纯函数', () => {
+  test('buildConsumerExpr 生成 increase + by 分组', () => {
+    expect(buildConsumerExpr('route_upstream_model_consumer_metric_input_token', 'agent-x', '30d')).toBe(
+      'sum(increase(route_upstream_model_consumer_metric_input_token{ai_consumer="agent-x"}[30d]))',
+    )
+    expect(buildConsumerExpr('m', 'agent-x', '7d', 'ai_model')).toBe(
+      'sum by (ai_model) (increase(m{ai_consumer="agent-x"}[7d]))',
+    )
+  })
+
+  test('monthBuckets 按自然月求和', () => {
+    const out = monthBuckets([
+      { ts: '2026-09-30T00:00:00Z', value: 5 },
+      { ts: '2026-10-01T00:00:00Z', value: 2 },
+      { ts: '2026-10-15T00:00:00Z', value: 3 },
+    ])
+    expect(out).toEqual([
+      { month: '2026-09', total: 5 },
+      { month: '2026-10', total: 5 },
+    ])
+  })
+})
+
+/** 按 promql 中出现的指标名回放对应 fixture 的假 prom。 */
+function fakeProm(byMetric: Record<string, unknown>) {
+  const calls: string[] = []
+  return {
+    calls,
+    query: async (promql: string) => {
+      calls.push(promql)
+      for (const [metric, data] of Object.entries(byMetric)) {
+        if (promql.includes(metric)) return data
+      }
+      return { resultType: 'vector', result: [] }
+    },
+    queryRange: async (promql: string) => {
+      calls.push(promql)
+      for (const [metric, data] of Object.entries(byMetric)) {
+        if (promql.includes(metric)) return data
+      }
+      return { resultType: 'matrix', result: [] }
+    },
+  }
+}
+
+const scalar = (v: string) => ({ resultType: 'vector', result: [{ metric: {}, value: [1790812800, v] }] })
+
+describe('MetricsService', () => {
+  test('consumerSummary 解析 5 指标标量并计算均值', async () => {
+    const prom = fakeProm({
+      [M_INPUT]: scalar('100'),
+      [M_OUTPUT]: scalar('50'),
+      [M_COUNT]: scalar('10'),
+      route_upstream_model_consumer_metric_llm_service_duration: scalar('2000'),
+      route_upstream_model_consumer_metric_llm_first_token_duration: scalar('500'),
+    })
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, applications: {} as any })
+    const s = await svc.consumerSummary('agent-x', '30d')
+    expect(s).toEqual({ inputToken: 100, outputToken: 50, requests: 10, avgFirstTokenMs: 50, avgServiceMs: 200 })
+  })
+
+  test('consumerSummary 请求数为 0 时均值为 null', async () => {
+    const prom = fakeProm({ [M_COUNT]: scalar('0') })
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, applications: {} as any })
+    const s = await svc.consumerSummary('agent-x', '30d')
+    expect(s.avgServiceMs).toBeNull()
+    expect(s.avgFirstTokenMs).toBeNull()
+  })
+
+  test('consumerByModel 合并 input/output 按 ai_model', async () => {
+    const prom = fakeProm({
+      [M_INPUT]: fx('prom-by-model.json').data,
+      [M_OUTPUT]: { resultType: 'vector', result: [{ metric: { ai_model: 'gpt-4' }, value: [1790812800, '30'] }] },
+    })
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, applications: {} as any })
+    const rows = await svc.consumerByModel('agent-x', '30d')
+    expect(rows).toEqual([
+      { model: 'gpt-4', input: 100, output: 30 },
+      { model: 'gpt-3.5', input: 40, output: 0 },
+    ])
+  })
+
+  test('consumerTimeseries 合并 input/output 序列并输出 ISO ts', async () => {
+    const prom = fakeProm({
+      [M_INPUT]: fx('prom-matrix.json').data,
+      [M_OUTPUT]: { resultType: 'matrix', result: [{ metric: {}, values: [[1790812800, '3']] }] },
+    })
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, applications: {} as any })
+    const rows = await svc.consumerTimeseries('agent-x', 'day', '1790726400', '1790812800')
+    expect(rows).toEqual([
+      { ts: '2026-09-30T00:00:00.000Z', input: 5, output: 0 },
+      { ts: '2026-10-01T00:00:00.000Z', input: 7, output: 3 },
+    ])
+    // 自然月视图 = timeseries(day) 后 monthBuckets
+    expect(monthBuckets(rows.map((r) => ({ ts: r.ts, value: r.input })))).toEqual([
+      { month: '2026-09', total: 5 },
+      { month: '2026-10', total: 7 },
+    ])
+  })
+
+  test('overviewTopN 应用层合并 input+output 并取前 N 降序', async () => {
+    const prom = fakeProm({
+      [M_INPUT]: fx('prom-by-consumer.json').data,
+      [M_OUTPUT]: {
+        resultType: 'vector',
+        result: [
+          { metric: { ai_consumer: 'agent-a' }, value: [1790812800, '10'] },
+          { metric: { ai_consumer: 'agent-b' }, value: [1790812800, '80'] },
+        ],
+      },
+    })
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, applications: {} as any })
+    const top = await svc.overviewTopN('30d', 1)
+    // agent-a: 100+10=110, agent-b: 50+80=130 → top1 = agent-b
+    expect(top).toEqual([{ consumerName: 'agent-b', total: 130 }])
+  })
+
+  test('overviewByBusinessSystem 经 consumers→applications 聚合', async () => {
+    const prom = fakeProm({
+      [M_INPUT]: fx('prom-by-consumer.json').data,
+      [M_OUTPUT]: { resultType: 'vector', result: [] },
+    })
+    const consumers = {
+      getByConsumerName: (name: string) =>
+        name === 'agent-a' ? { application_id: 1 } : name === 'agent-b' ? { application_id: 2 } : undefined,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any
+    const applications = {
+      getById: (id: number) =>
+        id === 1 ? { business_system: 'CRM' } : id === 2 ? { business_system: 'CRM' } : undefined,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any
+    const svc = new MetricsService({ prom: prom as any, consumers, applications })
+    const rows = await svc.overviewByBusinessSystem('30d')
+    // agent-a(100)+agent-b(50) 都属 CRM → 150
+    expect(rows).toEqual([{ businessSystem: 'CRM', total: 150 }])
+  })
+
+  test('overviewByBusinessSystem 未知 consumer 归入 未知', async () => {
+    const prom = fakeProm({ [M_INPUT]: fx('prom-by-consumer.json').data })
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const svc = new MetricsService({ prom: prom as any, consumers: { getByConsumerName: () => undefined } as any, applications: {} as any })
+    const rows = await svc.overviewByBusinessSystem('30d')
+    expect(rows).toEqual([{ businessSystem: '未知', total: 150 }])
+  })
+})

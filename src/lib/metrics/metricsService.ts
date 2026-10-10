@@ -1,0 +1,212 @@
+/**
+ * Token 用量统计服务：基于 Higress ai-statistics 暴露的 Prometheus counter，
+ * 按消费者聚合 input/output token、请求数、时延，并支持按模型、时间序列、
+ * TopN、按业务系统的多维视图。指标名见 Ruling#13。
+ */
+import type { PromData } from './prometheusClient'
+
+/** ai-statistics 指标前缀（counter，均用 increase(...[window])）。 */
+const PREFIX = 'route_upstream_model_consumer_metric_'
+export const M_INPUT = `${PREFIX}input_token`
+export const M_OUTPUT = `${PREFIX}output_token`
+export const M_SERVICE = `${PREFIX}llm_service_duration` // 累计服务耗时(ms)
+export const M_COUNT = `${PREFIX}llm_duration_count` // 请求数
+export const M_FIRST = `${PREFIX}llm_first_token_duration` // 累计首 token 耗时(ms)
+
+export type Granularity = 'hour' | 'day' | 'week' | 'month'
+
+/** 每个粒度对应的 query_range step 与 increase 窗口（对齐，避免桶间重叠/漏计）。 */
+const STEP: Record<Granularity, string> = { hour: '1h', day: '1d', week: '7d', month: '30d' }
+
+export interface UsageSummary {
+  inputToken: number
+  outputToken: number
+  requests: number
+  avgFirstTokenMs: number | null
+  avgServiceMs: number | null
+}
+
+/** Prometheus 端口（PrometheusClient 结构化满足）。 */
+export interface PromPort {
+  query(promql: string, time?: string): Promise<PromData>
+  queryRange(promql: string, start: string, end: string, step: string): Promise<PromData>
+}
+
+/** 仓储端口：把 ai_consumer 映射到业务系统所需的最小读能力。 */
+export interface ConsumersPort {
+  getByConsumerName(name: string): { application_id: number } | undefined
+}
+export interface ApplicationsPort {
+  getById(id: number): { business_system: string } | undefined
+}
+
+export interface MetricsServiceDeps {
+  prom: PromPort
+  consumers: ConsumersPort
+  applications: ApplicationsPort
+}
+
+/**
+ * 生成单消费者聚合表达式：
+ * 无分组 → `sum(increase(metric{ai_consumer="name"}[window]))`；
+ * 有分组 → `sum by (label) (increase(metric{ai_consumer="name"}[window]))`。
+ */
+export function buildConsumerExpr(
+  metric: string,
+  consumerName: string,
+  window: string,
+  groupBy?: 'ai_model' | 'ai_route',
+): string {
+  const inc = `increase(${metric}{ai_consumer="${consumerName}"}[${window}])`
+  return groupBy ? `sum by (${groupBy}) (${inc})` : `sum(${inc})`
+}
+
+/** 全体消费者聚合表达式（overview 用，不按 ai_consumer 过滤）。 */
+function buildOverviewExpr(metric: string, window: string, by: string): string {
+  return `sum by (${by}) (increase(${metric}[${window}]))`
+}
+
+/** 纯函数：按 UTC 自然月分组求和，输出按月份升序。 */
+export function monthBuckets(daily: { ts: string; value: number }[]): { month: string; total: number }[] {
+  const map = new Map<string, number>()
+  for (const d of daily) {
+    const dt = new Date(d.ts)
+    const month = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`
+    map.set(month, (map.get(month) ?? 0) + d.value)
+  }
+  return [...map.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .map(([month, total]) => ({ month, total }))
+}
+
+/** 取 vector 首元素的标量值；空结果/非法值 → 0。 */
+function firstScalar(data: PromData): number {
+  const s = data?.result?.[0]
+  return toNum(s?.value?.[1])
+}
+
+/** 把 vector 结果按指定 label 展开为 {key, value} 列表。 */
+function vectorPairs(data: PromData, label: string): { key: string; value: number }[] {
+  return (data?.result ?? []).map((s) => ({ key: s.metric?.[label] ?? '', value: toNum(s.value?.[1]) }))
+}
+
+/** 把 matrix 首序列展开为 ISO ts → value 映射。 */
+function matrixToTsMap(data: PromData): Map<string, number> {
+  const m = new Map<string, number>()
+  for (const [ts, val] of data?.result?.[0]?.values ?? []) {
+    m.set(new Date(Number(ts) * 1000).toISOString(), toNum(val))
+  }
+  return m
+}
+
+function toNum(v: unknown): number {
+  const n = Number(v)
+  return Number.isFinite(n) ? n : 0
+}
+
+export class MetricsService {
+  constructor(private deps: MetricsServiceDeps) {}
+
+  /** 单消费者用量概要：5 个指标各发一次即时查询，均值分母为请求数（0 → null）。 */
+  async consumerSummary(name: string, window: string): Promise<UsageSummary> {
+    const [inputToken, outputToken, requests, service, first] = await Promise.all([
+      this.scalar(M_INPUT, name, window),
+      this.scalar(M_OUTPUT, name, window),
+      this.scalar(M_COUNT, name, window),
+      this.scalar(M_SERVICE, name, window),
+      this.scalar(M_FIRST, name, window),
+    ])
+    return {
+      inputToken,
+      outputToken,
+      requests,
+      avgFirstTokenMs: requests > 0 ? first / requests : null,
+      avgServiceMs: requests > 0 ? service / requests : null,
+    }
+  }
+
+  /** 单消费者按模型拆分 input/output（应用层按 ai_model 合并两次查询）。 */
+  async consumerByModel(name: string, window: string): Promise<{ model: string; input: number; output: number }[]> {
+    const [inData, outData] = await Promise.all([
+      this.deps.prom.query(buildConsumerExpr(M_INPUT, name, window, 'ai_model')),
+      this.deps.prom.query(buildConsumerExpr(M_OUTPUT, name, window, 'ai_model')),
+    ])
+    const map = new Map<string, { model: string; input: number; output: number }>()
+    for (const { key, value } of vectorPairs(inData, 'ai_model')) {
+      map.set(key, { model: key, input: value, output: 0 })
+    }
+    for (const { key, value } of vectorPairs(outData, 'ai_model')) {
+      const row = map.get(key)
+      if (row) row.output += value
+      else map.set(key, { model: key, input: 0, output: value })
+    }
+    return [...map.values()]
+  }
+
+  /** 单消费者时间序列（input/output 按时间戳合并，ts 输出 ISO）。自然月视图 = 本方法('day') 后 monthBuckets。 */
+  async consumerTimeseries(
+    name: string,
+    g: Granularity,
+    start: string,
+    end: string,
+  ): Promise<{ ts: string; input: number; output: number }[]> {
+    const step = STEP[g]
+    const [inData, outData] = await Promise.all([
+      this.deps.prom.queryRange(buildConsumerExpr(M_INPUT, name, step), start, end, step),
+      this.deps.prom.queryRange(buildConsumerExpr(M_OUTPUT, name, step), start, end, step),
+    ])
+    const inMap = matrixToTsMap(inData)
+    const outMap = matrixToTsMap(outData)
+    const tsSet = new Set<string>([...inMap.keys(), ...outMap.keys()])
+    return [...tsSet]
+      .sort()
+      .map((ts) => ({ ts, input: inMap.get(ts) ?? 0, output: outMap.get(ts) ?? 0 }))
+  }
+
+  /** 全体消费者 Token 总量 TopN（input+output 应用层合并后降序取前 n）。 */
+  async overviewTopN(window: string, n: number): Promise<{ consumerName: string; total: number }[]> {
+    const totals = await this.totalsByConsumer(window)
+    return [...totals.entries()]
+      .map(([consumerName, total]) => ({ consumerName, total }))
+      .sort((a, b) => b.total - a.total)
+      .slice(0, n)
+  }
+
+  /** 按业务系统聚合 Token 总量：ai_consumer → consumers.repo → applications.business_system。 */
+  async overviewByBusinessSystem(window: string): Promise<{ businessSystem: string; total: number }[]> {
+    const totals = await this.totalsByConsumer(window)
+    const byBiz = new Map<string, number>()
+    for (const [consumerName, total] of totals) {
+      const biz = this.businessSystemOf(consumerName)
+      byBiz.set(biz, (byBiz.get(biz) ?? 0) + total)
+    }
+    return [...byBiz.entries()]
+      .map(([businessSystem, total]) => ({ businessSystem, total }))
+      .sort((a, b) => b.total - a.total)
+  }
+
+  private async scalar(metric: string, name: string, window: string): Promise<number> {
+    return firstScalar(await this.deps.prom.query(buildConsumerExpr(metric, name, window)))
+  }
+
+  /** 查 input/output 两次全体消费者聚合，应用层按 ai_consumer 合并为总量。 */
+  private async totalsByConsumer(window: string): Promise<Map<string, number>> {
+    const [inData, outData] = await Promise.all([
+      this.deps.prom.query(buildOverviewExpr(M_INPUT, window, 'ai_consumer')),
+      this.deps.prom.query(buildOverviewExpr(M_OUTPUT, window, 'ai_consumer')),
+    ])
+    const totals = new Map<string, number>()
+    for (const data of [inData, outData]) {
+      for (const { key, value } of vectorPairs(data, 'ai_consumer')) {
+        totals.set(key, (totals.get(key) ?? 0) + value)
+      }
+    }
+    return totals
+  }
+
+  private businessSystemOf(consumerName: string): string {
+    const consumer = this.deps.consumers.getByConsumerName(consumerName)
+    const app = consumer ? this.deps.applications.getById(consumer.application_id) : undefined
+    return app?.business_system ?? '未知'
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "status": "success",
+  "data": {
+    "resultType": "vector",
+    "result": [
+      { "metric": { "ai_consumer": "agent-a" }, "value": [1790812800, "100"] },
+      { "metric": { "ai_consumer": "agent-b" }, "value": [1790812800, "50"] }
+    ]
+  }
+}

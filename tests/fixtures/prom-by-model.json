@@ -1,0 +1,10 @@
+{
+  "status": "success",
+  "data": {
+    "resultType": "vector",
+    "result": [
+      { "metric": { "ai_model": "gpt-4" }, "value": [1790812800, "100"] },
+      { "metric": { "ai_model": "gpt-3.5" }, "value": [1790812800, "40"] }
+    ]
+  }
+}
