@@ -1,0 +1,14 @@
+{
+  "success": true,
+  "message": "",
+  "data": {
+    "name": "agent-x-1",
+    "credentials": [
+      {
+        "type": "key-auth",
+        "source": "BEARER",
+        "values": ["sk-replayed-secret"]
+      }
+    ]
+  }
+}

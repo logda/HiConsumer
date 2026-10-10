@@ -1,0 +1,21 @@
+{
+  "success": true,
+  "message": "",
+  "total": 2,
+  "pageNum": 1,
+  "pageSize": 10,
+  "data": [
+    {
+      "name": "agent-x-1",
+      "credentials": [
+        { "type": "key-auth", "source": "BEARER", "values": ["sk-a"] }
+      ]
+    },
+    {
+      "name": "agent-x-2",
+      "credentials": [
+        { "type": "key-auth", "source": "BEARER", "values": ["sk-b"] }
+      ]
+    }
+  ]
+}

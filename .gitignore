@@ -1,5 +1,5 @@
 # Higress 开源 fork 本身是独立 git 仓库，不纳入本项目版本控制
-higress/
+/higress/
 
 # 依赖与构建产物
 node_modules/
