@@ -1,4 +1,5 @@
 import { SignJWT, jwtVerify } from 'jose'
+import { createHash, timingSafeEqual } from 'node:crypto'
 
 export interface LoginConfig {
   adminUsername: string
@@ -14,12 +15,22 @@ function encode(secret: string): Uint8Array {
   return new TextEncoder().encode(secret)
 }
 
+/** 定长哈希后做恒定时间比较，避免凭据比较的时序侧信道（timingSafeEqual 要求等长）。 */
+function safeEqual(a: string, b: string): boolean {
+  const ha = createHash('sha256').update(a).digest()
+  const hb = createHash('sha256').update(b).digest()
+  return timingSafeEqual(ha, hb)
+}
+
 /**
  * 管理员登录：账号密码匹配则签发 HS256 JWT（sub=username，12h 过期），否则返回 null。
  * 单一管理员，凭据来自配置（Secret 注入）。
  */
 export async function login(username: string, password: string, cfg: LoginConfig): Promise<string | null> {
-  if (username !== cfg.adminUsername || password !== cfg.adminPassword) return null
+  // 两项比较均先执行再合并，避免短路造成的时序差异
+  const okUser = safeEqual(username, cfg.adminUsername)
+  const okPass = safeEqual(password, cfg.adminPassword)
+  if (!okUser || !okPass) return null
   return new SignJWT({})
     .setProtectedHeader({ alg: 'HS256' })
     .setSubject(username)

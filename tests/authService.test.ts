@@ -1,4 +1,5 @@
 import { describe, test, expect } from 'vitest'
+import { SignJWT } from 'jose'
 import { login, verifyToken } from '../src/lib/services/authService'
 import { requireAdmin } from '../src/lib/auth/guard'
 
@@ -17,6 +18,16 @@ describe('authService', () => {
   test('用错误 secret 验证 → null', async () => {
     const t = await login('a', 'b', cfg)
     expect(await verifyToken(t!, 'other-secret')).toBeNull()
+  })
+
+  test('已过期令牌 → null', async () => {
+    const expired = await new SignJWT({})
+      .setProtectedHeader({ alg: 'HS256' })
+      .setSubject('a')
+      .setIssuedAt(Math.floor(Date.now() / 1000) - 7200)
+      .setExpirationTime(Math.floor(Date.now() / 1000) - 3600)
+      .sign(new TextEncoder().encode('s'))
+    expect(await verifyToken(expired, 's')).toBeNull()
   })
 })
 
