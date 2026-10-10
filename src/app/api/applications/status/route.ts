@@ -5,6 +5,9 @@
 import { NextResponse } from 'next/server'
 import { getDeps } from '../../../../lib/deps'
 
+// 依赖运行时 DB/config，禁止构建期静态预渲染。
+export const dynamic = 'force-dynamic'
+
 export async function GET(request: Request): Promise<Response> {
   const deps = getDeps()
   const code = new URL(request.url).searchParams.get('code')?.trim() ?? ''

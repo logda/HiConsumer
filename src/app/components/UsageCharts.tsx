@@ -1,0 +1,104 @@
+'use client'
+
+import {
+  ResponsiveContainer,
+  LineChart,
+  Line,
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend,
+} from 'recharts'
+import { bucketByMonth, type UsageSummary, type ByModel, type TsPoint } from './usage'
+
+// 纯逻辑与类型集中在 usage.ts（可单测）；此处再导出类型，供页面按原路径引用。
+export { bucketByMonth }
+export type { UsageSummary, ByModel, TsPoint }
+
+const shortTs = (ts: string) => ts.slice(5, 16).replace('T', ' ')
+
+export function SummaryStats({ s }: { s: UsageSummary }) {
+  return (
+    <div className="grid-3">
+      <div className="stat">
+        <div className="label">输入 Token</div>
+        <div className="value">{s.inputToken.toLocaleString()}</div>
+      </div>
+      <div className="stat">
+        <div className="label">输出 Token</div>
+        <div className="value">{s.outputToken.toLocaleString()}</div>
+      </div>
+      <div className="stat">
+        <div className="label">请求数</div>
+        <div className="value">{s.requests.toLocaleString()}</div>
+      </div>
+      <div className="stat">
+        <div className="label">平均首 Token (ms)</div>
+        <div className="value">{s.avgFirstTokenMs === null ? '—' : Math.round(s.avgFirstTokenMs)}</div>
+      </div>
+      <div className="stat">
+        <div className="label">平均服务耗时 (ms)</div>
+        <div className="value">{s.avgServiceMs === null ? '—' : Math.round(s.avgServiceMs)}</div>
+      </div>
+    </div>
+  )
+}
+
+export function TrendChart({ data }: { data: TsPoint[] }) {
+  const rows = data.map((d) => ({ ...d, label: shortTs(d.ts) }))
+  return (
+    <div className="chart-box">
+      <ResponsiveContainer>
+        <LineChart data={rows} margin={{ top: 8, right: 16, bottom: 8, left: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#eef0f3" />
+          <XAxis dataKey="label" fontSize={11} />
+          <YAxis fontSize={11} />
+          <Tooltip />
+          <Legend />
+          <Line type="monotone" dataKey="input" name="输入 Token" stroke="#2f6df6" dot={false} />
+          <Line type="monotone" dataKey="output" name="输出 Token" stroke="#16a34a" dot={false} />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  )
+}
+
+export function MonthChart({ data }: { data: TsPoint[] }) {
+  const rows = bucketByMonth(data)
+  return (
+    <div className="chart-box">
+      <ResponsiveContainer>
+        <BarChart data={rows} margin={{ top: 8, right: 16, bottom: 8, left: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#eef0f3" />
+          <XAxis dataKey="month" fontSize={11} />
+          <YAxis fontSize={11} />
+          <Tooltip />
+          <Legend />
+          <Bar dataKey="input" name="输入 Token" stackId="a" fill="#2f6df6" />
+          <Bar dataKey="output" name="输出 Token" stackId="a" fill="#16a34a" />
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
+  )
+}
+
+export function ByModelChart({ data }: { data: ByModel[] }) {
+  return (
+    <div className="chart-box">
+      <ResponsiveContainer>
+        <BarChart data={data} margin={{ top: 8, right: 16, bottom: 8, left: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#eef0f3" />
+          <XAxis dataKey="model" fontSize={11} />
+          <YAxis fontSize={11} />
+          <Tooltip />
+          <Legend />
+          <Bar dataKey="input" name="输入 Token" stackId="a" fill="#7c3aed" />
+          <Bar dataKey="output" name="输出 Token" stackId="a" fill="#d97706" />
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
+  )
+}

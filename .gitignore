@@ -8,8 +8,11 @@ dist/
 build/
 
 # 本地数据与环境
+/data/
 *.sqlite
 *.sqlite3
+*.sqlite-wal
+*.sqlite-shm
 *.db
 .env
 .env.local

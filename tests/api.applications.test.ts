@@ -2,6 +2,7 @@ import { describe, test, expect, beforeEach } from 'vitest'
 import { getDeps, resetDeps } from '../src/lib/deps'
 import { POST } from '../src/app/api/applications/route'
 import { GET } from '../src/app/api/applications/status/route'
+import { GET as listPublicModels } from '../src/app/api/models/route'
 
 // route 内部惰性调 getDeps()→loadConfig()，故须在调用前备齐必需 env；用内存库隔离。
 process.env.SQLITE_PATH = ':memory:'
@@ -100,5 +101,21 @@ describe('GET /api/applications/status', () => {
 
   test('缺 code→400', async () => {
     expect((await get(null)).status).toBe(400)
+  })
+})
+
+describe('GET /api/models (公开只读, Ruling#17)', () => {
+  test('免登可访问; 仅暴露 enabled 项的 {model_key, display_name}', async () => {
+    const deps = getDeps()
+    // 追加一个禁用项，验证公开端点不泄露禁用模型
+    deps.modelCatalog.upsert({ model_key: 'gpt-4o', display_name: 'GPT-4o', enabled: 0, sort_order: 2 }, deps.clock())
+    const res = await listPublicModels()
+    expect(res.status).toBe(200)
+    const { models } = await res.json()
+    expect(models).toEqual([{ model_key: 'qwen-turbo', display_name: 'Qwen Turbo' }])
+    // 不含后管字段，也不含禁用项
+    expect(JSON.stringify(models)).not.toContain('gpt-4o')
+    expect(models[0]).not.toHaveProperty('enabled')
+    expect(models[0]).not.toHaveProperty('sort_order')
   })
 })
