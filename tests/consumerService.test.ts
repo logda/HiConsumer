@@ -1,0 +1,132 @@
+import { describe, test, expect } from 'vitest'
+import { openDb } from '../src/lib/db'
+import { ConsumersRepo } from '../src/lib/db/consumers.repo'
+import { AuditRepo } from '../src/lib/db/audit.repo'
+import {
+  ConsumerService,
+  generateConsumerName,
+  generateCredential,
+  maskCredential,
+} from '../src/lib/services/consumerService'
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const app: any = { id: 7, business_system: '订单助手', validity_type: 'short', valid_to: '2026-10-20' }
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mk(consoleStub: any) {
+  const db = openDb(':memory:')
+  return {
+    svc: new ConsumerService({
+      consumers: new ConsumersRepo(db),
+      audit: new AuditRepo(db),
+      console: consoleStub,
+      clock: () => '2026-10-10T00:00:00.000Z',
+      tz: 'Asia/Shanghai',
+    }),
+    db,
+  }
+}
+
+describe('ConsumerService', () => {
+  test('命名确定性 + credential 格式 + 掩码', () => {
+    expect(generateConsumerName(7, '订单助手')).toBe(generateConsumerName(7, '订单助手'))
+    expect(generateCredential()).toMatch(/^sk-[A-Za-z0-9]{32}$/)
+    expect(maskCredential('sk-abcdefghijklmnopqrstuvwx1234')).toBe('sk-****1234')
+  })
+
+  test('issue 成功: 建 consumer + 落库 active + 返回明文一次', async () => {
+    const calls: string[] = []
+    const { svc, db } = mk({
+      createConsumer: async () => {
+        calls.push('create')
+      },
+      deleteConsumer: async () => {
+        calls.push('delete')
+      },
+    })
+    const r = await svc.issue(app)
+    expect(r.credential).toMatch(/^sk-/)
+    expect(calls).toEqual(['create'])
+    expect(new ConsumersRepo(db).getByApplicationId(7)!.status).toBe('active')
+  })
+
+  test('issue create 失败: 不落 consumer 行, 抛错', async () => {
+    const { svc, db } = mk({
+      createConsumer: async () => {
+        throw new Error('boom')
+      },
+      deleteConsumer: async () => {},
+    })
+    await expect(svc.issue(app)).rejects.toThrow('boom')
+    expect(new ConsumersRepo(db).getByApplicationId(7)).toBeUndefined()
+  })
+
+  test('issue 遇 409: 先 delete 再 create', async () => {
+    const { ConsumerConflictError } = await import('../src/lib/higress/consoleClient')
+    let n = 0
+    const calls: string[] = []
+    const { svc } = mk({
+      createConsumer: async () => {
+        calls.push('create')
+        if (n++ === 0) throw new ConsumerConflictError('x')
+      },
+      deleteConsumer: async () => {
+        calls.push('delete')
+      },
+    })
+    await svc.issue(app)
+    expect(calls).toEqual(['create', 'delete', 'create'])
+  })
+
+  test('issue 对同 application 重复发放直接抛错', async () => {
+    const { svc, db } = mk({ createConsumer: async () => {}, deleteConsumer: async () => {} })
+    await svc.issue(app)
+    await expect(svc.issue(app)).rejects.toThrow()
+    expect(new ConsumersRepo(db).listAll()).toHaveLength(1)
+  })
+
+  test('renew 只改 expires_at 不调 console', async () => {
+    let del = 0
+    const { svc, db } = mk({
+      createConsumer: async () => {},
+      deleteConsumer: async () => {
+        del++
+      },
+    })
+    await svc.issue(app)
+    const id = new ConsumersRepo(db).getByApplicationId(7)!.id
+    svc.renew(id, '2026-12-01T00:00:00.000Z', 'admin')
+    expect(del).toBe(0)
+    expect(new ConsumersRepo(db).getById(id)!.expires_at).toBe('2026-12-01T00:00:00.000Z')
+  })
+
+  test('expire 遇 404 也置 expired', async () => {
+    const { svc, db } = mk({ createConsumer: async () => {}, deleteConsumer: async () => {} })
+    await svc.issue(app)
+    const c = new ConsumersRepo(db).getByApplicationId(7)!
+    await svc.expire(c, 'system-reaper')
+    expect(new ConsumersRepo(db).getById(c.id)!.status).toBe('expired')
+  })
+
+  test('revoke 成功置 revoked + 审计', async () => {
+    const { svc, db } = mk({ createConsumer: async () => {}, deleteConsumer: async () => {} })
+    await svc.issue(app)
+    const c = new ConsumersRepo(db).getByApplicationId(7)!
+    await svc.revoke(c.id, 'admin')
+    expect(new ConsumersRepo(db).getById(c.id)!.status).toBe('revoked')
+    expect(new AuditRepo(db).listFor('consumer', c.id).some((a) => a.action === 'revoke')).toBe(true)
+  })
+
+  test('expire console 失败: 保持 active + 抛错', async () => {
+    const { svc, db } = mk({
+      createConsumer: async () => {},
+      deleteConsumer: async () => {
+        throw new Error('net down')
+      },
+    })
+    await svc.issue(app)
+    const c = new ConsumersRepo(db).getByApplicationId(7)!
+    await expect(svc.expire(c, 'system-reaper')).rejects.toThrow('net down')
+    expect(new ConsumersRepo(db).getById(c.id)!.status).toBe('active')
+  })
+})
