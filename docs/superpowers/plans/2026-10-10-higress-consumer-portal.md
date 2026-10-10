@@ -35,6 +35,33 @@
 
 ---
 
+### Task 0: Spike — 本地 Higress 契约校准 + fixture + e2e 冒烟骨架
+
+> 目的：在写任何客户端代码前，用一套真实 Higress 把 spec 第 10 节的三条假设验证掉，并把真实请求/响应固化成 fixture 喂给后续 mock，避免按错误假设返工。此任务产出物是 Task 6 / Task 11 的输入。
+
+**Files:**
+- Create: `docs/local-higress.md`（本地起 Higress + mock LLM 的确切步骤/命令）
+- Create: `scripts/mock-llm.mjs`（极简 OpenAI 兼容上游，返回带 `usage.prompt_tokens/completion_tokens` 的假响应）
+- Create: `tests/fixtures/console-create-consumer.json`, `console-get-consumer.json`, `console-list-consumers.json`, `console-delete-consumer.json`, `prom-query.json`, `prom-query-range.json`
+- Create: `tests/e2e/higress.smoke.ts`（受 `RUN_E2E=true` gate，默认 skip）
+
+**Interfaces:**
+- Produces:
+  - 6 个 fixture 文件（真实形状），供 Task 6 的 consoleClient 测试与 Task 11 的 prometheus 测试回放。
+  - **校准结论**（写进 `docs/local-higress.md`）：Console create consumer 的 credential 字段名（`credential` vs `credentials`）、返回体结构、`ai_consumer` 是否等于 consumer_name。
+  - `tests/e2e/higress.smoke.ts`：从 env（`E2E_CONSOLE_URL`/`E2E_CONSOLE_USER`/`E2E_CONSOLE_PASSWORD`/`E2E_AI_ROUTE_URL`/`E2E_PROMETHEUS_URL`）读地址，`RUN_E2E!=='true'` 时 `describe.skip`。
+
+- [ ] **Step 1: 起本地 Higress** — 用官方 Docker quickstart / all-in-one 起网关 + Console，把确切命令记进 `docs/local-higress.md`。在一条测试 AI 路由上启用 `ai-proxy` + `ai-statistics` + `key-auth`（`global_auth: true`、**无 allow 名单**，即 spec 模式 A），上游指向 Step 2 的 mock LLM。
+- [ ] **Step 2: 起 mock LLM** — 实现 `scripts/mock-llm.mjs`，`POST /v1/chat/completions` 返回 OpenAI 兼容响应且带 `usage`（用于触发 token 指标）。
+- [ ] **Step 3: 探测 Console 并固化 fixture** — 手工/脚本调 `POST`/`GET`/`LIST`/`DELETE /v1/consumers`，把**真实请求体与响应体**存进 `tests/fixtures/console-*.json`；在 `docs/local-higress.md` 记明 credential 字段名与返回结构。
+- [ ] **Step 4: 验证认证链路** — 用 Step 3 建的 credential 打 AI 路由应 200 且下游收到 `X-Mse-Consumer=<name>`；`DELETE` 该 consumer 后再打应 401。结论记入 `docs/local-higress.md`。
+- [ ] **Step 5: 验证指标对齐** — 查 Prometheus `route_upstream_model_consumer_metric_input_token{ai_consumer="<name>"}` 确认 `ai_consumer` == consumer_name；把一条 `query` 与一条 `query_range` 的真实响应存进 `tests/fixtures/prom-*.json`。
+- [ ] **Step 6: 写 e2e 冒烟骨架** — `tests/e2e/higress.smoke.ts`：`RUN_E2E!=='true'` 则 `describe.skip`；否则断言四件事（create→200 认证、delete→401、指标含 ai_consumer、query_range 可解析）对着真实 env 地址跑。
+- [ ] **Step 7: 运行确认 gate 生效** — Run `npx vitest run tests/e2e/higress.smoke.ts`，Expected: SKIP（未设 RUN_E2E）；设 `RUN_E2E=true` 且本地环境在时能 PASS。
+- [ ] **Step 8: Commit** — `git add -A && git commit -m "chore(spike): 本地 Higress 契约校准 + fixtures + e2e 冒烟骨架"`
+
+---
+
 ### Task 1: 项目脚手架 + 配置 + DB schema/迁移
 
 **Files:**
@@ -265,7 +292,7 @@ test('log→listFor 往返, detail 反序列化', () => {
 - Produces:
   - `class HigressConsoleClient { constructor(opts:{baseUrl;username;password;fetchImpl?:typeof fetch}); createConsumer(p:{name;credential}):Promise<void>; getConsumer(name):Promise<unknown|undefined>; listConsumers():Promise<unknown[]>; deleteConsumer(name):Promise<void> }`
   - 所有请求带 `Authorization: Basic base64(user:pass)`；`createConsumer` → `POST {baseUrl}/v1/consumers`；`deleteConsumer` → `DELETE {baseUrl}/v1/consumers/{name}`，**404 视为成功 no-op**；`createConsumer` 遇 **409 冲突抛 `ConsumerConflictError`**（供 Task 8 处理）。
-  - 请求体字段映射集中在一个 `toConsoleConsumerPayload()` 私有函数（**实施第一步先对 Higress Console Swagger 校准字段名**，spec 第 10 节假设）。
+  - 请求体字段映射集中在一个 `toConsoleConsumerPayload()` 私有函数，**字段名以 Task 0 的校准结论为准**（`credential` vs `credentials`）；测试假 fetch **回放 `tests/fixtures/console-*.json`**（真实形状），而非手写臆测的响应。
 
 - [ ] **Step 1: 写失败测试** `tests/consoleClient.test.ts`（注入假 fetch）
 
@@ -509,7 +536,7 @@ test('in-flight 锁: 并发第二次调用返回0', async () => {
 
 **Interfaces:**
 - Produces:
-  - `class PrometheusClient { constructor(opts:{baseUrl;fetchImpl?:typeof fetch}); query(promql:string, time?:string):Promise<any>; queryRange(promql:string, start:string, end:string, step:string):Promise<any> }` → `GET {baseUrl}/api/v1/query[_range]`。
+  - `class PrometheusClient { constructor(opts:{baseUrl;fetchImpl?:typeof fetch}); query(promql:string, time?:string):Promise<any>; queryRange(promql:string, start:string, end:string, step:string):Promise<any> }` → `GET {baseUrl}/api/v1/query[_range]`。测试假 fetch **回放 Task 0 抓取的 `tests/fixtures/prom-*.json`**（真实响应形状）。
   - `type Granularity='hour'|'day'|'week'|'month'`
   - `buildConsumerExpr(metric:string, consumerName:string, window:string, groupBy?:'ai_model'|'ai_route'):string` → 生成 `sum(increase(metric{ai_consumer="name"}[window]))` 或带 `by (...)`。
   - `monthBuckets(daily:{ts:string;value:number}[]):{month:'YYYY-MM';total:number}[]`（**纯函数**，按 UTC 月分组求和）。
@@ -669,7 +696,7 @@ test('登录→token; 带 token 审批 pending→200+credential', async () => {
 ## Self-Review
 
 **1. Spec coverage：**
-- 架构/组件(§3)→Task1/6/7/10/11/12/13/15；数据模型(§4)→Task1(schema)/3/4/5；认证与Key交付(§5)→Task8/9/13/14；到期失效(§6)→Task2/4/7/10；审批流程(§7)→Task8/13/14；Token统计(§8)→Task11/13/14；技术栈配置(§9)→Task1/15；假设与风险(§10)→Task6(Swagger校准)/7(409自愈)/10(单副本)。均有对应任务。
+- 架构/组件(§3)→Task0/1/6/7/10/11/12/13/15；数据模型(§4)→Task1(schema)/3/4/5；认证与Key交付(§5)→Task8/9/13/14；到期失效(§6)→Task2/4/7/10；审批流程(§7)→Task8/13/14；Token统计(§8)→Task11/13/14；技术栈配置(§9)→Task1/15；假设与风险(§10)→**Task0(本地真实 Higress 契约校准，把假设验证掉并固化 fixture)**/7(409自愈)/10(单副本)。均有对应任务。
 - 通知(§7.4，可选默认关)：未在任务中实现——符合 spec"默认关、可选"。若要做，作为后续独立任务，不阻塞 MVP。
 
 **2. Step scan：** 每个代码步给了签名/文件/spec 固定值，测试步给了断言，验证步给了命令与预期。无"处理边界情况"类空泛步。
