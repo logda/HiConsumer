@@ -2,6 +2,7 @@ import { describe, test, expect, beforeEach } from 'vitest'
 import { getDeps, resetDeps } from '../src/lib/deps'
 import { POST } from '../src/app/api/applications/route'
 import { GET } from '../src/app/api/applications/status/route'
+import { POST as cancel } from '../src/app/api/applications/cancel/route'
 import { GET as listPublicModels } from '../src/app/api/models/route'
 
 // route 内部惰性调 getDeps()→loadConfig()，故须在调用前备齐必需 env；用内存库隔离。
@@ -37,7 +38,8 @@ const validShort = {
   remark: '',
   validity_type: 'short',
   valid_from: '2026-10-10',
-  valid_to: '2026-10-20',
+  // C2 后 valid_to 必须晚于当前时刻（deps.clock()=真实 now），取远期日期避免测试随时间腐化。
+  valid_to: '2027-12-31',
 }
 
 describe('POST /api/applications', () => {
@@ -73,6 +75,49 @@ describe('POST /api/applications', () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     )
     expect(r.status).toBe(400)
+  })
+})
+
+describe('POST /api/applications — 短期日期/长度校验（C2）', () => {
+  test('valid_to 早于 valid_from → 400', async () => {
+    expect((await post({ ...validShort, valid_from: '2027-12-31', valid_to: '2027-01-01' })).status).toBe(400)
+  })
+
+  test('valid_to 为过去（到期即被 Reaper 删的死 Key）→ 400', async () => {
+    expect((await post({ ...validShort, valid_from: '2020-01-01', valid_to: '2020-01-02' })).status).toBe(400)
+  })
+
+  test('畸形/伪日期格式 → 400', async () => {
+    expect((await post({ ...validShort, valid_to: 'not-a-date' })).status).toBe(400)
+    expect((await post({ ...validShort, valid_to: '2027-02-30' })).status).toBe(400) // 回环校验拒绝被归一化的伪日期
+    expect((await post({ ...validShort, valid_from: '2027/12/01' })).status).toBe(400)
+  })
+
+  test('字符串字段超长 → 400', async () => {
+    expect((await post({ ...validShort, scenario: 'x'.repeat(2001) })).status).toBe(400)
+    expect((await post({ ...validShort, applicant_name: 'n'.repeat(101) })).status).toBe(400)
+  })
+})
+
+describe('POST /api/applications/cancel（I4）', () => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const cancelReq = (body: unknown) =>
+    cancel(new Request('http://x/api/applications/cancel', { method: 'POST', body: JSON.stringify(body) }) as any)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const statusOf = (code: string) => GET(new Request(`http://x/api/applications/status?code=${code}`) as any)
+
+  test('提交后凭 code 撤回 pending → 200；状态变 cancelled', async () => {
+    const { applyCode } = await (await post(validShort)).json()
+    expect((await cancelReq({ code: applyCode })).status).toBe(200)
+    expect((await (await statusOf(applyCode)).json()).status).toBe('cancelled')
+  })
+
+  test('重复撤回（非 pending）→409；未知 code→404；缺 code→400', async () => {
+    const { applyCode } = await (await post(validShort)).json()
+    await cancelReq({ code: applyCode })
+    expect((await cancelReq({ code: applyCode })).status).toBe(409) // 已 cancelled
+    expect((await cancelReq({ code: 'NOPE1234' })).status).toBe(404)
+    expect((await cancelReq({})).status).toBe(400)
   })
 })
 

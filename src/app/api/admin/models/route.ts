@@ -32,10 +32,20 @@ export async function POST(request: Request): Promise<Response> {
   if (!modelKey || !displayName) {
     return NextResponse.json({ error: 'model_key 与 display_name 必填且非空' }, { status: 400 })
   }
-  // enabled 可选（缺省启用）；仅显式 false/0 视为禁用，与 PATCH 的 boolean 语义保持一致
+  // I8：body 未显式给 enabled/sort_order 时沿用现有行旧值（而非缺省 1/0），
+  // 杜绝「改显示名顺带把已禁用模型重新上架」；新模型（无现有行）仍缺省 enabled=1/sort_order=0。
+  const existing = deps.modelCatalog.getByKey(modelKey)
+  // enabled 仅显式 false/0 视为禁用，与 PATCH 的 boolean 语义保持一致
   const enabled =
-    body.enabled === undefined || body.enabled === null ? 1 : body.enabled === false || body.enabled === 0 ? 0 : 1
-  const sortOrder = typeof body.sort_order === 'number' && Number.isFinite(body.sort_order) ? body.sort_order : 0
+    body.enabled === undefined || body.enabled === null
+      ? (existing?.enabled ?? 1)
+      : body.enabled === false || body.enabled === 0
+        ? 0
+        : 1
+  const sortOrder =
+    typeof body.sort_order === 'number' && Number.isFinite(body.sort_order)
+      ? body.sort_order
+      : (existing?.sort_order ?? 0)
 
   deps.modelCatalog.upsert({ model_key: modelKey, display_name: displayName, enabled, sort_order: sortOrder }, deps.clock())
   return NextResponse.json({ ok: true }, { status: 201 })

@@ -20,6 +20,9 @@ export interface PrometheusClientOptions {
   fetchImpl?: typeof fetch
 }
 
+/** 出站超时（I2）：Prometheus range 查询可较重，给 30s；超时抛错 → 路由 502 分支接管。 */
+const PROM_TIMEOUT_MS = 30_000
+
 export class PrometheusClient {
   private readonly baseUrl: string
   private readonly fetchImpl: typeof fetch
@@ -44,7 +47,7 @@ export class PrometheusClient {
 
   private async get(path: string, params: URLSearchParams): Promise<PromData> {
     const url = `${this.baseUrl}${path}?${params.toString()}`
-    const res = await this.fetchImpl(url)
+    const res = await this.fetchImpl(url, { signal: AbortSignal.timeout(PROM_TIMEOUT_MS) })
     // 网关/LB 可能返回 502/504 HTML 或空体，json() 会抛 SyntaxError；
     // 兑底后统一按 HTTP 状态/信封判错，避免裸 SyntaxError 洄没真实原因。
     let body: Partial<PromEnvelope> = {}

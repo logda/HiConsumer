@@ -154,7 +154,7 @@
 
 ### 6.3 Reaper 运行细节（内嵌 + 单副本）
 
-- node-cron，随后端进程启动；默认每 **5 分钟**扫一次（`EXPIRY_SCAN_INTERVAL` 可配）。
+- node-cron，随后端进程启动；默认每 **5 分钟**扫一次（`EXPIRY_SCAN_INTERVAL_MIN` 可配）。
 - 扫描 SQL：
   ```sql
   SELECT * FROM consumers
@@ -261,10 +261,10 @@ counter 为累计值，**区间用量一律用 `increase(...[range])`**；按维
 - **存储**：SQLite（better-sqlite3 + Prisma 或 Drizzle），ReadWriteOnce PVC，WAL 模式。
 - **定时**：node-cron（内嵌后端进程）。
 - **配置项（环境变量 / Secret）**：
-  - `HIGRESS_CONSOLE_URL`、`HIGRESS_CONSOLE_ADMIN_USER`、`HIGRESS_CONSOLE_ADMIN_PASSWORD`
+  - `CONSOLE_URL`、`CONSOLE_ADMIN_USER`、`CONSOLE_ADMIN_PASSWORD`
   - `PROMETHEUS_URL`
   - `ADMIN_USERNAME`、`ADMIN_PASSWORD`、`JWT_SECRET`
-  - `EXPIRY_SCAN_INTERVAL`（默认 5m）、`TIMEZONE`（默认 Asia/Shanghai）
+  - `EXPIRY_SCAN_INTERVAL_MIN`（整数分钟，[1,59]，默认 5）、`TIMEZONE`（默认 Asia/Shanghai）
   - `SQLITE_PATH`（指向 PVC）
   - 可选：`NOTIFY_WEBHOOK_URL`（默认空=关闭）
 

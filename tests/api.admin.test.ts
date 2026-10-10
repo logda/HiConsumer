@@ -28,9 +28,14 @@ const ctx = (id: string | number) => ({ params: { id: String(id) } }) as any
 
 beforeEach(() => {
   // 单一 fetch mock 同时服务 Console(/v1/consumers) 与 Prometheus(/api/v1/query)。
-  globalThis.fetch = (async (url: string) => {
-    if (typeof url === 'string' && url.includes('/api/v1/query')) {
+  globalThis.fetch = (async (url: string, opts?: { method?: string }) => {
+    const u = typeof url === 'string' ? url : String(url)
+    if (u.includes('/api/v1/query')) {
       return { ok: true, status: 200, json: async () => ({ status: 'success', data: { resultType: 'vector', result: [] } }) }
+    }
+    // 签发前重名预检（C1）：单个 consumer GET 默认 404=不存在 → 不误触 name_conflict 审计。
+    if (u.includes('/v1/consumers/') && (opts?.method ?? 'GET') === 'GET') {
+      return { ok: false, status: 404, json: async () => ({ success: true, message: '', data: null }) }
     }
     return { ok: true, status: 200, json: async () => ({ success: true, message: '', data: {} }) }
   }) as any
@@ -123,6 +128,27 @@ describe('审批', () => {
     expect((await approve(authed('http://x/a/999999/approve', 'POST', tk), ctx(999999))).status).toBe(404)
     expect((await reject(authed('http://x/a/999999/reject', 'POST', tk, { reason: 'x' }), ctx(999999))).status).toBe(404)
   })
+
+  test('签发时网关 createConsumer 失败 → approve 502 且申请仍 pending（可重试）（I9）', async () => {
+    // consoleClient 在构造时捕获 fetch 引用（fetchImpl = opts.fetchImpl ?? fetch），
+    // 故须先装好失败 mock 再 resetDeps()+getDeps()，新 deps 才会捕获该 mock。
+    globalThis.fetch = (async (url: string, opts?: { method?: string }) => {
+      const u = String(url)
+      const method = opts?.method ?? 'GET'
+      if (u.includes('/api/v1/query')) return { ok: true, status: 200, json: async () => ({ status: 'success', data: { resultType: 'vector', result: [] } }) }
+      if (u.includes('/v1/consumers') && method === 'POST') return { ok: false, status: 500, json: async () => ({ success: false, message: 'console down' }) }
+      if (u.includes('/v1/consumers/') && method === 'GET') return { ok: false, status: 404, json: async () => ({ success: true, data: null }) }
+      return { ok: true, status: 200, json: async () => ({ success: true, message: '', data: {} }) }
+    }) as any
+    resetDeps()
+    const deps = getDeps()
+    const { id } = seedPending(deps)
+    const tk = await token()
+    const r = await approve(authed(`http://x/api/admin/applications/${id}/approve`, 'POST', tk), ctx(id))
+    expect(r.status).toBe(502)
+    expect(deps.applications.getById(id)!.status).toBe('pending') // 未落 approved → 可重试
+    expect(deps.consumers.getByApplicationId(id)).toBeUndefined() // 未落 consumer 行
+  })
 })
 
 describe('消费者管理', () => {
@@ -169,6 +195,26 @@ describe('消费者管理', () => {
     )
     expect(bad.status).toBe(400)
   })
+
+  test('renew 守卫: 长期 consumer→400, 已吊销→409（I5）', async () => {
+    const deps = getDeps()
+    const tk = await token()
+    // 长期申请 → approve → validity_type=long
+    const longId = deps.applicationService.submit({
+      applicant_name: '王', applicant_empno: 'E9', business_system: '长期系统', scenario: 's',
+      models: ['qwen-turbo'], remark: '', validity_type: 'long', valid_from: null, valid_to: null,
+    }).id
+    await approve(authed(`http://x/a/${longId}/approve`, 'POST', tk), ctx(longId))
+    const longCid = deps.consumers.getByApplicationId(longId)!.id
+    expect((await renew(authed(`http://x/a/${longCid}/renew`, 'POST', tk, { validTo: '2030-01-01' }), ctx(longCid))).status).toBe(400)
+
+    // 短期 → approve → revoke → renew 应 409
+    const { id: shortId } = seedPending(deps)
+    await approve(authed(`http://x/a/${shortId}/approve`, 'POST', tk), ctx(shortId))
+    const shortCid = deps.consumers.getByApplicationId(shortId)!.id
+    await revoke(authed(`http://x/a/${shortCid}/revoke`, 'POST', tk), ctx(shortCid))
+    expect((await renew(authed(`http://x/a/${shortCid}/renew`, 'POST', tk, { validTo: '2030-01-01' }), ctx(shortCid))).status).toBe(409)
+  })
 })
 
 describe('模型目录', () => {
@@ -187,6 +233,19 @@ describe('模型目录', () => {
     expect((await patchModel(authed('http://x/api/admin/models/999999', 'PATCH', tk, { enabled: true }), ctx(999999))).status).toBe(404)
     const after = (await (await listModels(authed('http://x/api/admin/models', 'GET', tk))).json()).models
     expect(after.find((m: { model_key: string }) => m.model_key === 'gpt-4o').enabled).toBe(0)
+  })
+
+  test('POST 已禁用模型仅改显示名（不传 enabled）→ 保持禁用, 不重新上架（I8）', async () => {
+    const tk = await token()
+    await createModel(authed('http://x/api/admin/models', 'POST', tk, { model_key: 'legacy', display_name: 'Legacy', enabled: false }))
+    let models = (await (await listModels(authed('http://x/api/admin/models', 'GET', tk))).json()).models
+    expect(models.find((m: { model_key: string }) => m.model_key === 'legacy').enabled).toBe(0)
+    // 仅改显示名，不带 enabled/sort_order → 应沿用旧值（仍禁用）
+    expect((await createModel(authed('http://x/api/admin/models', 'POST', tk, { model_key: 'legacy', display_name: 'Legacy v2' }))).status).toBe(201)
+    models = (await (await listModels(authed('http://x/api/admin/models', 'GET', tk))).json()).models
+    const legacy = models.find((m: { model_key: string }) => m.model_key === 'legacy')
+    expect(legacy.display_name).toBe('Legacy v2')
+    expect(legacy.enabled).toBe(0)
   })
 })
 

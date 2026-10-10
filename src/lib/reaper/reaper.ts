@@ -57,6 +57,11 @@ export class Reaper {
 
   /** 以固定间隔（分钟）启动 cron 调度。重复调用会先停掉上一个任务。 */
   start(intervalMin: number): void {
+    // 防御性 guard（I1）：与 config.parseScanInterval 同款约束。cron `*\/N` 要求 N∈[1,59]；
+    // 越界会让 node-cron 抛错或静默不调度，此处在启动即 fail-fast，而非让自动失效静默死亡。
+    if (!Number.isInteger(intervalMin) || intervalMin < 1 || intervalMin > 59) {
+      throw new Error(`Reaper interval must be an integer in [1,59], got: ${intervalMin}`)
+    }
     this.stop()
     const pattern = `*/${intervalMin} * * * *`
     this.task = cron.schedule(pattern, () => {

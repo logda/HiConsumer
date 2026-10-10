@@ -5,10 +5,12 @@ import type { ApplicationRow } from '../db/applications.repo'
 import { ConsumerConflictError } from '../higress/consoleClient'
 import { computeExpiresAt } from '../time'
 
-/** ConsumerService 仅需 Console 的建/删能力，用端口隔离便于测试注入 stub。 */
+/** ConsumerService 仅需 Console 的建/删/查能力，用端口隔离便于测试注入 stub。 */
 export interface ConsolePort {
   createConsumer(p: { name: string; credential: string }): Promise<void>
   deleteConsumer(name: string): Promise<void>
+  /** 按名查询；不存在 → undefined（Ruling#11 签发前重名预检用）。 */
+  getConsumer(name: string): Promise<unknown | undefined>
 }
 
 const B62 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
@@ -75,6 +77,20 @@ export class ConsumerService {
     const payload = { name, credential }
 
     try {
+      // 签发前重名预检（Ruling#11）：Console addOrUpdate 对已存在 name 静默 upsert（不返回 409），
+      // 无法靠 409 检测重名。consumer_name 内嵌全局唯一 app.id（见 generateConsumerName），故网关上
+      // 同名只可能是本系统上次签发中断遗留的孤儿（DB 无记录，已被上方 getByApplicationId 排除）——
+      // 审计留痕后继续，由下方 create 幂等替换。不硬抛：硬抛会阻断「崩溃后重试同一 app」的合法自愈。
+      if (await console.getConsumer(name)) {
+        audit.log({
+          actor: 'system',
+          action: 'name_conflict',
+          target_type: 'application',
+          target_id: app.id,
+          detail: { consumerName: name, note: '网关已存在同名 consumer（多为上次签发中断的孤儿），将替换' },
+          created_at: clock(),
+        })
+      }
       try {
         await console.createConsumer(payload)
       } catch (err) {
@@ -98,16 +114,31 @@ export class ConsumerService {
       throw err
     }
 
-    consumers.insert({
-      application_id: app.id,
-      consumer_name: name,
-      credential_mask: maskCredential(credential),
-      validity_type: app.validity_type,
-      status: 'active',
-      issued_at: clock(),
-      expires_at: expiresAt,
-      higress_synced: 1,
-    })
+    // 落库；若失败则回滚网关 consumer，避免留下「网关有/DB 无」的匿名永久凭证（Accepted residual#1）。
+    // 回滚后重试签发时上方预检将查无同名 → 干净重建，自愈路径不受影响。
+    try {
+      consumers.insert({
+        application_id: app.id,
+        consumer_name: name,
+        credential_mask: maskCredential(credential),
+        validity_type: app.validity_type,
+        status: 'active',
+        issued_at: clock(),
+        expires_at: expiresAt,
+        higress_synced: 1,
+      })
+    } catch (err) {
+      await console.deleteConsumer(name).catch(() => {})
+      audit.log({
+        actor: 'system',
+        action: 'orphan_rolled_back',
+        target_type: 'application',
+        target_id: app.id,
+        detail: { consumerName: name, error: String((err as Error)?.message ?? err) },
+        created_at: clock(),
+      })
+      throw err
+    }
     const row = consumers.getByApplicationId(app.id)!
     audit.log({
       actor: 'system',

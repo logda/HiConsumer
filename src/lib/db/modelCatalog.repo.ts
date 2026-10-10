@@ -32,6 +32,11 @@ export class ModelCatalogRepo {
       .all() as ModelRow[]
   }
 
+  /** 按 model_key 查单行；不存在 → undefined（POST upsert 沿用旧 enabled/sort_order 用，I8）。 */
+  getByKey(modelKey: string): ModelRow | undefined {
+    return this.db.prepare(`SELECT * FROM model_catalog WHERE model_key=?`).get(modelKey) as ModelRow | undefined
+  }
+
   upsert(m: NewModel, nowIso: string): void {
     this.db
       .prepare(

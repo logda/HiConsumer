@@ -38,6 +38,7 @@ export default function AdminHome() {
   const [error, setError] = useState<string | null>(null)
   const [issued, setIssued] = useState<Issued | null>(null)
   const [busyId, setBusyId] = useState<number | null>(null)
+  const [copyMsg, setCopyMsg] = useState<string | null>(null)
 
   const handleErr = useCallback(
     (err: unknown) => {
@@ -73,16 +74,30 @@ export default function AdminHome() {
   }, [load])
 
   async function onApprove(id: number) {
+    // M4：与驳回/吊销对齐，签发前二次确认（签发会在网关创建凭证，明文仅显示一次）。
+    if (!globalThis.confirm('确认通过该申请？将向网关签发 APIKEY，明文密钥仅显示一次。')) return
     setBusyId(id)
     setError(null)
     try {
       const r = await adminApi<Issued>(`/api/admin/applications/${id}/approve`, { method: 'POST' })
+      setCopyMsg(null)
       setIssued(r)
       await load()
     } catch (err) {
       handleErr(err)
     } finally {
       setBusyId(null)
+    }
+  }
+
+  // M3：复制明文密钥并给出成功/失败反馈；clipboard 不可用（非安全上下文）时提示手动选中复制。
+  async function onCopy() {
+    if (!issued) return
+    try {
+      await navigator.clipboard.writeText(issued.credential)
+      setCopyMsg('已复制到剪贴板')
+    } catch {
+      setCopyMsg('自动复制失败，请手动选中密钥文本复制')
     }
   }
 
@@ -260,19 +275,26 @@ export default function AdminHome() {
             <div className="muted">消费者名称</div>
             <div style={{ fontWeight: 600, marginBottom: 8 }}>{issued.consumerName}</div>
             <div className="muted">APIKEY</div>
-            <div className="credential-box">{issued.credential}</div>
+            <div className="credential-box" style={{ userSelect: 'all' }}>
+              {issued.credential}
+            </div>
             <div className="actions">
+              <button onClick={() => void onCopy()}>复制密钥</button>
               <button
+                className="btn-ghost"
                 onClick={() => {
-                  void navigator.clipboard?.writeText(issued.credential)
+                  setIssued(null)
+                  setCopyMsg(null)
                 }}
               >
-                复制密钥
-              </button>
-              <button className="btn-ghost" onClick={() => setIssued(null)}>
                 我已保存，关闭
               </button>
             </div>
+            {copyMsg && (
+              <div className="field-hint" style={{ marginTop: 8 }}>
+                {copyMsg}
+              </div>
+            )}
           </div>
         </div>
       )}

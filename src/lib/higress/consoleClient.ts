@@ -39,6 +39,9 @@ export class HigressConsoleError extends Error {
 /** key-auth 凭证来源；BEARER = `Authorization: Bearer <sk-...>`（AI 网关默认）。见 Ruling#9。 */
 const KEY_AUTH_CREDENTIAL_SOURCE = 'BEARER'
 
+/** 出站超时（I2）：单副本下无超时的 fetch 可被上游 hang 死整个进程；超时抛错 → 调用方 502 分支接管。 */
+const CONSOLE_TIMEOUT_MS = 10_000
+
 export interface CreateConsumerParams {
   name: string
   credential: string
@@ -97,6 +100,7 @@ export class HigressConsoleClient {
         'Content-Type': 'application/json',
       },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(CONSOLE_TIMEOUT_MS),
     })
     let json: unknown = {}
     // 204/无内容体时 json() 可能抛错，安全兜底

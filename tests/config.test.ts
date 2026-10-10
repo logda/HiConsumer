@@ -30,4 +30,14 @@ describe('loadConfig', () => {
   test('缺必填项抛错', () => {
     expect(() => loadConfig({} as any)).toThrow()
   })
+
+  test('EXPIRY_SCAN_INTERVAL_MIN 越界/非整数 → fail-fast（I1）', () => {
+    expect(() => loadConfig({ ...base, EXPIRY_SCAN_INTERVAL_MIN: '60' } as any)).toThrow() // cron */60 非法
+    expect(() => loadConfig({ ...base, EXPIRY_SCAN_INTERVAL_MIN: '0' } as any)).toThrow()
+    expect(() => loadConfig({ ...base, EXPIRY_SCAN_INTERVAL_MIN: '5.5' } as any)).toThrow()
+    expect(() => loadConfig({ ...base, EXPIRY_SCAN_INTERVAL_MIN: 'abc' } as any)).toThrow()
+    // [1,59] 边界内合法
+    expect(loadConfig({ ...base, EXPIRY_SCAN_INTERVAL_MIN: '1' } as any).expiryScanIntervalMin).toBe(1)
+    expect(loadConfig({ ...base, EXPIRY_SCAN_INTERVAL_MIN: '59' } as any).expiryScanIntervalMin).toBe(59)
+  })
 })

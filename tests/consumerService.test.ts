@@ -1,4 +1,4 @@
-import { describe, test, expect } from 'vitest'
+import { describe, test, expect, vi, afterEach } from 'vitest'
 import { openDb } from '../src/lib/db'
 import { ConsumersRepo } from '../src/lib/db/consumers.repo'
 import { AuditRepo } from '../src/lib/db/audit.repo'
@@ -19,7 +19,8 @@ function mk(consoleStub: any) {
     svc: new ConsumerService({
       consumers: new ConsumersRepo(db),
       audit: new AuditRepo(db),
-      console: consoleStub,
+      // 默认 getConsumer 返回 undefined（网关无同名）；用例可覆盖以模拟孤儿。
+      console: { getConsumer: async () => undefined, ...consoleStub },
       clock: () => '2026-10-10T00:00:00.000Z',
       tz: 'Asia/Shanghai',
     }),
@@ -28,8 +29,14 @@ function mk(consoleStub: any) {
 }
 
 describe('ConsumerService', () => {
-  test('命名确定性 + credential 格式 + 掩码', () => {
-    expect(generateConsumerName(7, '订单助手')).toBe(generateConsumerName(7, '订单助手'))
+  afterEach(() => vi.restoreAllMocks())
+
+  test('命名: 确定性 + 纯中文回退 agent-<id> + ASCII slug + credential 格式 + 掩码', () => {
+    // 断言到具体字面量（去同义反复，M12a）：纯中文无 ASCII → slug 空 → 回退 agent-<id>
+    expect(generateConsumerName(7, '订单助手')).toBe('agent-7')
+    // ASCII 业务系统名 → slug 小写、空格转 '-'
+    expect(generateConsumerName(7, 'Order System')).toBe('agent-order-system-7')
+    expect(generateConsumerName(7, 'Order System')).toBe(generateConsumerName(7, 'Order System'))
     expect(generateCredential()).toMatch(/^sk-[A-Za-z0-9]{32}$/)
     expect(maskCredential('sk-abcdefghijklmnopqrstuvwx1234')).toBe('sk-****1234')
   })
@@ -150,5 +157,42 @@ describe('ConsumerService', () => {
     await expect(svc.expire(c, 'system-reaper')).rejects.toThrow('net down')
     expect(new ConsumersRepo(db).getById(c.id)!.status).toBe('active')
     expect(new AuditRepo(db).listFor('consumer', c.id).some((a) => a.action === 'sync_failed')).toBe(true)
+  })
+
+  test('C1: 网关已存在同名(孤儿) → 审计 name_conflict 后仍幂等替换签发成功', async () => {
+    const calls: string[] = []
+    const { svc, db } = mk({
+      getConsumer: async () => ({ name: 'agent-7' }), // 上次中断遗留的孤儿
+      createConsumer: async () => {
+        calls.push('create')
+      },
+      deleteConsumer: async () => {
+        calls.push('delete')
+      },
+    })
+    const r = await svc.issue(app)
+    expect(r.credential).toMatch(/^sk-/)
+    expect(calls).toEqual(['create']) // 预检只审计不删, 由 create 幂等 upsert 替换
+    expect(new AuditRepo(db).listFor('application', 7).some((a) => a.action === 'name_conflict')).toBe(true)
+    expect(new ConsumersRepo(db).getByApplicationId(7)!.status).toBe('active')
+  })
+
+  test('I6: 落库失败 → 回滚网关 consumer + 审计 orphan_rolled_back + 抛错', async () => {
+    const calls: string[] = []
+    const { svc, db } = mk({
+      createConsumer: async () => {
+        calls.push('create')
+      },
+      deleteConsumer: async () => {
+        calls.push('delete')
+      },
+    })
+    vi.spyOn(ConsumersRepo.prototype, 'insert').mockImplementationOnce(() => {
+      throw new Error('db full')
+    })
+    await expect(svc.issue(app)).rejects.toThrow('db full')
+    expect(calls).toEqual(['create', 'delete']) // 落库失败触发网关回滚删除
+    expect(new AuditRepo(db).listFor('application', 7).some((a) => a.action === 'orphan_rolled_back')).toBe(true)
+    expect(new ConsumersRepo(db).getByApplicationId(7)).toBeUndefined()
   })
 })

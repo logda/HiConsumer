@@ -28,13 +28,19 @@ const STEP_MS: Record<Granularity, number> = {
 /** UI 窗口词 → Prometheus 时长；`month` 采用滚动 30d（spec §8.3）。 */
 export const WINDOW: Record<'day' | 'week' | 'month', string> = { day: '1d', week: '7d', month: '30d' }
 
+/** 各时长单位换算成天的近似系数（仅用于窗口上界校验，M6）。 */
+const UNIT_DAYS: Record<string, number> = { s: 1 / 86400, m: 1 / 1440, h: 1 / 24, d: 1, w: 7, y: 365 }
+
 /**
  * 归一化并校验 PromQL 时长窗口：接受 UI 词('day'/'week'/'month')或裸时长('30d'/'7d')。
  * 非法值抛错，杜绝把 `[month]` 之类拼进 PromQL 造成远端 parse error，并阻断经 window 的注入。
  */
 function normalizeWindow(w: string): string {
   const mapped = WINDOW[w as keyof typeof WINDOW] ?? w
-  if (!/^\d+[smhdwy]$/.test(mapped)) throw new Error(`invalid promql window: ${w}`)
+  const m = /^(\d+)([smhdwy])$/.exec(mapped)
+  if (!m) throw new Error(`invalid promql window: ${w}`)
+  // 上界（M6）：拒绝超大窗口（如 99999d）拖垮 Prometheus；封顶 366d 足以覆盖滚动年/自然月需求。
+  if (Number(m[1]) * UNIT_DAYS[m[2]] > 366) throw new Error(`promql window too large: ${w}`)
   return mapped
 }
 
@@ -87,8 +93,8 @@ export function buildConsumerExpr(
   return groupBy ? `sum by (${groupBy}) (${inc})` : `sum(${inc})`
 }
 
-/** 全体消费者聚合表达式（overview 用，不按 ai_consumer 过滤）。 */
-function buildOverviewExpr(metric: string, window: string, by: string): string {
+/** 全体消费者聚合表达式（overview 用，不按 ai_consumer 过滤）。by 收窄为字面量联合，杜绝经 label 名注入 PromQL（M2）。 */
+function buildOverviewExpr(metric: string, window: string, by: 'ai_consumer' | 'ai_model' | 'ai_route'): string {
   return `sum by (${by}) (increase(${metric}[${normalizeWindow(window)}]))`
 }
 

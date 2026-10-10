@@ -41,9 +41,9 @@ COPY --from=builder --chown=nextjs:nodejs /app/src/lib/db/schema.sql ./src/lib/d
 # 确保 build/Release/better_sqlite3.node 存在（其 JS 依赖 bindings 已被 Next 追踪）。
 COPY --from=deps --chown=nextjs:nodejs /app/node_modules/better-sqlite3 ./node_modules/better-sqlite3
 
-# SQLite 数据目录（由 K8s PVC 挂载到 /data）
+# SQLite 数据目录（由 K8s PVC 挂载到 /data）。不声明 VOLUME：K8s 用 PVC 显式挂载，
+# Dockerfile VOLUME 会创建匿名卷、干扰编排且有误删数据风险（M7）。
 RUN mkdir -p /data && chown -R nextjs:nodejs /data
-VOLUME ["/data"]
 
 USER nextjs
 EXPOSE 3000

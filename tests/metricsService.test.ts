@@ -42,6 +42,12 @@ describe('metricsService 纯函数', () => {
     expect(() => buildConsumerExpr('m', 'agent-x', 'bogus')).toThrow(/invalid promql window/)
   })
 
+  test('buildConsumerExpr 超大窗口(>366d)抛错, 边界内合法（M6）', () => {
+    expect(() => buildConsumerExpr('m', 'agent-x', '99999d')).toThrow(/too large/)
+    expect(() => buildConsumerExpr('m', 'agent-x', '367d')).toThrow(/too large/)
+    expect(buildConsumerExpr('m', 'agent-x', '366d')).toContain('[366d]')
+  })
+
   test('buildConsumerExpr 转义 consumerName 中的引号防注入', () => {
     expect(buildConsumerExpr('m', 'a"} or up or x{b="', '7d')).toBe(
       'sum(increase(m{ai_consumer="a\\"} or up or x{b=\\""}[7d]))',

@@ -70,6 +70,10 @@ export function MonthChart({ data }: { data: TsPoint[] }) {
   const rows = bucketByMonth(data)
   return (
     <div className="chart-box">
+      {/* I10 缓解：明确标注归月时区，避免用户误以为按本地时区（与有效期所用 tz 可能有 ≤8h 边界差异）。 */}
+      <div className="field-hint" style={{ marginBottom: 4 }}>
+        按 UTC 自然月归组（跨月临界 ≤8h 的量可能归入相邻月份）
+      </div>
       <ResponsiveContainer>
         <BarChart data={rows} margin={{ top: 8, right: 16, bottom: 8, left: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#eef0f3" />

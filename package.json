@@ -7,8 +7,7 @@
     "build": "next build",
     "start": "next start",
     "test": "vitest run",
-    "test:watch": "vitest",
-    "capture-fixtures": "node scripts/capture-fixtures.mjs"
+    "test:watch": "vitest"
   },
   "dependencies": {
     "better-sqlite3": "^11.3.0",

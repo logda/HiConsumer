@@ -33,6 +33,14 @@
 
 ## 2. 前置条件（务必先满足）
 
+> ⚠️ **部署前必须人工验证清单**（对真实 Higress，Task0 的 e2e 交付项——本仓库无运行中的网关，尚未跑通）
+> 下面 1~3 是本系统对 Higress 的**关键假设**，代码契约据此校准但**未在真实网关端到端验证**。上线前请在目标实例逐条打勾，任一不符都会导致签发/失效/用量对齐失败：
+> - [ ] **key-auth = 实例级 `global_auth: true`、AI 路由无 `allow` 名单**（见下 1）：建 consumer 即可访问、删 consumer 即失效。
+> - [ ] **Console `/v1/consumers` 字段契约**（见下 2）：`POST` body = `{name, credentials:[{type:"key-auth", source:"BEARER", values:[<sk>]}]}`；`addOrUpdate` 对已存在 name 静默 upsert；`DELETE` 返回 204、404 视为成功。若与实际 console 版本不符，仅需改 `src/lib/higress/consoleClient.ts`。
+> - [ ] **Prometheus `ai_consumer` 标签值 == 本系统 `consumer_name`**（见下 3）：否则用量无法与消费者对齐。
+>
+> **验证方法**：手工建一个 consumer → 用其 credential 请求一次 AI 路由 → 在 Prometheus 查 `route_upstream_model_consumer_metric_input_token{ai_consumer="<name>"}` 是否有增量 → 删该 consumer → 再请求应得 `401 Invalid API key`。
+
 1. **Higress 已启用 `ai-proxy` + `ai-statistics` + `key-auth` 插件**，且 key-auth 采用**实例级 `global_auth: true`、AI 路由无 `allow` 名单**的模式：
    - 建 consumer = 该 credential 立即可访问 AI 路由；删 consumer = credential 立即失效（返回 `401 Invalid API key`）。
    - 因此本系统**只管 consumer 本身，无需维护路由授权名单**。
@@ -54,7 +62,7 @@
 | `ADMIN_USERNAME` | 是 | — | 本系统管理员登录名（敏感，走 Secret） |
 | `ADMIN_PASSWORD` | 是 | — | 本系统管理员登录密码（敏感，走 Secret） |
 | `JWT_SECRET` | 是 | — | 管理端 JWT 签名密钥，建议 `openssl rand -base64 48`（敏感，走 Secret） |
-| `EXPIRY_SCAN_INTERVAL_MIN` | 否 | `5` | Reaper 到期扫描间隔（分钟） |
+| `EXPIRY_SCAN_INTERVAL_MIN` | 否 | `5` | Reaper 到期扫描间隔（分钟）。**必须是 [1,59] 的整数**，越界启动即 fail-fast（cron `*/N` 约束）；配置笔误会令就绪探针失败而非静默不失效。 |
 | `TIMEZONE` | 否 | `Asia/Shanghai` | 短期有效期「到期日 23:59:59」按此时区换算为 UTC |
 | `NOTIFY_WEBHOOK_URL` | 否 | 空 | 审批/到期通知 webhook（默认关，可选） |
 
@@ -140,6 +148,8 @@ kubectl logs -l app=higress-consumer-portal | grep reaper   # 应见 "[reaper] s
 ## 7. 运维注意
 
 - **单副本硬约束**：切勿把 `replicas` 调大。Reaper 内嵌进程依赖 in-flight 锁防重入，多副本会重复删除网关凭证。
+- **管理端登录限流（强制）**：`/api/admin/login` 自身不做限流；生产**必须**在 Ingress / Higress 层叠加 TLS、访问控制（IP 白名单/内网）与登录限流，否则管理员账密可被在线爆破。
+- **`valid_from` 仅作登记**：到期自动失效只依据 `valid_to`（换算为到期日 23:59:59 时区时刻）；`valid_from` 不触发「到点才生效」的延迟激活，填过去日期也不会推迟签发。
 - **Key 交付**：管理员审批通过后，明文 APIKEY 仅在弹层显示一次，由管理员线下转交申请人；申请人门户只能看到掩码与状态。
 - **到期自动失效**：服务启动时 `instrumentation.register()` 拉起 Reaper，每 `EXPIRY_SCAN_INTERVAL_MIN` 分钟扫描一次，对到期的短期 consumer 调 Console 删除并置 `expired`。长期 consumer（`expires_at=NULL`）永不命中，仅管理员可手动吊销。
 - **schema 迁移**：`openDb` 每次启动执行幂等迁移（`CREATE TABLE IF NOT EXISTS`），无需额外迁移步骤。
@@ -153,6 +163,7 @@ kubectl logs -l app=higress-consumer-portal | grep reaper   # 应见 "[reaper] s
 **申请人（免登）**
 - `POST /api/applications` — 提交申请，返回 `{applyCode}`
 - `GET /api/applications/status?code=` — 凭申请码查状态（**不含明文 Key**）
+- `POST /api/applications/cancel` — 凭申请码 `{code}` 撤回**待审批**申请（仅 pending 可撤；未找到 404、非 pending 409）
 - `GET /api/models?enabled=1` — 公开只读模型目录（仅 `model_key`/`display_name`），供申请表单多选
 
 **管理员（`Authorization: Bearer <JWT>`）**

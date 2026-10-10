@@ -14,7 +14,16 @@ export async function POST(request: Request, { params }: { params: { id: string 
 
   const id = Number(params.id)
   if (!Number.isInteger(id) || id <= 0) return NextResponse.json({ error: 'invalid id' }, { status: 400 })
-  if (!deps.consumers.getById(id)) return NextResponse.json({ error: 'consumer not found' }, { status: 404 })
+  const consumer = deps.consumers.getById(id)
+  if (!consumer) return NextResponse.json({ error: 'consumer not found' }, { status: 404 })
+  // 仅 active 可续期（expired/revoked 应重新审批签发，而非续期复活）→ 409（I5）
+  if (consumer.status !== 'active') {
+    return NextResponse.json({ error: `consumer 当前状态为 ${consumer.status}，不可续期` }, { status: 409 })
+  }
+  // 仅短期有到期时刻可续；对长期 consumer 续期会写入 Reaper 永不扫描的 expires_at（=静默永久 Key）→ 400（I5）
+  if (consumer.validity_type !== 'short') {
+    return NextResponse.json({ error: '长期 consumer 无到期时刻，无需续期' }, { status: 400 })
+  }
 
   let body: Record<string, unknown>
   try {

@@ -40,8 +40,12 @@ export default function ApplicantPortal() {
   const [status, setStatus] = useState<StatusView | null>(null)
   const [statusError, setStatusError] = useState<string | null>(null)
   const [looking, setLooking] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
+  // 生效/到期日期的 min（今天，UTC 日界）；挂载后再取，避免 SSR/CSR 水合不一致。
+  const [today, setToday] = useState('')
 
   useEffect(() => {
+    setToday(new Date().toISOString().slice(0, 10))
     api<{ models: ModelOption[] }>('/api/models?enabled=1')
       .then((r) => setModels(r.models))
       .catch(() => setFormError('模型目录加载失败，请稍后重试'))
@@ -102,6 +106,24 @@ export default function ApplicantPortal() {
       setStatusError(err instanceof ApiError ? err.message : '查询失败，请稍后重试')
     } finally {
       setLooking(false)
+    }
+  }
+
+  // 撤回（仅 pending 可撤）：凭申请码调 cancel，成功后刷新状态区。
+  async function onCancel() {
+    if (!status) return
+    if (!window.confirm('确认撤回该申请？撤回后如需使用须重新提交。')) return
+    setCancelling(true)
+    setStatusError(null)
+    const c = code.trim()
+    try {
+      await api('/api/applications/cancel', { method: 'POST', body: { code: c } })
+      const view = await api<StatusView>(`/api/applications/status?code=${encodeURIComponent(c)}`)
+      setStatus(view)
+    } catch (err) {
+      setStatusError(err instanceof ApiError ? err.message : '撤回失败，请稍后重试')
+    } finally {
+      setCancelling(false)
     }
   }
 
@@ -168,11 +190,12 @@ export default function ApplicantPortal() {
               <div className="grid-2" style={{ gap: 12 }}>
                 <div>
                   <label>生效日期</label>
-                  <input type="date" value={form.valid_from} onChange={set('valid_from')} />
+                  <input type="date" value={form.valid_from} onChange={set('valid_from')} min={today} />
+                  <div className="field-hint">仅作登记；到期自动失效以下方「到期日期」为准</div>
                 </div>
                 <div>
                   <label>到期日期</label>
-                  <input type="date" value={form.valid_to} onChange={set('valid_to')} />
+                  <input type="date" value={form.valid_to} onChange={set('valid_to')} min={form.valid_from || today} />
                 </div>
               </div>
             )}
@@ -237,6 +260,13 @@ export default function ApplicantPortal() {
               {status.status === 'approved' && (
                 <div className="alert alert-info" style={{ marginTop: 12 }}>
                   申请已通过。完整 APIKEY 由管理员线下转交，本页仅展示掩码（{statusLabel(status.consumer_status)}）。
+                </div>
+              )}
+              {status.status === 'pending' && (
+                <div className="actions" style={{ marginTop: 12 }}>
+                  <button type="button" className="btn-ghost" onClick={onCancel} disabled={cancelling}>
+                    {cancelling ? '撤回中…' : '撤回申请'}
+                  </button>
                 </div>
               )}
             </div>

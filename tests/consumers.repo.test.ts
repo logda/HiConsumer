@@ -27,6 +27,14 @@ describe('ConsumersRepo', () => {
     expect(hit).toEqual(['a-expired'])
   })
 
+  test('listActiveShortExpired 边界: expires_at == now 命中(<=), 晚 1ms 不命中（M12b）', () => {
+    const repo = new ConsumersRepo(openDb(':memory:'))
+    seed(repo, { consumer_name: 'edge', expires_at: '2026-10-10T00:00:00.000Z' })
+    seed(repo, { consumer_name: 'after', expires_at: '2026-10-10T00:00:00.001Z' })
+    const hit = repo.listActiveShortExpired('2026-10-10T00:00:00.000Z').map((r) => r.consumer_name)
+    expect(hit).toEqual(['edge'])
+  })
+
   test('updateExpiresAt 续期后不再被扫描命中', () => {
     const repo = new ConsumersRepo(openDb(':memory:'))
     const id = seed(repo, { consumer_name: 'd' })
