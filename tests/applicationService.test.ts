@@ -106,6 +106,7 @@ describe('ApplicationService', () => {
     expect(st.credential_mask).toBe('sk-****1234')
     expect(st.expires_at).toBe('2026-10-20T15:59:59.000Z')
     expect(st.status).toBe('approved')
+    expect(st.consumer_status).toBe('active')
   })
 
   test('getStatus 未知 code → null', () => {

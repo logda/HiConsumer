@@ -43,6 +43,11 @@ export interface ApplicationStatusView {
   validity_type: string
   expires_at: string | null
   credential_mask: string | null
+  /**
+   * 已发放 consumer 的生命周期态（Carry-forward#1）：申请人门户据此展示「已过期/已吊销」，
+   * 而非只看申请级 status。未发放（pending/rejected/cancelled）时为 null。
+   */
+  consumer_status: 'active' | 'expired' | 'revoked' | null
 }
 
 export class ApplicationService {
@@ -127,6 +132,7 @@ export class ApplicationService {
       validity_type: app.validity_type,
       expires_at: consumer?.expires_at ?? null,
       credential_mask: consumer?.credential_mask ?? null,
+      consumer_status: consumer?.status ?? null,
     }
   }
 
