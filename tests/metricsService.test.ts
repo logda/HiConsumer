@@ -33,6 +33,20 @@ describe('metricsService 纯函数', () => {
       { month: '2026-10', total: 5 },
     ])
   })
+
+  test('buildConsumerExpr 归一化 UI 窗口词 month → 30d', () => {
+    expect(buildConsumerExpr('m', 'agent-x', 'month')).toBe('sum(increase(m{ai_consumer="agent-x"}[30d]))')
+  })
+
+  test('buildConsumerExpr 非法窗口招错', () => {
+    expect(() => buildConsumerExpr('m', 'agent-x', 'bogus')).toThrow(/invalid promql window/)
+  })
+
+  test('buildConsumerExpr 转义 consumerName 中的引号防注入', () => {
+    expect(buildConsumerExpr('m', 'a"} or up or x{b="', '7d')).toBe(
+      'sum(increase(m{ai_consumer="a\\"} or up or x{b=\\""}[7d]))',
+    )
+  })
 })
 
 /** 按 promql 中出现的指标名回放对应 fixture 的假 prom。 */
@@ -97,7 +111,7 @@ describe('MetricsService', () => {
     ])
   })
 
-  test('consumerTimeseries 合并 input/output 序列并输出 ISO ts', async () => {
+  test('consumerTimeseries 合并 input/output 序列并把桶结束回标为桶起点', async () => {
     const prom = fakeProm({
       [M_INPUT]: fx('prom-matrix.json').data,
       [M_OUTPUT]: { resultType: 'matrix', result: [{ metric: {}, values: [[1790812800, '3']] }] },
@@ -105,14 +119,15 @@ describe('MetricsService', () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const svc = new MetricsService({ prom: prom as any, consumers: {} as any, applications: {} as any })
     const rows = await svc.consumerTimeseries('agent-x', 'day', '1790726400', '1790812800')
+    // 原始 Prom 采样点(桶结束): 1790726400=2026-09-30T00Z, 1790812800=2026-10-01T00Z
+    // step=1d → 回标桶起点: 09-29T00Z, 09-30T00Z（避免 10-01 点被误归入自然月 2026-10）
     expect(rows).toEqual([
-      { ts: '2026-09-30T00:00:00.000Z', input: 5, output: 0 },
-      { ts: '2026-10-01T00:00:00.000Z', input: 7, output: 3 },
+      { ts: '2026-09-29T00:00:00.000Z', input: 5, output: 0 },
+      { ts: '2026-09-30T00:00:00.000Z', input: 7, output: 3 },
     ])
-    // 自然月视图 = timeseries(day) 后 monthBuckets
+    // 自然月视图 = timeseries(day) 后 monthBuckets：两点桶起点均在 2026-09
     expect(monthBuckets(rows.map((r) => ({ ts: r.ts, value: r.input })))).toEqual([
-      { month: '2026-09', total: 5 },
-      { month: '2026-10', total: 7 },
+      { month: '2026-09', total: 12 },
     ])
   })
 

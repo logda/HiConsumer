@@ -45,13 +45,20 @@ export class PrometheusClient {
   private async get(path: string, params: URLSearchParams): Promise<PromData> {
     const url = `${this.baseUrl}${path}?${params.toString()}`
     const res = await this.fetchImpl(url)
-    const body = (await res.json()) as PromEnvelope
+    // 网关/LB 可能返回 502/504 HTML 或空体，json() 会抛 SyntaxError；
+    // 兑底后统一按 HTTP 状态/信封判错，避免裸 SyntaxError 洄没真实原因。
+    let body: Partial<PromEnvelope> = {}
+    try {
+      body = (await res.json()) as PromEnvelope
+    } catch {
+      // 非 JSON 响应体，交由下面按 HTTP 状态判错
+    }
     // HTTP 失败，或信封显式声明非 success → 抛错（真实 Prom 恒有 status 字段；
     // 极简 fake 可能省略 status，此时仅在 !res.ok 时判失败）。
     if (!res.ok || (body.status !== undefined && body.status !== 'success')) {
       throw new PrometheusError(body.error ?? `prometheus query failed (${res.status})`, res.status)
     }
-    return body.data
+    return body.data ?? { resultType: '', result: [] }
   }
 }
 
@@ -66,7 +73,6 @@ export interface PromEnvelope {
 /** 解包后的 data：vector（即时）或 matrix（区间）。 */
 export interface PromData {
   resultType: string
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   result: PromSeries[]
 }
 

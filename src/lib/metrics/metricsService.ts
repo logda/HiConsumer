@@ -17,6 +17,31 @@ export type Granularity = 'hour' | 'day' | 'week' | 'month'
 
 /** 每个粒度对应的 query_range step 与 increase 窗口（对齐，避免桶间重叠/漏计）。 */
 const STEP: Record<Granularity, string> = { hour: '1h', day: '1d', week: '7d', month: '30d' }
+/** 每个粒度对应的桶时长(ms)，用于把 Prometheus 采样点(桶结束时刻)回标为桶起点。 */
+const STEP_MS: Record<Granularity, number> = {
+  hour: 3_600_000,
+  day: 86_400_000,
+  week: 604_800_000,
+  month: 2_592_000_000, // 30d
+}
+
+/** UI 窗口词 → Prometheus 时长；`month` 采用滚动 30d（spec §8.3）。 */
+export const WINDOW: Record<'day' | 'week' | 'month', string> = { day: '1d', week: '7d', month: '30d' }
+
+/**
+ * 归一化并校验 PromQL 时长窗口：接受 UI 词('day'/'week'/'month')或裸时长('30d'/'7d')。
+ * 非法值抛错，杜绝把 `[month]` 之类拼进 PromQL 造成远端 parse error，并阻断经 window 的注入。
+ */
+function normalizeWindow(w: string): string {
+  const mapped = WINDOW[w as keyof typeof WINDOW] ?? w
+  if (!/^\d+[smhdwy]$/.test(mapped)) throw new Error(`invalid promql window: ${w}`)
+  return mapped
+}
+
+/** 转义 label matcher 值中的 `\` 与 `"`，防止 consumerName 闭合 matcher 注入 PromQL。 */
+function escapeLabel(v: string): string {
+  return v.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+}
 
 export interface UsageSummary {
   inputToken: number
@@ -57,13 +82,14 @@ export function buildConsumerExpr(
   window: string,
   groupBy?: 'ai_model' | 'ai_route',
 ): string {
-  const inc = `increase(${metric}{ai_consumer="${consumerName}"}[${window}])`
+  const win = normalizeWindow(window)
+  const inc = `increase(${metric}{ai_consumer="${escapeLabel(consumerName)}"}[${win}])`
   return groupBy ? `sum by (${groupBy}) (${inc})` : `sum(${inc})`
 }
 
 /** 全体消费者聚合表达式（overview 用，不按 ai_consumer 过滤）。 */
 function buildOverviewExpr(metric: string, window: string, by: string): string {
-  return `sum by (${by}) (increase(${metric}[${window}]))`
+  return `sum by (${by}) (increase(${metric}[${normalizeWindow(window)}]))`
 }
 
 /** 纯函数：按 UTC 自然月分组求和，输出按月份升序。 */
@@ -85,16 +111,21 @@ function firstScalar(data: PromData): number {
   return toNum(s?.value?.[1])
 }
 
-/** 把 vector 结果按指定 label 展开为 {key, value} 列表。 */
+/** 把 vector 结果按指定 label 展开为 {key, value} 列表；缺失该 label 的序列归入 '未知'。 */
 function vectorPairs(data: PromData, label: string): { key: string; value: number }[] {
-  return (data?.result ?? []).map((s) => ({ key: s.metric?.[label] ?? '', value: toNum(s.value?.[1]) }))
+  return (data?.result ?? []).map((s) => ({ key: s.metric?.[label] || '未知', value: toNum(s.value?.[1]) }))
 }
 
-/** 把 matrix 首序列展开为 ISO ts → value 映射。 */
-function matrixToTsMap(data: PromData): Map<string, number> {
+/**
+ * 把 matrix 首序列展开为 ISO ts → value 映射。
+ * 前提：入参来自 `sum(increase(...))`（无 by 分组）→ 恒为单序列，故只读 result[0]。
+ * Prometheus 在采样时刻 T 的 `increase(m[step])` 覆盖区间 (T-step, T]，即 T 是**桶结束**；
+ * 这里减去 stepMs 把 ts 回标为**桶起点**，使折线图 X 轴与 monthBuckets 的自然月归属正确。
+ */
+function matrixToTsMap(data: PromData, stepMs: number): Map<string, number> {
   const m = new Map<string, number>()
   for (const [ts, val] of data?.result?.[0]?.values ?? []) {
-    m.set(new Date(Number(ts) * 1000).toISOString(), toNum(val))
+    m.set(new Date(Number(ts) * 1000 - stepMs).toISOString(), toNum(val))
   }
   return m
 }
@@ -120,6 +151,8 @@ export class MetricsService {
       inputToken,
       outputToken,
       requests,
+      // 近似(Ruling#14)：严格应除以流式请求数(llm_stream_duration_count)，此处以总请求数为分母，
+      // 纯非流式请求会稀释首 token 均值；分母为 0 → null。
       avgFirstTokenMs: requests > 0 ? first / requests : null,
       avgServiceMs: requests > 0 ? service / requests : null,
     }
@@ -143,7 +176,10 @@ export class MetricsService {
     return [...map.values()]
   }
 
-  /** 单消费者时间序列（input/output 按时间戳合并，ts 输出 ISO）。自然月视图 = 本方法('day') 后 monthBuckets。 */
+  /**
+   * 单消费者时间序列（input/output 按时间戳合并）。返回的 ts 是**桶起点**（ISO），
+   * 即该点用量覆盖 [ts, ts+step)。自然月视图 = 本方法('day') 后 monthBuckets。
+   */
   async consumerTimeseries(
     name: string,
     g: Granularity,
@@ -151,12 +187,13 @@ export class MetricsService {
     end: string,
   ): Promise<{ ts: string; input: number; output: number }[]> {
     const step = STEP[g]
+    const stepMs = STEP_MS[g]
     const [inData, outData] = await Promise.all([
       this.deps.prom.queryRange(buildConsumerExpr(M_INPUT, name, step), start, end, step),
       this.deps.prom.queryRange(buildConsumerExpr(M_OUTPUT, name, step), start, end, step),
     ])
-    const inMap = matrixToTsMap(inData)
-    const outMap = matrixToTsMap(outData)
+    const inMap = matrixToTsMap(inData, stepMs)
+    const outMap = matrixToTsMap(outData, stepMs)
     const tsSet = new Set<string>([...inMap.keys(), ...outMap.keys()])
     return [...tsSet]
       .sort()
@@ -169,7 +206,7 @@ export class MetricsService {
     return [...totals.entries()]
       .map(([consumerName, total]) => ({ consumerName, total }))
       .sort((a, b) => b.total - a.total)
-      .slice(0, n)
+      .slice(0, Math.max(0, n))
   }
 
   /** 按业务系统聚合 Token 总量：ai_consumer → consumers.repo → applications.business_system。 */
