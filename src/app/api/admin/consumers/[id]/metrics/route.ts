@@ -15,6 +15,9 @@ function isTimeParam(v: string): boolean {
   return /^\d+$/.test(v) || !Number.isNaN(Date.parse(v))
 }
 
+// 依赖运行时 DB/config，禁止构建期静态预渲染（与其他运行时 GET 路由一致）。
+export const dynamic = 'force-dynamic'
+
 export async function GET(request: Request, { params }: { params: { id: string } }): Promise<Response> {
   const g = await admin(request)
   if (g instanceof Response) return g

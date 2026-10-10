@@ -33,7 +33,7 @@ export default function AdminHome() {
   const router = useRouter()
   const [apps, setApps] = useState<ApplicationRow[]>([])
   const [overview, setOverview] = useState<Overview | null>(null)
-  const [window, setWindow] = useState('30d')
+  const [statsWindow, setStatsWindow] = useState('30d')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [issued, setIssued] = useState<Issued | null>(null)
@@ -57,7 +57,7 @@ export default function AdminHome() {
     try {
       const [a, o] = await Promise.all([
         adminApi<{ applications: ApplicationRow[] }>('/api/admin/applications?status=pending'),
-        adminApi<Overview>(`/api/admin/overview?window=${encodeURIComponent(window)}`),
+        adminApi<Overview>(`/api/admin/overview?window=${encodeURIComponent(statsWindow)}`),
       ])
       setApps(a.applications)
       setOverview(o)
@@ -66,7 +66,7 @@ export default function AdminHome() {
     } finally {
       setLoading(false)
     }
-  }, [window, handleErr])
+  }, [statsWindow, handleErr])
 
   useEffect(() => {
     void load()
@@ -107,7 +107,7 @@ export default function AdminHome() {
         <h1>审批队列 / 总览</h1>
         <label style={{ margin: 0 }}>
           统计窗口{' '}
-          <select value={window} onChange={(e) => setWindow(e.target.value)}>
+          <select value={statsWindow} onChange={(e) => setStatsWindow(e.target.value)}>
             <option value="1d">近 1 天</option>
             <option value="7d">近 7 天</option>
             <option value="30d">近 30 天</option>
@@ -251,8 +251,8 @@ export default function AdminHome() {
       )}
 
       {issued && (
-        <div className="modal-backdrop" onClick={() => setIssued(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-backdrop">
+          <div className="modal">
             <h2>审批通过 — APIKEY 仅显示一次</h2>
             <div className="alert alert-error">
               请立即复制并线下转交申请人。关闭后将无法再次查看完整密钥（数据库仅存掩码）。

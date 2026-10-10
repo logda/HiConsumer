@@ -34,7 +34,8 @@ export default function ConsumerDetailPage() {
   const router = useRouter()
   const [consumer, setConsumer] = useState<ConsumerRow | null>(null)
   const [metrics, setMetrics] = useState<MetricsResp | null>(null)
-  const [window, setWindow] = useState('30d')
+  const [monthSeries, setMonthSeries] = useState<TsPoint[]>([])
+  const [statsWindow, setStatsWindow] = useState('30d')
   const [granularity, setGranularity] = useState<Granularity>('day')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -59,18 +60,31 @@ export default function ConsumerDetailPage() {
       const list = await adminApi<{ consumers: ConsumerRow[] }>('/api/admin/consumers')
       const c = list.consumers.find((x) => String(x.id) === String(id)) ?? null
       setConsumer(c)
+      if (!c) {
+        // 消费者不存在：提前返回，避免对 metrics 发起必得 404 的请求
+        setMetrics(null)
+        setMonthSeries([])
+        setError('未找到该消费者')
+        return
+      }
       const end = Math.floor(Date.now() / 1000)
       const start = end - RANGE_SEC[granularity]
       const m = await adminApi<MetricsResp>(
-        `/api/admin/consumers/${id}/metrics?window=${encodeURIComponent(window)}&granularity=${granularity}&start=${start}&end=${end}`,
+        `/api/admin/consumers/${id}/metrics?window=${encodeURIComponent(statsWindow)}&granularity=${granularity}&start=${start}&end=${end}`,
       )
       setMetrics(m)
+      // 月视图固定用 day 粒度 + 365d 回溯，避免受当前趋势粒度限制只见 1-2 个月桶
+      const monthStart = end - RANGE_SEC.month
+      const mm = await adminApi<MetricsResp>(
+        `/api/admin/consumers/${id}/metrics?window=${encodeURIComponent(statsWindow)}&granularity=day&start=${monthStart}&end=${end}`,
+      )
+      setMonthSeries(mm.timeseries ?? [])
     } catch (err) {
       handleErr(err)
     } finally {
       setLoading(false)
     }
-  }, [id, window, granularity, handleErr])
+  }, [id, statsWindow, granularity, handleErr])
 
   useEffect(() => {
     void load()
@@ -145,7 +159,7 @@ export default function ConsumerDetailPage() {
           <div className="actions" style={{ marginTop: 0 }}>
             <label style={{ margin: 0 }}>
               窗口{' '}
-              <select value={window} onChange={(e) => setWindow(e.target.value)}>
+              <select value={statsWindow} onChange={(e) => setStatsWindow(e.target.value)}>
                 <option value="1d">近 1 天</option>
                 <option value="7d">近 7 天</option>
                 <option value="30d">近 30 天</option>
@@ -178,8 +192,8 @@ export default function ConsumerDetailPage() {
             <div className="grid-2" style={{ marginTop: 24 }}>
               <div>
                 <h2>自然月视图</h2>
-                {metrics.timeseries && metrics.timeseries.length > 0 ? (
-                  <MonthChart data={metrics.timeseries} />
+                {monthSeries.length > 0 ? (
+                  <MonthChart data={monthSeries} />
                 ) : (
                   <div className="muted">无数据。</div>
                 )}
