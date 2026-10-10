@@ -216,24 +216,43 @@
 - `GET /api/v1/query` —— 即时值 / 区间增量；
 - `GET /api/v1/query_range` —— 时间序列（画图）。
 
-counter 为累计值，**区间用量一律用 `increase(...[range])`**；按模型拆分用 `sum by (ai_model)`。
+指标自带 label 维度：`ai_consumer`(=consumer_name)、`ai_model`(模型)、`ai_route`(路由)、`ai_cluster`(上游服务)。**时间粒度（时/天/周/月）不是指标维度**，而是通过 `increase(...[窗口])`（区间增量）或 `query_range(step=...)`（趋势）在查询时算出，改窗口参数即可，开发成本≈0。
+
+counter 为累计值，**区间用量一律用 `increase(...[range])`**；按维度拆分用 `sum by (ai_model)` / `sum by (ai_route)`。
 
 | 用途 | 指标 | 示例 |
 |---|---|---|
 | 输入 Token | `route_upstream_model_consumer_metric_input_token` | `sum(increase(..._input_token{ai_consumer="agent-x"}[30d]))` |
 | 输出 Token | `route_upstream_model_consumer_metric_output_token` | `sum by (ai_model)(increase(..._output_token{ai_consumer="agent-x"}[7d]))` |
 | 调用次数 | `route_upstream_model_consumer_metric_llm_duration_count` | `sum(increase(..._llm_duration_count{ai_consumer="agent-x"}[1d]))` |
-| 首 Token 延时(可选) | `route_upstream_model_consumer_metric_llm_first_token_duration` | 均值 = duration / count |
+| 服务总时长 | `route_upstream_model_consumer_metric_llm_service_duration` | 平均 = service_duration / duration_count |
+| 首 Token 延时 | `route_upstream_model_consumer_metric_llm_first_token_duration` | 平均 = first_token_duration / stream_duration_count |
 
-### 8.3 图表
+### 8.3 时间粒度与月维度（retention 百多天，均支持）
 
-- **单消费者详情**：Token 用量趋势折线（输入/输出，按天/小时）；按模型分布（饼/柱，呼应申请单登记模型）；累计调用次数；平均首 Token 延时。
-- **管理端总览**：Top N 消费者用量（横向柱）；按业务系统聚合用量（consumer_name → application → business_system 应用层聚合）；"即将到期"列表 + 各自近期用量。
+- **粒度切换**：小时 / 天 / 周 / 月，均由 `increase` 窗口 + `query_range` step 实现。
+- **月维度两种语义（都支持）**：
+  - **滚动 30 天**：`increase(指标{ai_consumer="x"}[30d])`，直接查。
+  - **自然月分组**（本月至今 / 按月汇总）：`query_range` 按天取 `increase(...[1d])`，在应用层按自然月分桶求和。
+- **可回溯范围**：受 retention 限制，当前百多天 → 支持月维度及近约 3 个自然月历史；超出保留期的更早历史查不到。
 
-### 8.4 取舍（YAGNI）
+### 8.4 图表
+
+- **单消费者详情**：
+  - Token 用量趋势折线（输入/输出，粒度可切 小时/天/周/月）；
+  - 月视图：滚动30天总量 + 自然月分组柱状；
+  - 按模型分布（饼/柱，呼应申请单登记模型）；可选按路由；
+  - 累计调用次数、平均首 Token 延时、平均服务总时长。
+- **管理端总览**：
+  - Top N 消费者 Token 用量（横向柱，窗口可选 天/周/月）；
+  - 按业务系统聚合用量（consumer_name → application → business_system 应用层聚合）；
+  - "即将到期"列表 + 各自近期用量。
+
+### 8.5 取舍（YAGNI）
 
 - 本系统**不存指标**，实时查 Prometheus + 短期结果缓存（约 60s）。
-- 历史受 **Prometheus 保留期**限制；已过期/删除 consumer 的历史指标在保留期内仍可查。
+- 历史受 **Prometheus retention** 限制（当前百多天）；已过期/删除 consumer 的历史指标在保留期内仍可查。
+- 月/多月长窗口若查询变重，可选引入 Prometheus **recording rules** 预聚合每日增量（基础设施配置，数据量大再加）。
 - 超长期留档/账单级审计（VictoriaMetrics/Thanos 或定时汇总落库）**不在本次 MVP**。
 
 ## 9. 技术栈与配置
