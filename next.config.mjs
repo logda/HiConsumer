@@ -4,7 +4,7 @@ import { builtinModules } from 'node:module'
 // node 内置模块名集合（同时覆盖裸名与 node: 前缀），用于 edge 构建外置。
 const NODE_BUILTINS = new Set(builtinModules)
 const isNodeBuiltin = (request) =>
-  request.startsWith('node:') || NODE_BUILTINS.has(request)
+  request?.startsWith('node:') || NODE_BUILTINS.has(request)
 
 const nextConfig = {
   output: 'standalone',

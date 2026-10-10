@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeEach, vi } from 'vitest'
+import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest'
 
 // 用 vi.hoisted 让 mock 工厂能引用到 scheduleMock（vi.mock 会被提升到 import 之前）
 const { scheduleMock } = vi.hoisted(() => ({ scheduleMock: vi.fn((..._args: unknown[]) => ({ stop: vi.fn() })) }))
@@ -24,6 +24,11 @@ beforeEach(() => {
   delete G.__higressPortalDeps
   delete process.env.NEXT_RUNTIME
   delete process.env.EXPIRY_SCAN_INTERVAL_MIN
+})
+
+// 保证任何用例失败后都恢复被 spy/mock 的全局（如 console.error），避免静默污染后续用例
+afterEach(() => {
+  vi.restoreAllMocks()
 })
 
 describe('instrumentation.register（Reaper 启动接线）', () => {
