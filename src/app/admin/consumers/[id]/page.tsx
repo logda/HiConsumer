@@ -56,28 +56,29 @@ export default function ConsumerDetailPage() {
   const load = useCallback(async () => {
     setLoading(true)
     setError(null)
+    // 先清态：避免部分失败或切换消费者时残留上一位的数据
+    setMetrics(null)
+    setMonthSeries([])
     try {
       const list = await adminApi<{ consumers: ConsumerRow[] }>('/api/admin/consumers')
       const c = list.consumers.find((x) => String(x.id) === String(id)) ?? null
       setConsumer(c)
       if (!c) {
         // 消费者不存在：提前返回，避免对 metrics 发起必得 404 的请求
-        setMetrics(null)
-        setMonthSeries([])
         setError('未找到该消费者')
         return
       }
       const end = Math.floor(Date.now() / 1000)
       const start = end - RANGE_SEC[granularity]
-      const m = await adminApi<MetricsResp>(
-        `/api/admin/consumers/${id}/metrics?window=${encodeURIComponent(statsWindow)}&granularity=${granularity}&start=${start}&end=${end}`,
-      )
-      setMetrics(m)
-      // 月视图固定用 day 粒度 + 365d 回溯，避免受当前趋势粒度限制只见 1-2 个月桶
+      // 月视图固定 day 粒度 + 365d 回溯，与趋势粒度/窗口解耦
       const monthStart = end - RANGE_SEC.month
-      const mm = await adminApi<MetricsResp>(
-        `/api/admin/consumers/${id}/metrics?window=${encodeURIComponent(statsWindow)}&granularity=day&start=${monthStart}&end=${end}`,
-      )
+      const base = `/api/admin/consumers/${id}/metrics?window=${encodeURIComponent(statsWindow)}`
+      // 并行拉取趋势序列与月序列，二者同成败，避免部分失败时展示不一致
+      const [m, mm] = await Promise.all([
+        adminApi<MetricsResp>(`${base}&granularity=${granularity}&start=${start}&end=${end}`),
+        adminApi<MetricsResp>(`${base}&granularity=day&start=${monthStart}&end=${end}`),
+      ])
+      setMetrics(m)
       setMonthSeries(mm.timeseries ?? [])
     } catch (err) {
       handleErr(err)
