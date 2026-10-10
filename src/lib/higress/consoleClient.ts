@@ -19,12 +19,17 @@ export class ConsumerConflictError extends Error {
   }
 }
 
-/** 非 2xx（除已特殊处理的 404/409）时抛出，携带 status 与响应体。 */
+/** 非 2xx（除已特殊处理的 404/409）或 HTTP 200 但信封 success=false 时抛出，携带 status 与响应体。 */
 export class HigressConsoleError extends Error {
   readonly status: number
   readonly body: unknown
   constructor(status: number, body: unknown) {
-    super(`Higress Console request failed with status ${status}`)
+    const msg = body && typeof body === 'object' && 'message' in body ? (body as { message?: unknown }).message : undefined
+    super(
+      typeof msg === 'string' && msg
+        ? `Higress Console request failed with status ${status}: ${msg}`
+        : `Higress Console request failed with status ${status}`,
+    )
     this.name = 'HigressConsoleError'
     this.status = status
     this.body = body
@@ -99,6 +104,10 @@ export class HigressConsoleClient {
       json = await res.json()
     } catch {
       json = {}
+    }
+    // HTTP 2xx 但信封显式 success=false：视为业务失败（不影响 4xx/5xx 分支的特判）
+    if (res.status >= 200 && res.status < 300 && json && typeof json === 'object' && (json as ConsoleEnvelope<unknown>).success === false) {
+      throw new HigressConsoleError(res.status, json)
     }
     return { status: res.status, json }
   }

@@ -88,4 +88,11 @@ describe('HigressConsoleClient', () => {
       new HigressConsoleClient({ baseUrl: 'http://c', username: 'u', password: 'p', fetchImpl: f }).createConsumer({ name: 'a', credential: 'k' }),
     ).rejects.toThrow(/500/)
   })
+
+  test('HTTP 200 但信封 success=false 视为失败, 错误消息透出 message', async () => {
+    const { f } = fakeFetch([{ status: 200, body: { success: false, message: 'Consumer is still in use' } }])
+    await expect(
+      new HigressConsoleClient({ baseUrl: 'http://c', username: 'u', password: 'p', fetchImpl: f }).createConsumer({ name: 'a', credential: 'k' }),
+    ).rejects.toThrow(/Consumer is still in use/)
+  })
 })
