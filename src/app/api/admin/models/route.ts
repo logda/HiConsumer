@@ -29,7 +29,9 @@ export async function POST(request: Request): Promise<Response> {
   if (!modelKey || !displayName) {
     return NextResponse.json({ error: 'model_key 与 display_name 必填且非空' }, { status: 400 })
   }
-  const enabled = body.enabled === undefined || body.enabled === null ? 1 : body.enabled ? 1 : 0
+  // enabled 可选（缺省启用）；仅显式 false/0 视为禁用，与 PATCH 的 boolean 语义保持一致
+  const enabled =
+    body.enabled === undefined || body.enabled === null ? 1 : body.enabled === false || body.enabled === 0 ? 0 : 1
   const sortOrder = typeof body.sort_order === 'number' && Number.isFinite(body.sort_order) ? body.sort_order : 0
 
   deps.modelCatalog.upsert({ model_key: modelKey, display_name: displayName, enabled, sort_order: sortOrder }, deps.clock())

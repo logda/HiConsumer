@@ -12,6 +12,9 @@ export async function PATCH(request: Request, { params }: { params: { id: string
 
   const id = Number(params.id)
   if (!Number.isInteger(id) || id <= 0) return NextResponse.json({ error: 'invalid id' }, { status: 400 })
+  if (!deps.modelCatalog.listAll().some((m) => m.id === id)) {
+    return NextResponse.json({ error: 'model not found' }, { status: 404 })
+  }
 
   let body: Record<string, unknown>
   try {

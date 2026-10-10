@@ -10,6 +10,11 @@ import type { Granularity } from '@/lib/metrics/metricsService'
 
 const GRANULARITIES = new Set<Granularity>(['hour', 'day', 'week', 'month'])
 
+/** start/end 接受纯数字 unix 秒，或可被 Date.parse 解析的 RFC3339 字符串。 */
+function isTimeParam(v: string): boolean {
+  return /^\d+$/.test(v) || !Number.isNaN(Date.parse(v))
+}
+
 export async function GET(request: Request, { params }: { params: { id: string } }): Promise<Response> {
   const g = await admin(request)
   if (g instanceof Response) return g
@@ -36,6 +41,10 @@ export async function GET(request: Request, { params }: { params: { id: string }
       byModel: await deps.metricsService.consumerByModel(name, window),
     }
     if (granularity && start && end) {
+      // start/end 为 unix 秒或 RFC3339；非法直接 400，避免误报为上游故障
+      if (!isTimeParam(start) || !isTimeParam(end)) {
+        return NextResponse.json({ error: 'start/end 非法（须为 unix 秒或 RFC3339）' }, { status: 400 })
+      }
       result.timeseries = await deps.metricsService.consumerTimeseries(name, granularity as Granularity, start, end)
     }
     return NextResponse.json(result)

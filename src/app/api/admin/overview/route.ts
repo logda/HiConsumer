@@ -17,8 +17,9 @@ export async function GET(request: Request): Promise<Response> {
   const window = url.searchParams.get('window') ?? '30d'
   const topN = Number(url.searchParams.get('topN') ?? '10')
   const soonDays = Number(url.searchParams.get('soonDays') ?? '7')
-  const n = Number.isFinite(topN) && topN > 0 ? topN : 10
-  const days = Number.isFinite(soonDays) && soonDays > 0 ? soonDays : 7
+  // 设上界，避免极大值使 horizonMs=Infinity / 查询过重
+  const n = Number.isFinite(topN) && topN > 0 ? Math.min(Math.floor(topN), 100) : 10
+  const days = Number.isFinite(soonDays) && soonDays > 0 ? Math.min(Math.floor(soonDays), 365) : 7
 
   // expiringSoon：DB 派生，独立于 Prometheus
   const nowMs = Date.now()

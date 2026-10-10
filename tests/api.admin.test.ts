@@ -117,6 +117,12 @@ describe('审批', () => {
     const r2 = await reject(authed(`http://x/api/admin/applications/${id}/reject`, 'POST', tk, { reason: 'x' }), ctx(id))
     expect(r2.status).toBe(409)
   })
+
+  test('审批/驳回不存在的申请→404', async () => {
+    const tk = await token()
+    expect((await approve(authed('http://x/a/999999/approve', 'POST', tk), ctx(999999))).status).toBe(404)
+    expect((await reject(authed('http://x/a/999999/reject', 'POST', tk, { reason: 'x' }), ctx(999999))).status).toBe(404)
+  })
 })
 
 describe('消费者管理', () => {
@@ -136,6 +142,8 @@ describe('消费者管理', () => {
 
     expect((await renew(authed(`http://x/a/${consumerId}/renew`, 'POST', tk, { validTo: '2027-01-01' }), ctx(consumerId))).status).toBe(200)
     expect((await renew(authed(`http://x/a/${consumerId}/renew`, 'POST', tk, {}), ctx(consumerId))).status).toBe(400)
+    // 过去时刻的 validTo → 400（不得变相吊销）
+    expect((await renew(authed(`http://x/a/${consumerId}/renew`, 'POST', tk, { validTo: '2000-01-01' }), ctx(consumerId))).status).toBe(400)
 
     expect((await revoke(authed(`http://x/a/${consumerId}/revoke`, 'POST', tk), ctx(consumerId))).status).toBe(200)
     expect(deps.consumers.getById(consumerId)!.status).toBe('revoked')
@@ -153,6 +161,13 @@ describe('消费者管理', () => {
     const body = await r.json()
     expect(body.summary).toHaveProperty('inputToken')
     expect(Array.isArray(body.byModel)).toBe(true)
+
+    // 非法 start/end → 400（而非误报 502）
+    const bad = await consumerMetrics(
+      authed(`http://x/api/admin/consumers/${consumerId}/metrics?granularity=day&start=abc&end=def`, 'GET', tk),
+      ctx(consumerId),
+    )
+    expect(bad.status).toBe(400)
   })
 })
 
@@ -169,6 +184,7 @@ describe('模型目录', () => {
 
     expect((await patchModel(authed(`http://x/api/admin/models/${gpt.id}`, 'PATCH', tk, { enabled: false }), ctx(gpt.id))).status).toBe(200)
     expect((await patchModel(authed(`http://x/api/admin/models/${gpt.id}`, 'PATCH', tk, { enabled: 'no' }), ctx(gpt.id))).status).toBe(400)
+    expect((await patchModel(authed('http://x/api/admin/models/999999', 'PATCH', tk, { enabled: true }), ctx(999999))).status).toBe(404)
     const after = (await (await listModels(authed('http://x/api/admin/models', 'GET', tk))).json()).models
     expect(after.find((m: { model_key: string }) => m.model_key === 'gpt-4o').enabled).toBe(0)
   })

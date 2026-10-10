@@ -31,6 +31,10 @@ export async function POST(request: Request, { params }: { params: { id: string 
   } catch (err) {
     return NextResponse.json({ error: `validTo 非法: ${(err as Error).message}` }, { status: 400 })
   }
+  // 续期目标时刻不得早于当前（否则等效变相吊销，应用 revoke）
+  if (expiresAt !== null && new Date(expiresAt).getTime() <= Date.now()) {
+    return NextResponse.json({ error: 'validTo 必须晚于当前时刻' }, { status: 400 })
+  }
 
   deps.consumerService.renew(id, expiresAt, g.admin)
   return NextResponse.json({ expiresAt })

@@ -14,6 +14,7 @@ export async function POST(request: Request, { params }: { params: { id: string 
 
   const id = Number(params.id)
   if (!Number.isInteger(id) || id <= 0) return NextResponse.json({ error: 'invalid id' }, { status: 400 })
+  if (!deps.applications.getById(id)) return NextResponse.json({ error: 'application not found' }, { status: 404 })
 
   try {
     const result = await deps.applicationService.approve(id, g.admin)
