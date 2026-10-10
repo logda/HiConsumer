@@ -16,6 +16,8 @@ build/
 *.db
 .env
 .env.local
+# 真实 K8s Secret（仅提交 secret.example.yaml）
+deploy/secret.yaml
 
 # SDD 执行账本/临时产物（git-ignored scratch）
 .superpowers/

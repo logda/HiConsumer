@@ -1,0 +1,71 @@
+import { describe, test, expect, beforeEach, vi } from 'vitest'
+
+// 用 vi.hoisted 让 mock 工厂能引用到 scheduleMock（vi.mock 会被提升到 import 之前）
+const { scheduleMock } = vi.hoisted(() => ({ scheduleMock: vi.fn((..._args: unknown[]) => ({ stop: vi.fn() })) }))
+vi.mock('node-cron', () => ({ default: { schedule: scheduleMock } }))
+
+// register() 内 getDeps()→loadConfig() 需要这些 env；用内存库隔离
+process.env.SQLITE_PATH = ':memory:'
+process.env.CONSOLE_URL = 'http://console'
+process.env.CONSOLE_ADMIN_USER = 'u'
+process.env.CONSOLE_ADMIN_PASSWORD = 'p'
+process.env.PROMETHEUS_URL = 'http://prom'
+process.env.ADMIN_USERNAME = 'admin'
+process.env.ADMIN_PASSWORD = 'pw'
+process.env.JWT_SECRET = 'test-secret'
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+const G = globalThis as any
+
+beforeEach(() => {
+  vi.resetModules()
+  scheduleMock.mockClear()
+  delete G.__higressReaperStarted
+  delete G.__higressPortalDeps
+  delete process.env.NEXT_RUNTIME
+  delete process.env.EXPIRY_SCAN_INTERVAL_MIN
+})
+
+describe('instrumentation.register（Reaper 启动接线）', () => {
+  test('nodejs runtime → 以配置间隔启动 reaper(cron.schedule)', async () => {
+    process.env.NEXT_RUNTIME = 'nodejs'
+    const { register } = await import('../src/instrumentation')
+    await register()
+    expect(scheduleMock).toHaveBeenCalledTimes(1)
+    expect(scheduleMock.mock.calls[0][0]).toBe('*/5 * * * *') // 默认 5min
+    expect(G.__higressReaperStarted).toBe(true)
+  })
+
+  test('自定义 EXPIRY_SCAN_INTERVAL_MIN 反映到 cron pattern', async () => {
+    process.env.NEXT_RUNTIME = 'nodejs'
+    process.env.EXPIRY_SCAN_INTERVAL_MIN = '10'
+    const { register } = await import('../src/instrumentation')
+    await register()
+    expect(scheduleMock.mock.calls[0][0]).toBe('*/10 * * * *')
+  })
+
+  test('重复 register 幂等（globalThis 守卫，dev 热重载安全）', async () => {
+    process.env.NEXT_RUNTIME = 'nodejs'
+    const { register } = await import('../src/instrumentation')
+    await register()
+    await register()
+    expect(scheduleMock).toHaveBeenCalledTimes(1)
+  })
+
+  test('非 nodejs runtime（edge）→ 提前返回，不构造 deps', async () => {
+    process.env.NEXT_RUNTIME = 'edge'
+    const { register } = await import('../src/instrumentation')
+    await register()
+    expect(scheduleMock).not.toHaveBeenCalled()
+    expect(G.__higressPortalDeps).toBeUndefined()
+  })
+
+  test('启动异常被吞（缺 env 也不让服务崩溃）', async () => {
+    process.env.NEXT_RUNTIME = 'nodejs'
+    delete process.env.CONSOLE_URL // loadConfig 将抛 Missing required env var
+    const { register } = await import('../src/instrumentation')
+    await expect(register()).resolves.toBeUndefined()
+    expect(scheduleMock).not.toHaveBeenCalled()
+  })
+})
+/* eslint-enable @typescript-eslint/no-explicit-any */

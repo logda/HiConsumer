@@ -1,0 +1,71 @@
+# 单副本部署（硬约束）：Reaper 内嵌于本进程，多副本会导致重复扫描/重复删网关凭证。
+# 策略用 Recreate：ReadWriteOnce PVC 同一时刻只能被一个 Pod 挂载，滚动更新会因卷独占而死锁。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: higress-consumer-portal
+  labels:
+    app: higress-consumer-portal
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: higress-consumer-portal
+  template:
+    metadata:
+      labels:
+        app: higress-consumer-portal
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001 # 使 PVC 卷对容器内 nextjs(1001) 可写
+      containers:
+        - name: portal
+          # TODO: 替换为你的镜像仓库地址与标签
+          image: higress-consumer-portal:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+          envFrom:
+            - configMapRef:
+                name: higress-consumer-portal-config
+            - secretRef:
+                name: higress-consumer-portal-secret
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          # 就绪探针打公开只读端点：验证 config 已加载且 SQLite 可打开
+          readinessProbe:
+            httpGet:
+              path: /api/models?enabled=1
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          # 存活探针打门户首页（客户端组件，恒 200）
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: higress-consumer-portal-data

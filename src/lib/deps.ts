@@ -14,6 +14,7 @@ import { PrometheusClient } from './metrics/prometheusClient'
 import { MetricsService } from './metrics/metricsService'
 import { ConsumerService } from './services/consumerService'
 import { ApplicationService } from './services/applicationService'
+import { Reaper } from './reaper/reaper'
 import { generateApplyCode } from './code'
 
 export interface Deps {
@@ -28,6 +29,8 @@ export interface Deps {
   consumerService: ConsumerService
   applicationService: ApplicationService
   metricsService: MetricsService
+  /** 到期回收器（仅构造，不启动）；由 instrumentation.register() 在服务启动时 start。 */
+  reaper: Reaper
   clock: () => string
 }
 
@@ -64,6 +67,7 @@ export function getDeps(): Deps {
     tz: config.timezone,
   })
   const metricsService = new MetricsService({ prom, consumers, applications })
+  const reaper = new Reaper({ consumers, consumerService, clock })
 
   G.__higressPortalDeps = {
     config,
@@ -77,6 +81,7 @@ export function getDeps(): Deps {
     consumerService,
     applicationService,
     metricsService,
+    reaper,
     clock,
   }
   return G.__higressPortalDeps

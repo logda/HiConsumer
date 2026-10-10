@@ -1,0 +1,15 @@
+# 集群内暴露 3000。对外发布请自行叠加 Ingress / Higress 路由（含 TLS 与访问控制）。
+apiVersion: v1
+kind: Service
+metadata:
+  name: higress-consumer-portal
+  labels:
+    app: higress-consumer-portal
+spec:
+  type: ClusterIP
+  selector:
+    app: higress-consumer-portal
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

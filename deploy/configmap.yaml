@@ -1,0 +1,20 @@
+# 非敏感配置。敏感项（Console 凭证 / 管理员账密 / JWT 密钥）见 secret.example.yaml。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: higress-consumer-portal-config
+  labels:
+    app: higress-consumer-portal
+data:
+  # SQLite 落在 PVC 挂载点 /data 下
+  SQLITE_PATH: "/data/app.sqlite"
+  # Higress Console 地址（K8s 内一般为 <svc>.<ns>.svc.cluster.local:8080）
+  CONSOLE_URL: "http://higress-console.higress-system.svc.cluster.local:8080"
+  # Prometheus 地址（Higress ai-statistics 指标来源）
+  PROMETHEUS_URL: "http://prometheus-server.monitoring.svc.cluster.local:9090"
+  # 到期扫描间隔（分钟）
+  EXPIRY_SCAN_INTERVAL_MIN: "5"
+  # 有效期日期换算时区
+  TIMEZONE: "Asia/Shanghai"
+  # 可选：审批/到期通知 webhook（留空则不通知）
+  # NOTIFY_WEBHOOK_URL: ""

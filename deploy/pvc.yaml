@@ -1,0 +1,14 @@
+# SQLite 持久卷。单副本 + ReadWriteOnce：Reaper 内嵌进程要求全局唯一写入者。
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: higress-consumer-portal-data
+  labels:
+    app: higress-consumer-portal
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  # storageClassName: standard   # 按集群实际 StorageClass 填写/取消注释
