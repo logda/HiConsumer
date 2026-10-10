@@ -1,0 +1,15 @@
+# Higress 开源 fork 本身是独立 git 仓库，不纳入本项目版本控制
+higress/
+
+# 依赖与构建产物
+node_modules/
+.next/
+dist/
+build/
+
+# 本地数据与环境
+*.sqlite
+*.sqlite3
+*.db
+.env
+.env.local
