@@ -13,3 +13,6 @@ build/
 *.db
 .env
 .env.local
+
+# SDD 执行账本/临时产物（git-ignored scratch）
+.superpowers/
