@@ -1,0 +1,95 @@
+import { describe, test, expect } from 'vitest'
+import { openDb } from '../src/lib/db'
+import { ConsumersRepo } from '../src/lib/db/consumers.repo'
+import { Reaper } from '../src/lib/reaper/reaper'
+
+interface Row {
+  name: string
+  exp: string | null
+  vt?: 'long' | 'short'
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function setup(rows: Row[], expireImpl: any) {
+  const db = openDb(':memory:')
+  const cons = new ConsumersRepo(db)
+  rows.forEach((r, i) =>
+    cons.insert({
+      application_id: i + 1,
+      consumer_name: r.name,
+      credential_mask: 'm',
+      validity_type: r.vt ?? 'short',
+      status: 'active',
+      issued_at: 't',
+      expires_at: r.exp,
+      higress_synced: 1,
+    }),
+  )
+  return {
+    cons,
+    reaper: new Reaper({
+      consumers: cons,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      consumerService: { expire: expireImpl } as any,
+      clock: () => '2026-10-10T00:00:00.000Z',
+    }),
+  }
+}
+
+describe('Reaper', () => {
+  test('只失效过期短期, 跳过长期与未过期', async () => {
+    const expired: string[] = []
+    const { reaper } = setup(
+      [
+        { name: 'a', exp: '2026-10-01T00:00:00.000Z' },
+        { name: 'b', exp: '2026-12-01T00:00:00.000Z' },
+        { name: 'c', exp: null, vt: 'long' },
+      ],
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      async (c: any) => {
+        expired.push(c.consumer_name)
+      },
+    )
+    const n = await reaper.scanAndExpire()
+    expect(n).toBe(1)
+    expect(expired).toEqual(['a'])
+  })
+
+  test('单条失败不中断整批', async () => {
+    const { reaper } = setup(
+      [
+        { name: 'a', exp: '2026-10-01T00:00:00.000Z' },
+        { name: 'b', exp: '2026-10-02T00:00:00.000Z' },
+      ],
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      async (c: any) => {
+        if (c.consumer_name === 'a') throw new Error('down')
+      },
+    )
+    const n = await reaper.scanAndExpire()
+    expect(n).toBe(1)
+  })
+
+  test('in-flight 锁: 并发第二次调用返回0', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    const { reaper } = setup([{ name: 'a', exp: '2026-10-01T00:00:00.000Z' }], async () => {
+      await gate
+    })
+    const p1 = reaper.scanAndExpire()
+    const p2 = reaper.scanAndExpire()
+    release()
+    expect(await p2).toBe(0)
+    expect(await p1).toBe(1)
+  })
+
+  test('锁在完成/异常后释放, 后续可再跑', async () => {
+    let fail = true
+    const { reaper } = setup([{ name: 'a', exp: '2026-10-01T00:00:00.000Z' }], async () => {
+      if (fail) throw new Error('boom')
+    })
+    expect(await reaper.scanAndExpire()).toBe(0) // 单条失败 → 0, 但锁应释放
+    fail = false
+    expect(await reaper.scanAndExpire()).toBe(1)
+  })
+})
