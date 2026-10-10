@@ -92,4 +92,20 @@ describe('Reaper', () => {
     fail = false
     expect(await reaper.scanAndExpire()).toBe(1)
   })
+
+  test('扫描层失败(DB读抛错) → resolve 0, 不冒泡 rejection, 锁释放', async () => {
+    const reaper = new Reaper({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      consumers: {
+        listActiveShortExpired: () => {
+          throw new Error('SQLITE_BUSY')
+        },
+      } as any,
+      consumerService: { expire: async () => {} },
+      clock: () => '2026-10-10T00:00:00.000Z',
+    })
+    await expect(reaper.scanAndExpire()).resolves.toBe(0)
+    // 锁已释放：再跑一次仍是 resolve(而非死锁返回)
+    await expect(reaper.scanAndExpire()).resolves.toBe(0)
+  })
 })

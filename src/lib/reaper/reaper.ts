@@ -41,10 +41,15 @@ export class Reaper {
           await this.deps.consumerService.expire(c, ACTOR)
           count++
         } catch {
-          // 单条失败继续；错误已在 ConsumerService.expire 内审计 sync_failed
+          // 单条失败继续；错误已在 ConsumerService.expire 内审计 sync_failed，该条保持 active 下轮重试
         }
       }
       return count
+    } catch (err) {
+      // 扫描层失败（clock/DB 读，如 SQLITE_BUSY/IO 异常）：隔离并返回 0，下轮重试。
+      // 绝不让 rejection 冒泡——cron 回调丢弃 promise 时会触发 unhandledRejection 使单副本进程崩溃。
+      console.error('[reaper] scan failed', err)
+      return 0
     } finally {
       this.inFlight = false
     }
@@ -55,7 +60,8 @@ export class Reaper {
     this.stop()
     const pattern = `*/${intervalMin} * * * *`
     this.task = cron.schedule(pattern, () => {
-      void this.scanAndExpire()
+      // 兜底 catch：scanAndExpire 已内部隔离，此处防御任何意外 rejection
+      void this.scanAndExpire().catch((err) => console.error('[reaper] unexpected scan error', err))
     })
   }
 
