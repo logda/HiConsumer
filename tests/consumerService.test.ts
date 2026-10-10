@@ -59,6 +59,27 @@ describe('ConsumerService', () => {
     })
     await expect(svc.issue(app)).rejects.toThrow('boom')
     expect(new ConsumersRepo(db).getByApplicationId(7)).toBeUndefined()
+    expect(new AuditRepo(db).listFor('application', 7).some((a) => a.action === 'sync_failed')).toBe(true)
+  })
+
+  test('issue 409 自愈第二次 create 仍失败: 不落行 + sync_failed + 抛错', async () => {
+    const { ConsumerConflictError } = await import('../src/lib/higress/consoleClient')
+    let n = 0
+    const calls: string[] = []
+    const { svc, db } = mk({
+      createConsumer: async () => {
+        calls.push('create')
+        if (n++ === 0) throw new ConsumerConflictError('x')
+        throw new Error('still failing')
+      },
+      deleteConsumer: async () => {
+        calls.push('delete')
+      },
+    })
+    await expect(svc.issue(app)).rejects.toThrow('still failing')
+    expect(calls).toEqual(['create', 'delete', 'create'])
+    expect(new ConsumersRepo(db).getByApplicationId(7)).toBeUndefined()
+    expect(new AuditRepo(db).listFor('application', 7).some((a) => a.action === 'sync_failed')).toBe(true)
   })
 
   test('issue 遇 409: 先 delete 再 create', async () => {
@@ -117,7 +138,7 @@ describe('ConsumerService', () => {
     expect(new AuditRepo(db).listFor('consumer', c.id).some((a) => a.action === 'revoke')).toBe(true)
   })
 
-  test('expire console 失败: 保持 active + 抛错', async () => {
+  test('expire console 失败: 保持 active + 抛错 + sync_failed', async () => {
     const { svc, db } = mk({
       createConsumer: async () => {},
       deleteConsumer: async () => {
@@ -128,5 +149,6 @@ describe('ConsumerService', () => {
     const c = new ConsumersRepo(db).getByApplicationId(7)!
     await expect(svc.expire(c, 'system-reaper')).rejects.toThrow('net down')
     expect(new ConsumersRepo(db).getById(c.id)!.status).toBe('active')
+    expect(new AuditRepo(db).listFor('consumer', c.id).some((a) => a.action === 'sync_failed')).toBe(true)
   })
 })

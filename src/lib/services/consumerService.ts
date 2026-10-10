@@ -69,6 +69,9 @@ export class ConsumerService {
     }
     const name = generateConsumerName(app.id, app.business_system)
     const credential = generateCredential()
+    // 先算后变：到期时刻的计算/校验必须在任何网关副作用之前，
+    // 否则 create 成功后再抛错会留下网关有、DB 无的僵尸凭证。
+    const expiresAt = computeExpiresAt(app.validity_type, app.valid_to, tz)
     const payload = { name, credential }
 
     try {
@@ -102,7 +105,7 @@ export class ConsumerService {
       validity_type: app.validity_type,
       status: 'active',
       issued_at: clock(),
-      expires_at: computeExpiresAt(app.validity_type, app.valid_to, tz),
+      expires_at: expiresAt,
       higress_synced: 1,
     })
     const row = consumers.getByApplicationId(app.id)!
