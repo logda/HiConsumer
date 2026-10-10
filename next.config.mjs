@@ -1,4 +1,11 @@
 /** @type {import('next').NextConfig} */
+import { builtinModules } from 'node:module'
+
+// node 内置模块名集合（同时覆盖裸名与 node: 前缀），用于 edge 构建外置。
+const NODE_BUILTINS = new Set(builtinModules)
+const isNodeBuiltin = (request) =>
+  request.startsWith('node:') || NODE_BUILTINS.has(request)
+
 const nextConfig = {
   output: 'standalone',
   reactStrictMode: true,
@@ -16,12 +23,11 @@ const nextConfig = {
     // 这些在 edge 运行时均无法解析。将它们标为 external，令 edge 构建跳过打包。
     // edge 变体因 register() 的 NEXT_RUNTIME==='nodejs' 守卫永不真正执行该 import，只需能编译通过。
     if (nextRuntime === 'edge') {
-      const NODE_BUILTINS = /^(node:)?(fs|path|crypto|os|util|stream|events|buffer|child_process|http|https|net|tls|url|zlib|dns|assert|querystring)$/
       const NATIVE_PKGS = ['better-sqlite3', 'bindings', 'file-uri-to-path', 'node-cron']
       config.externals = [
         ...(config.externals ?? []),
         ({ request }, callback) => {
-          if (NODE_BUILTINS.test(request) || NATIVE_PKGS.includes(request)) {
+          if (isNodeBuiltin(request) || NATIVE_PKGS.includes(request)) {
             return callback(null, `commonjs ${request}`)
           }
           callback()

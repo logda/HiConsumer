@@ -63,9 +63,13 @@ describe('instrumentation.register（Reaper 启动接线）', () => {
   test('启动异常被吞（缺 env 也不让服务崩溃）', async () => {
     process.env.NEXT_RUNTIME = 'nodejs'
     delete process.env.CONSOLE_URL // loadConfig 将抛 Missing required env var
+    // 静默被测代码的预期错误日志，保持测试输出干净；并断言异常确被记录（而非无声吞掉）
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const { register } = await import('../src/instrumentation')
     await expect(register()).resolves.toBeUndefined()
     expect(scheduleMock).not.toHaveBeenCalled()
+    expect(errSpy).toHaveBeenCalledWith('[reaper] failed to start', expect.any(Error))
+    errSpy.mockRestore()
   })
 })
 /* eslint-enable @typescript-eslint/no-explicit-any */
