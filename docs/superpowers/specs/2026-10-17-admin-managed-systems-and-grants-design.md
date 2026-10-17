@@ -93,10 +93,19 @@
   - 新增 `RequestsTrendChart`：按桶展示 `requests` 折线；`TrendChart`（Token）保持不变。
   - 新增 `RequestsMonthChart`：按自然月展示 `requests` 柱图；`MonthChart`（Token 堆叠）保持不变。
   - 新增 `RequestsByModelChart`：按模型展示 `requests` 柱图；`ByModelChart`（Token 堆叠）保持不变。
-- `src/app/admin/systems/[id]/page.tsx`：用量区渲染新增的调用量趋势图与按模型调用量图。
+- 新增 `src/app/components/ChartCard.tsx`（`'use client'`）：统一图表外壳组件，props `{ title, loading?, error?, empty?: boolean, hint?, children }`；内部按 `loading → error → empty → children` 优先级渲染占位（复用现有 `.card`/`.muted`/`.alert` 样式），消除各图重复的加载/空态/错误样板。本次新增的三张调用量图与既有 Token 图统一用 `ChartCard` 包裹。
+- `src/app/admin/systems/[id]/page.tsx`：用量区用 `ChartCard` 渲染 Token 与调用量的趋势图/自然月图/按模型图。
 - `src/app/admin/page.tsx`：总览新增「调用量 TopN」列表（结构对齐现有 Token TopN 展示）。
 
 > 说明：调用量与 Token 分图而非同轴叠加，是为避免数量级差异导致某一曲线被压平；这是刻意的可读性取舍。
+
+### 5.4 用量查询缓存（防查询放大）
+
+- 新增缓存装饰器 `src/lib/metrics/cachingProm.ts`：`class CachingPromClient implements PromPort`，包裹底层 `PrometheusClient`，对 `query`/`queryRange` 结果做**进程内短 TTL 缓存**，键为 `方法 + promql + time/start/end/step` 的稳定序列化。
+- TTL 由新增环境变量 `METRICS_CACHE_TTL_SEC` 控制（`config.ts` 解析，默认 `60`，`0` 表示禁用缓存直通底层）。基于**单副本硬约束**，进程内缓存天然一致，无跨副本失效问题。
+- 过期条目惰性淘汰（读取时判定 + 写入时顺带清理过期键），避免无界增长；不引入外部依赖。
+- 在 `deps.ts` 中把 `metricsService` 的 `prom` 依赖由裸 `PrometheusClient` 改为 `new CachingPromClient(prom, ttlSec)`；`metricsService` 与路由无需感知缓存（依赖 `PromPort` 端口不变，测试可注入直通 stub）。
+- 收益：同一页面多张图/多次刷新在 TTL 内命中缓存，显著降低对 Prometheus 的并发查询压力，为后续视图扩展留余量。
 
 ## 6. 任务3：管理员手动增删改权限
 
@@ -133,6 +142,7 @@
 - `tests/api.applications.test.ts`：schema 改为必填 `system_id`；移除新系统随单建档断言；响应无 `newSystem`。
 - `tests/api.admin.test.ts`：新增 `POST /api/admin/systems`（成功 201 / 重复编码 400 / 未授权 401）、`POST /api/admin/systems/[id]/grants`（新增/改期成功、系统不存在 404、冲突 409）、`GET /api/admin/overview` 含 `topNByRequests`。
 - `tests/metricsService.test.ts`：`consumerTimeseries`/`consumerByModel` 带 `requests`；`overviewTopNByRequests` 聚合与排序。
+- 新增 `tests/cachingProm.test.ts`：TTL 内命中缓存（底层只被调一次）、过期后重查、`ttl=0` 直通不缓存、不同 promql/时间参不串缓存。
 - 验证命令：`npm test`、`npx tsc --noEmit`、`npm run build` 全通过。
 
 ## 8. 影响面与兼容性
@@ -147,4 +157,5 @@
 - `README.md` 相应更新：
   - §4 本地开发/管理端：新增「管理端建档」「管理员手动增删改权限」说明。
   - §7 运维：申请门户不再建档；管理员改期为全自由（可缩短/转长期），仍拒绝过期日。
+  - §3 环境变量表新增 `METRICS_CACHE_TTL_SEC`（否 / 默认 `60` / 用量查询进程内缓存 TTL，`0` 禁用）。
   - §8 API 概览：新增 `POST /api/admin/systems`、`POST /api/admin/systems/[id]/grants`；`overview` 增 `topNByRequests`；申请响应字段调整。
