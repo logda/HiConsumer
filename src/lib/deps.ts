@@ -14,6 +14,7 @@ import { AuditRepo } from './db/audit.repo'
 import { GrantRepo } from './db/grants.repo'
 import { HigressConsoleClient } from './higress/consoleClient'
 import { PrometheusClient } from './metrics/prometheusClient'
+import { CachingPromClient } from './metrics/cachingProm'
 import { MetricsService } from './metrics/metricsService'
 import { ApplicationService } from './services/applicationService'
 import { RouteGrantService } from './services/routeGrantService'
@@ -70,6 +71,8 @@ export function getDeps(): Deps {
     password: config.consoleAdminPassword,
   })
   const prom = new PrometheusClient({ baseUrl: config.prometheusUrl })
+  // 用量查询走进程内短 TTL 缓存装饰器（单副本，看板高频重复查询）；ttl<=0 时直通。
+  const cachingProm = new CachingPromClient(prom, config.metricsCacheTtlSec)
 
   // 统一同步服务：不依赖其它业务服务，先建以供 applicationService（作为 SyncTriggerPort）与 reaper 注入。
   const routeGrantService = new RouteGrantService({
@@ -95,7 +98,7 @@ export function getDeps(): Deps {
     tz: config.timezone,
   })
   // 方案§7：按系统 ID 聚合用量（consumer.system_id → systems.name），系统更名不改变统计主体。
-  const metricsService = new MetricsService({ prom, consumers, systems })
+  const metricsService = new MetricsService({ prom: cachingProm, consumers, systems })
   // 巡检器与同步服务共用 grantPresence 口径；只读 repos + 读改网关名单，独立构造。
   const consistencyChecker = new ConsistencyChecker({
     grants,
