@@ -1,71 +1,79 @@
 import type { DB } from './index'
 
 export type ApplicationStatus = 'pending' | 'approved' | 'rejected' | 'cancelled'
-export type ValidityType = 'long' | 'short'
+/** 申请类型：新增 / 续期 / 撤销。一单一种操作，整体通过或驳回。 */
+export type RequestType = 'add' | 'renew' | 'revoke'
+export type InitiatedBy = 'applicant' | 'admin'
+
+/** 提交时的系统资料快照（管理员核实归属、历史追溯用）。 */
+export interface SystemSnapshot {
+  system_code: string
+  name: string
+  owner_name: string
+  owner_empno: string
+}
 
 export interface ApplicationRow {
   id: number
-  apply_code: string
+  system_id: number
+  request_type: RequestType
   applicant_name: string
   applicant_empno: string
-  business_system: string
   scenario: string
-  models: string[]
   remark: string
-  validity_type: ValidityType
-  valid_from: string | null
-  valid_to: string | null
+  initiated_by: InitiatedBy
+  system_snapshot: SystemSnapshot
   status: ApplicationStatus
   created_at: string
   decided_at: string | null
   decided_by: string | null
   reject_reason: string | null
+  revoke_reason: string | null
 }
 
 export interface NewApplication {
+  system_id: number
+  request_type: RequestType
   applicant_name: string
   applicant_empno: string
-  business_system: string
   scenario: string
-  models: string[]
   remark: string
-  validity_type: ValidityType
-  valid_from: string | null
-  valid_to: string | null
+  initiated_by?: InitiatedBy
+  system_snapshot: SystemSnapshot
+  revoke_reason?: string | null
 }
 
-interface RawRow extends Omit<ApplicationRow, 'models'> {
-  models: string
+interface RawRow extends Omit<ApplicationRow, 'system_snapshot'> {
+  system_snapshot: string
 }
 
 function hydrate(r: RawRow): ApplicationRow {
-  return { ...r, models: JSON.parse(r.models) as string[] }
+  return { ...r, system_snapshot: JSON.parse(r.system_snapshot) as SystemSnapshot }
 }
 
 export class ApplicationsRepo {
   constructor(private db: DB) {}
 
-  insert(a: NewApplication, applyCode: string, createdAt: string): number {
+  insert(a: NewApplication, createdAt: string): number {
     const info = this.db
       .prepare(
         `INSERT INTO applications
-         (apply_code, applicant_name, applicant_empno, business_system, scenario, models, remark,
-          validity_type, valid_from, valid_to, status, created_at)
-         VALUES (@apply_code,@applicant_name,@applicant_empno,@business_system,@scenario,@models,@remark,
-                 @validity_type,@valid_from,@valid_to,'pending',@created_at)`,
+         (system_id, request_type, applicant_name, applicant_empno, scenario, remark,
+          initiated_by, system_snapshot, status, created_at, revoke_reason)
+         VALUES (@system_id,@request_type,@applicant_name,@applicant_empno,@scenario,@remark,
+                 @initiated_by,@system_snapshot,'pending',@created_at,@revoke_reason)`,
       )
       .run({
-        apply_code: applyCode,
+        system_id: a.system_id,
+        request_type: a.request_type,
         applicant_name: a.applicant_name,
         applicant_empno: a.applicant_empno,
-        business_system: a.business_system,
         scenario: a.scenario,
-        models: JSON.stringify(a.models),
         remark: a.remark,
-        validity_type: a.validity_type,
-        valid_from: a.valid_from,
-        valid_to: a.valid_to,
+        initiated_by: a.initiated_by ?? 'applicant',
+        system_snapshot: JSON.stringify(a.system_snapshot),
         created_at: createdAt,
+        revoke_reason: a.revoke_reason ?? null,
       })
     return Number(info.lastInsertRowid)
   }
@@ -75,16 +83,38 @@ export class ApplicationsRepo {
     return r ? hydrate(r) : undefined
   }
 
-  getByCode(code: string): ApplicationRow | undefined {
-    const r = this.db.prepare(`SELECT * FROM applications WHERE apply_code=?`).get(code) as RawRow | undefined
-    return r ? hydrate(r) : undefined
-  }
-
   listPending(): ApplicationRow[] {
     const rows = this.db
       .prepare(`SELECT * FROM applications WHERE status='pending' ORDER BY created_at ASC, id ASC`)
       .all() as RawRow[]
     return rows.map(hydrate)
+  }
+
+  /** 某系统的全部申请，按时间倒序（系统详情页历史）。 */
+  listBySystem(systemId: number): ApplicationRow[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM applications WHERE system_id=? ORDER BY created_at DESC, id DESC`)
+      .all(systemId) as RawRow[]
+    return rows.map(hydrate)
+  }
+
+  /** 公开看板分页：可选 status 过滤，按 created_at 倒序切片。 */
+  listPage(opts: { status?: ApplicationStatus; limit: number; offset: number }): ApplicationRow[] {
+    const rows = (opts.status
+      ? this.db
+          .prepare(`SELECT * FROM applications WHERE status=? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
+          .all(opts.status, opts.limit, opts.offset)
+      : this.db
+          .prepare(`SELECT * FROM applications ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
+          .all(opts.limit, opts.offset)) as RawRow[]
+    return rows.map(hydrate)
+  }
+
+  countAll(status?: ApplicationStatus): number {
+    const row = (status
+      ? this.db.prepare(`SELECT COUNT(*) AS n FROM applications WHERE status=?`).get(status)
+      : this.db.prepare(`SELECT COUNT(*) AS n FROM applications`).get()) as { n: number }
+    return Number(row.n)
   }
 
   setDecision(

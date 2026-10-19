@@ -5,12 +5,17 @@ import { GET as listApplications } from '@/app/api/admin/applications/route'
 import { POST as approve } from '@/app/api/admin/applications/[id]/approve/route'
 import { POST as reject } from '@/app/api/admin/applications/[id]/reject/route'
 import { GET as listConsumers } from '@/app/api/admin/consumers/route'
-import { POST as revoke } from '@/app/api/admin/consumers/[id]/revoke/route'
-import { POST as renew } from '@/app/api/admin/consumers/[id]/renew/route'
 import { GET as consumerMetrics } from '@/app/api/admin/consumers/[id]/metrics/route'
+import { GET as getCredential } from '@/app/api/admin/consumers/[id]/credential/route'
+import { POST as revokeGrant } from '@/app/api/admin/consumers/[id]/grants/[grantId]/revoke/route'
 import { GET as listModels, POST as createModel } from '@/app/api/admin/models/route'
 import { PATCH as patchModel } from '@/app/api/admin/models/[id]/route'
 import { GET as overview } from '@/app/api/admin/overview/route'
+import { GET as listSystems } from '@/app/api/admin/systems/route'
+import { GET as systemDetail } from '@/app/api/admin/systems/[id]/route'
+import { POST as systemStatus } from '@/app/api/admin/systems/[id]/status/route'
+import { GET as failedGrants } from '@/app/api/admin/grants/failed/route'
+import { POST as retryGrants } from '@/app/api/admin/grants/retry/route'
 
 // route 惰性调 getDeps()→loadConfig()；备齐 env + 内存库隔离。
 process.env.SQLITE_PATH = ':memory:'
@@ -24,24 +29,26 @@ process.env.JWT_SECRET = 'test-secret'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const asReq = (r: Request) => r as any
-const ctx = (id: string | number) => ({ params: { id: String(id) } }) as any
+const ctxId = (id: string | number) => ({ params: { id: String(id) } }) as any
+const ctxGrant = (id: string | number, grantId: string | number) =>
+  ({ params: { id: String(id), grantId: String(grantId) } }) as any
 
 beforeEach(() => {
-  // 单一 fetch mock 同时服务 Console(/v1/consumers) 与 Prometheus(/api/v1/query)。
-  globalThis.fetch = (async (url: string, opts?: { method?: string }) => {
+  // 单一 fetch mock 同时服务 Console 与 Prometheus(/api/v1/query)。同步 best-effort，全放行即可。
+  globalThis.fetch = (async (url: string) => {
     const u = typeof url === 'string' ? url : String(url)
     if (u.includes('/api/v1/query')) {
       return { ok: true, status: 200, json: async () => ({ status: 'success', data: { resultType: 'vector', result: [] } }) }
-    }
-    // 签发前重名预检（C1）：单个 consumer GET 默认 404=不存在 → 不误触 name_conflict 审计。
-    if (u.includes('/v1/consumers/') && (opts?.method ?? 'GET') === 'GET') {
-      return { ok: false, status: 404, json: async () => ({ success: true, message: '', data: null }) }
     }
     return { ok: true, status: 200, json: async () => ({ success: true, message: '', data: {} }) }
   }) as any
   resetDeps()
   const deps = getDeps()
-  deps.modelCatalog.upsert({ model_key: 'qwen-turbo', display_name: 'Qwen Turbo', enabled: 1, sort_order: 1 }, deps.clock())
+  // add/renew 要求模型绑定路由；测试统一给 qwen-turbo 配置一条路由名。
+  deps.modelCatalog.upsert(
+    { model_key: 'qwen-turbo', display_name: 'Qwen Turbo', route_name: 'ai-route-qwen-turbo', enabled: 1, sort_order: 1 },
+    deps.clock(),
+  )
 })
 
 async function token(user = 'admin', pass = 'pw'): Promise<string> {
@@ -52,24 +59,25 @@ async function token(user = 'admin', pass = 'pw'): Promise<string> {
 const authed = (url: string, method: string, tk: string, body?: unknown) =>
   asReq(new Request(url, { method, headers: { Authorization: `Bearer ${tk}` }, body: body === undefined ? undefined : JSON.stringify(body) }))
 
-function seedPending(deps: Deps) {
+let codeSeq = 0
+/** 提交一张新系统 add 申请（唯一 system_code），返回 SubmitResult。 */
+function seedApplication(deps: Deps, expiresIn = '2099-12-10') {
+  const modelId = deps.modelCatalog.getByKey('qwen-turbo')!.id
   return deps.applicationService.submit({
+    new_system: { system_code: `SYS${++codeSeq}`, name: '客服助手', owner_name: '张', owner_empno: 'E1' },
+    request_type: 'add',
     applicant_name: '李',
     applicant_empno: 'E2',
-    business_system: '客服助手',
     scenario: 's',
-    models: ['qwen-turbo'],
     remark: '',
-    validity_type: 'short',
-    valid_from: '2026-10-10',
-    valid_to: '2026-12-10',
+    items: [{ model_id: modelId, requested_expires_at: expiresIn }],
   })
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
 describe('守卫', () => {
   test('未带 token 的管理接口→401', async () => {
-    const r = await approve(asReq(new Request('http://x/api/admin/applications/1/approve', { method: 'POST' })), ctx(1))
+    const r = await approve(asReq(new Request('http://x/api/admin/applications/1/approve', { method: 'POST' })), ctxId(1))
     expect(r.status).toBe(401)
   })
   test('无效 token→401', async () => {
@@ -79,7 +87,7 @@ describe('守卫', () => {
 })
 
 describe('登录', () => {
-  test('错误密码→401', async () => {
+  test('错误密码→无 token', async () => {
     expect(await token('admin', 'wrong')).toBeFalsy()
   })
   test('正确凭据→token', async () => {
@@ -88,24 +96,26 @@ describe('登录', () => {
 })
 
 describe('审批', () => {
-  test('登录→token; 带 token 审批 pending→200+credential(明文一次); 二次审批→409', async () => {
+  test('审批 pending→200 {applicationId,systemId,consumerName,firstActivated,syncPending}（不返回 credential）; 二次→409', async () => {
     const deps = getDeps()
-    const { id } = seedPending(deps)
+    const { id } = seedApplication(deps)
     const tk = await token()
 
-    const r1 = await approve(authed(`http://x/api/admin/applications/${id}/approve`, 'POST', tk), ctx(id))
+    const r1 = await approve(authed(`http://x/api/admin/applications/${id}/approve`, 'POST', tk), ctxId(id))
     expect(r1.status).toBe(200)
     const b1 = await r1.json()
-    expect(b1.credential).toMatch(/^sk-/)
+    expect(b1).toMatchObject({ applicationId: id, firstActivated: true, syncPending: true })
     expect(b1.consumerName).toBeTruthy()
+    expect(b1.systemId).toBeGreaterThan(0)
+    expect(b1).not.toHaveProperty('credential') // 方案§7：审批响应不再返回明文 Key
 
-    const r2 = await approve(authed(`http://x/api/admin/applications/${id}/approve`, 'POST', tk), ctx(id))
+    const r2 = await approve(authed(`http://x/api/admin/applications/${id}/approve`, 'POST', tk), ctxId(id))
     expect(r2.status).toBe(409)
   })
 
   test('GET applications?status=pending 列出待审批', async () => {
     const deps = getDeps()
-    seedPending(deps)
+    seedApplication(deps)
     const tk = await token()
     const r = await listApplications(authed('http://x/api/admin/applications?status=pending', 'GET', tk))
     expect(r.status).toBe(200)
@@ -113,107 +123,272 @@ describe('审批', () => {
     expect(body.applications.length).toBe(1)
   })
 
+  test('GET applications?status=pending 内嵌 items/current_grants/system_status（审批预览，方案§7）', async () => {
+    const deps = getDeps()
+    seedApplication(deps)
+    const tk = await token()
+    const r = await listApplications(authed('http://x/api/admin/applications?status=pending', 'GET', tk))
+    const app = (await r.json()).applications[0]
+    expect(app.system_status).toBe('pending') // 新系统尚未确认
+    expect(app.items[0].model_key).toBe('qwen-turbo')
+    expect(app.items[0].display_name).toBe('Qwen Turbo')
+    expect(String(app.items[0].requested_expires_at)).toContain('2099-12-10')
+    expect(app.current_grants).toEqual([]) // 尚未批准 → 无当前权限
+  })
+
   test('驳回 pending→200; 二次驳回→409', async () => {
     const deps = getDeps()
-    const { id } = seedPending(deps)
+    const { id } = seedApplication(deps)
     const tk = await token()
-    const r1 = await reject(authed(`http://x/api/admin/applications/${id}/reject`, 'POST', tk, { reason: '信息不全' }), ctx(id))
+    const r1 = await reject(authed(`http://x/api/admin/applications/${id}/reject`, 'POST', tk, { reason: '信息不全' }), ctxId(id))
     expect(r1.status).toBe(200)
-    const r2 = await reject(authed(`http://x/api/admin/applications/${id}/reject`, 'POST', tk, { reason: 'x' }), ctx(id))
+    const r2 = await reject(authed(`http://x/api/admin/applications/${id}/reject`, 'POST', tk, { reason: 'x' }), ctxId(id))
     expect(r2.status).toBe(409)
   })
 
   test('审批/驳回不存在的申请→404', async () => {
     const tk = await token()
-    expect((await approve(authed('http://x/a/999999/approve', 'POST', tk), ctx(999999))).status).toBe(404)
-    expect((await reject(authed('http://x/a/999999/reject', 'POST', tk, { reason: 'x' }), ctx(999999))).status).toBe(404)
+    expect((await approve(authed('http://x/a/999999/approve', 'POST', tk), ctxId(999999))).status).toBe(404)
+    expect((await reject(authed('http://x/a/999999/reject', 'POST', tk, { reason: 'x' }), ctxId(999999))).status).toBe(404)
   })
 
-  test('签发时网关 createConsumer 失败 → approve 502 且申请仍 pending（可重试）（I9）', async () => {
-    // consoleClient 在构造时捕获 fetch 引用（fetchImpl = opts.fetchImpl ?? fetch），
-    // 故须先装好失败 mock 再 resetDeps()+getDeps()，新 deps 才会捕获该 mock。
+  test('审批冲突（add 已有有效权限）→409', async () => {
+    const deps = getDeps()
+    const tk = await token()
+    const first = seedApplication(deps)
+    await approve(authed(`http://x/a/${first.id}/approve`, 'POST', tk), ctxId(first.id))
+    // 同一系统再提一张 add（同模型已有有效权限）→ 批准整体冲突
+    const modelId = deps.modelCatalog.getByKey('qwen-turbo')!.id
+    const second = deps.applicationService.submit({
+      system_id: first.systemId,
+      request_type: 'add',
+      applicant_name: '李', applicant_empno: 'E2', scenario: 's2', remark: '',
+      items: [{ model_id: modelId, requested_expires_at: '2099-12-10' }],
+    })
+    const r = await approve(authed(`http://x/a/${second.id}/approve`, 'POST', tk), ctxId(second.id))
+    expect(r.status).toBe(409)
+    expect(deps.applications.getById(second.id)!.status).toBe('pending') // 未落 approved
+  })
+
+  test('网关同步失败不回退审批：approve 仍 200、申请 approved、消费者 active（方案§5）', async () => {
     globalThis.fetch = (async (url: string, opts?: { method?: string }) => {
       const u = String(url)
-      const method = opts?.method ?? 'GET'
       if (u.includes('/api/v1/query')) return { ok: true, status: 200, json: async () => ({ status: 'success', data: { resultType: 'vector', result: [] } }) }
-      if (u.includes('/v1/consumers') && method === 'POST') return { ok: false, status: 500, json: async () => ({ success: false, message: 'console down' }) }
-      if (u.includes('/v1/consumers/') && method === 'GET') return { ok: false, status: 404, json: async () => ({ success: true, data: null }) }
-      return { ok: true, status: 200, json: async () => ({ success: true, message: '', data: {} }) }
+      // 网关全 500：createConsumer/allow 写入都失败
+      return { ok: false, status: 500, json: async () => ({ success: false, message: 'console down' }) }
     }) as any
     resetDeps()
     const deps = getDeps()
-    const { id } = seedPending(deps)
+    // 重置后是全新空库，须重新播种模型目录（beforeEach 的播种已随旧库丢弃）。
+    deps.modelCatalog.upsert(
+      { model_key: 'qwen-turbo', display_name: 'Qwen Turbo', route_name: 'ai-route-qwen-turbo', enabled: 1, sort_order: 1 },
+      deps.clock(),
+    )
+    const { id, systemId } = seedApplication(deps)
     const tk = await token()
-    const r = await approve(authed(`http://x/api/admin/applications/${id}/approve`, 'POST', tk), ctx(id))
-    expect(r.status).toBe(502)
-    expect(deps.applications.getById(id)!.status).toBe('pending') // 未落 approved → 可重试
-    expect(deps.consumers.getByApplicationId(id)).toBeUndefined() // 未落 consumer 行
+    const r = await approve(authed(`http://x/api/admin/applications/${id}/approve`, 'POST', tk), ctxId(id))
+    expect(r.status).toBe(200)
+    expect(deps.applications.getById(id)!.status).toBe('approved')
+    expect(deps.consumers.getBySystemId(systemId)!.status).toBe('active')
   })
 })
 
-describe('消费者管理', () => {
-  test('列表不含明文; 吊销→200, 不存在→404; 续期→200, 缺 validTo→400', async () => {
+describe('系统管理', () => {
+  test('GET systems→200 含新系统', async () => {
     const deps = getDeps()
-    const { id } = seedPending(deps)
+    const { systemId } = seedApplication(deps)
     const tk = await token()
-    const apr = await (await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctx(id))).json()
+    const r = await listSystems(authed('http://x/api/admin/systems', 'GET', tk))
+    expect(r.status).toBe(200)
+    const body = await r.json()
+    expect(body.systems.some((s: { id: number }) => s.id === systemId)).toBe(true)
+  })
+
+  test('GET systems/[id] 详情→200 {system, consumer(掩码不含明文), grants, applications}', async () => {
+    const deps = getDeps()
+    const { id, systemId } = seedApplication(deps)
+    const tk = await token()
+    await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctxId(id))
+
+    const r = await systemDetail(authed(`http://x/api/admin/systems/${systemId}`, 'GET', tk), ctxId(systemId))
+    expect(r.status).toBe(200)
+    const body = await r.json()
+    expect(body.system.id).toBe(systemId)
+    expect(body.consumer).toBeTruthy()
+    expect(body.consumer).not.toHaveProperty('credential') // 明文绝不进详情
+    expect(body.consumer.credential_mask).toMatch(/^sk-\*\*\*\*/)
+    expect(body.grants.length).toBe(1)
+    expect(body.grants[0].model_key).toBe('qwen-turbo')
+    expect(body.applications.length).toBe(1)
+    expect(Array.isArray(body.applications[0].items)).toBe(true)
+
+    // 明文经 credential 接口可取回，且与详情掩码尾号一致
+    const cred = await (await getCredential(authed(`http://x/api/admin/consumers/${body.consumer.id}/credential`, 'GET', tk), ctxId(body.consumer.id))).json()
+    expect(cred.credential).toMatch(/^sk-/)
+    expect(body.consumer.credential_mask.slice(-4)).toBe(cred.credential.slice(-4))
+  })
+
+  test('GET systems/[id] 不存在→404', async () => {
+    const tk = await token()
+    expect((await systemDetail(authed('http://x/api/admin/systems/999999', 'GET', tk), ctxId(999999))).status).toBe(404)
+  })
+
+  test('停用系统：缺原因→400; 有原因→200+disabled; 再停→409', async () => {
+    const deps = getDeps()
+    const { systemId } = seedApplication(deps)
+    const tk = await token()
+    expect((await systemStatus(authed(`http://x/a/${systemId}/status`, 'POST', tk, { action: 'disable' }), ctxId(systemId))).status).toBe(400)
+    expect((await systemStatus(authed(`http://x/a/${systemId}/status`, 'POST', tk, { action: 'disable', reason: '违规' }), ctxId(systemId))).status).toBe(200)
+    expect(deps.systems.getById(systemId)!.status).toBe('disabled')
+    expect((await systemStatus(authed(`http://x/a/${systemId}/status`, 'POST', tk, { action: 'disable', reason: 'again' }), ctxId(systemId))).status).toBe(409)
+  })
+
+  test('恢复系统：未停用→409; 停用后恢复→200+active', async () => {
+    const deps = getDeps()
+    const { systemId } = seedApplication(deps)
+    const tk = await token()
+    expect((await systemStatus(authed(`http://x/a/${systemId}/status`, 'POST', tk, { action: 'restore' }), ctxId(systemId))).status).toBe(409)
+    await systemStatus(authed(`http://x/a/${systemId}/status`, 'POST', tk, { action: 'disable', reason: 'x' }), ctxId(systemId))
+    expect((await systemStatus(authed(`http://x/a/${systemId}/status`, 'POST', tk, { action: 'restore' }), ctxId(systemId))).status).toBe(200)
+    expect(deps.systems.getById(systemId)!.status).toBe('active')
+  })
+
+  test('停用/恢复不存在系统→404; 未知 action→400', async () => {
+    const tk = await token()
+    expect((await systemStatus(authed('http://x/a/999999/status', 'POST', tk, { action: 'disable', reason: 'x' }), ctxId(999999))).status).toBe(404)
+    const deps = getDeps()
+    const { systemId } = seedApplication(deps)
+    expect((await systemStatus(authed(`http://x/a/${systemId}/status`, 'POST', tk, { action: 'bogus' }), ctxId(systemId))).status).toBe(400)
+  })
+})
+
+describe('授权撤销（管理员紧急撤销走审批链）', () => {
+  test('撤销有效授权→200 {ok,applicationId}+grant revoked; 再撤→409; 归属不符→404', async () => {
+    const deps = getDeps()
+    const { id, systemId } = seedApplication(deps)
+    const tk = await token()
+    await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctxId(id))
+    const consumer = deps.consumers.getBySystemId(systemId)!
+    const grant = deps.grants.listByConsumer(consumer.id)[0]
+
+    const r = await revokeGrant(authed(`http://x/a/${consumer.id}/grants/${grant.id}/revoke`, 'POST', tk, { reason: '滥用' }), ctxGrant(consumer.id, grant.id))
+    expect(r.status).toBe(200)
+    const body = await r.json()
+    expect(body.ok).toBe(true)
+    expect(body.applicationId).toBeGreaterThan(0)
+    expect(deps.grants.getById(grant.id)!.status).toBe('revoked')
+
+    // 已撤销，无有效权限 → 409
+    const r2 = await revokeGrant(authed(`http://x/a/${consumer.id}/grants/${grant.id}/revoke`, 'POST', tk, { reason: 'x' }), ctxGrant(consumer.id, grant.id))
+    expect(r2.status).toBe(409)
+
+    // grantId 不属于该 consumer → 404
+    const r3 = await revokeGrant(authed(`http://x/a/${consumer.id}/grants/999999/revoke`, 'POST', tk, { reason: 'x' }), ctxGrant(consumer.id, 999999))
+    expect(r3.status).toBe(404)
+  })
+})
+
+describe('补偿重试', () => {
+  test('GET grants/failed→200 数组，含 consumer_name/model_key/system（同步异常可读）', async () => {
+    // 网关全 500：approve 后权限停在 sync failed，落入 listPendingSync。
+    globalThis.fetch = (async (url: string) => {
+      const u = String(url)
+      if (u.includes('/api/v1/query')) return { ok: true, status: 200, json: async () => ({ status: 'success', data: { resultType: 'vector', result: [] } }) }
+      return { ok: false, status: 500, json: async () => ({ success: false, message: 'console down' }) }
+    }) as any
+    resetDeps()
+    const deps = getDeps()
+    deps.modelCatalog.upsert(
+      { model_key: 'qwen-turbo', display_name: 'Qwen Turbo', route_name: 'ai-route-qwen-turbo', enabled: 1, sort_order: 1 },
+      deps.clock(),
+    )
+    const { id } = seedApplication(deps)
+    const tk = await token()
+    await approve(authed(`http://x/api/admin/applications/${id}/approve`, 'POST', tk), ctxId(id))
+    const r = await failedGrants(authed('http://x/api/admin/grants/failed', 'GET', tk))
+    expect(r.status).toBe(200)
+    const grants = (await r.json()).grants
+    expect(Array.isArray(grants)).toBe(true)
+    expect(grants.length).toBeGreaterThan(0)
+    expect(grants[0].model_key).toBe('qwen-turbo')
+    expect(grants[0].system).toBe('客服助手')
+    expect(typeof grants[0].consumer_name).toBe('string')
+  })
+
+  test('POST grants/retry→200 SyncResult 形状', async () => {
+    const deps = getDeps()
+    const { id } = seedApplication(deps)
+    const tk = await token()
+    await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctxId(id))
+    const r = await retryGrants(authed('http://x/api/admin/grants/retry', 'POST', tk))
+    expect(r.status).toBe(200)
+    const body = await r.json()
+    expect(body).toHaveProperty('grantsAdded')
+    expect(body).toHaveProperty('failed')
+  })
+})
+
+describe('消费者', () => {
+  test('列表不含明文', async () => {
+    const deps = getDeps()
+    const { id, systemId } = seedApplication(deps)
+    const tk = await token()
+    await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctxId(id))
+    const cred = (await (await getCredential(authed(`http://x/api/admin/consumers/${deps.consumers.getBySystemId(systemId)!.id}/credential`, 'GET', tk), ctxId(1))).json()).credential
 
     const list = await listConsumers(authed('http://x/api/admin/consumers', 'GET', tk))
     expect(list.status).toBe(200)
     const listBody = await list.json()
     expect(listBody.consumers.length).toBe(1)
-    expect(JSON.stringify(listBody)).not.toContain(apr.credential) // 只有掩码
-
-    const consumerId = listBody.consumers[0].id
-
-    expect((await renew(authed(`http://x/a/${consumerId}/renew`, 'POST', tk, { validTo: '2027-01-01' }), ctx(consumerId))).status).toBe(200)
-    expect((await renew(authed(`http://x/a/${consumerId}/renew`, 'POST', tk, {}), ctx(consumerId))).status).toBe(400)
-    // 过去时刻的 validTo → 400（不得变相吊销）
-    expect((await renew(authed(`http://x/a/${consumerId}/renew`, 'POST', tk, { validTo: '2000-01-01' }), ctx(consumerId))).status).toBe(400)
-
-    expect((await revoke(authed(`http://x/a/${consumerId}/revoke`, 'POST', tk), ctx(consumerId))).status).toBe(200)
-    expect(deps.consumers.getById(consumerId)!.status).toBe('revoked')
-    expect((await revoke(authed('http://x/a/999/revoke', 'POST', tk), ctx(999))).status).toBe(404)
+    expect(JSON.stringify(listBody)).not.toContain(cred) // 只有掩码
   })
 
-  test('metrics→200 {summary, byModel}', async () => {
+  test('揭示接口: 未授权→401; consumer 不存在→404', async () => {
     const deps = getDeps()
-    const { id } = seedPending(deps)
+    const { id, systemId } = seedApplication(deps)
     const tk = await token()
-    await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctx(id))
-    const consumerId = deps.consumers.getByApplicationId(id)!.id
-    const r = await consumerMetrics(authed(`http://x/api/admin/consumers/${consumerId}/metrics?window=30d`, 'GET', tk), ctx(consumerId))
+    await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctxId(id))
+    const consumerId = deps.consumers.getBySystemId(systemId)!.id
+
+    const unauth = await getCredential(
+      asReq(new Request(`http://x/api/admin/consumers/${consumerId}/credential`, { method: 'GET' })),
+      ctxId(consumerId),
+    )
+    expect(unauth.status).toBe(401)
+    const nf = await getCredential(authed('http://x/api/admin/consumers/999999/credential', 'GET', tk), ctxId(999999))
+    expect(nf.status).toBe(404)
+  })
+
+  test('揭示接口: 未开通(reserved)消费者 credential 为 null→200 {credential:null}', async () => {
+    const deps = getDeps()
+    const tk = await token()
+    const systemId = deps.systems.insert(
+      { system_code: 'NOCRED', name: '未开通', owner_name: '王', owner_empno: 'E9', status: 'pending' },
+      deps.clock(),
+    )
+    const consumerId = deps.consumers.reserve({ system_id: systemId, consumer_name: 'agent-nocred', created_at: deps.clock() })
+    const r = await getCredential(authed(`http://x/api/admin/consumers/${consumerId}/credential`, 'GET', tk), ctxId(consumerId))
+    expect(r.status).toBe(200)
+    expect(await r.json()).toEqual({ credential: null })
+  })
+
+  test('metrics→200 {summary, byModel}; 非法 start/end→400', async () => {
+    const deps = getDeps()
+    const { id, systemId } = seedApplication(deps)
+    const tk = await token()
+    await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctxId(id))
+    const consumerId = deps.consumers.getBySystemId(systemId)!.id
+    const r = await consumerMetrics(authed(`http://x/api/admin/consumers/${consumerId}/metrics?window=30d`, 'GET', tk), ctxId(consumerId))
     expect(r.status).toBe(200)
     const body = await r.json()
     expect(body.summary).toHaveProperty('inputToken')
     expect(Array.isArray(body.byModel)).toBe(true)
 
-    // 非法 start/end → 400（而非误报 502）
     const bad = await consumerMetrics(
       authed(`http://x/api/admin/consumers/${consumerId}/metrics?granularity=day&start=abc&end=def`, 'GET', tk),
-      ctx(consumerId),
+      ctxId(consumerId),
     )
     expect(bad.status).toBe(400)
-  })
-
-  test('renew 守卫: 长期 consumer→400, 已吊销→409（I5）', async () => {
-    const deps = getDeps()
-    const tk = await token()
-    // 长期申请 → approve → validity_type=long
-    const longId = deps.applicationService.submit({
-      applicant_name: '王', applicant_empno: 'E9', business_system: '长期系统', scenario: 's',
-      models: ['qwen-turbo'], remark: '', validity_type: 'long', valid_from: null, valid_to: null,
-    }).id
-    await approve(authed(`http://x/a/${longId}/approve`, 'POST', tk), ctx(longId))
-    const longCid = deps.consumers.getByApplicationId(longId)!.id
-    expect((await renew(authed(`http://x/a/${longCid}/renew`, 'POST', tk, { validTo: '2030-01-01' }), ctx(longCid))).status).toBe(400)
-
-    // 短期 → approve → revoke → renew 应 409
-    const { id: shortId } = seedPending(deps)
-    await approve(authed(`http://x/a/${shortId}/approve`, 'POST', tk), ctx(shortId))
-    const shortCid = deps.consumers.getByApplicationId(shortId)!.id
-    await revoke(authed(`http://x/a/${shortCid}/revoke`, 'POST', tk), ctx(shortCid))
-    expect((await renew(authed(`http://x/a/${shortCid}/renew`, 'POST', tk, { validTo: '2030-01-01' }), ctx(shortCid))).status).toBe(409)
   })
 })
 
@@ -228,19 +403,18 @@ describe('模型目录', () => {
     const gpt = models.find((m: { model_key: string }) => m.model_key === 'gpt-4o')
     expect(gpt).toBeTruthy()
 
-    expect((await patchModel(authed(`http://x/api/admin/models/${gpt.id}`, 'PATCH', tk, { enabled: false }), ctx(gpt.id))).status).toBe(200)
-    expect((await patchModel(authed(`http://x/api/admin/models/${gpt.id}`, 'PATCH', tk, { enabled: 'no' }), ctx(gpt.id))).status).toBe(400)
-    expect((await patchModel(authed('http://x/api/admin/models/999999', 'PATCH', tk, { enabled: true }), ctx(999999))).status).toBe(404)
+    expect((await patchModel(authed(`http://x/api/admin/models/${gpt.id}`, 'PATCH', tk, { enabled: false }), ctxId(gpt.id))).status).toBe(200)
+    expect((await patchModel(authed(`http://x/api/admin/models/${gpt.id}`, 'PATCH', tk, { enabled: 'no' }), ctxId(gpt.id))).status).toBe(400)
+    expect((await patchModel(authed('http://x/api/admin/models/999999', 'PATCH', tk, { enabled: true }), ctxId(999999))).status).toBe(404)
     const after = (await (await listModels(authed('http://x/api/admin/models', 'GET', tk))).json()).models
     expect(after.find((m: { model_key: string }) => m.model_key === 'gpt-4o').enabled).toBe(0)
   })
 
-  test('POST 已禁用模型仅改显示名（不传 enabled）→ 保持禁用, 不重新上架（I8）', async () => {
+  test('POST 已禁用模型仅改显示名（不传 enabled）→ 保持禁用（I8）', async () => {
     const tk = await token()
     await createModel(authed('http://x/api/admin/models', 'POST', tk, { model_key: 'legacy', display_name: 'Legacy', enabled: false }))
     let models = (await (await listModels(authed('http://x/api/admin/models', 'GET', tk))).json()).models
     expect(models.find((m: { model_key: string }) => m.model_key === 'legacy').enabled).toBe(0)
-    // 仅改显示名，不带 enabled/sort_order → 应沿用旧值（仍禁用）
     expect((await createModel(authed('http://x/api/admin/models', 'POST', tk, { model_key: 'legacy', display_name: 'Legacy v2' }))).status).toBe(201)
     models = (await (await listModels(authed('http://x/api/admin/models', 'GET', tk))).json()).models
     const legacy = models.find((m: { model_key: string }) => m.model_key === 'legacy')
@@ -258,5 +432,20 @@ describe('总览', () => {
     expect(Array.isArray(body.topN)).toBe(true)
     expect(Array.isArray(body.byBusinessSystem)).toBe(true)
     expect(Array.isArray(body.expiringSoon)).toBe(true)
+  })
+
+  test('expiringSoon 基于当前权限到期日派生（含系统名）', async () => {
+    const deps = getDeps()
+    const tk = await token()
+    // 3 天后到期 → 落入默认 7 天窗口
+    const soon = new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10)
+    const { id, systemId } = seedApplication(deps, soon)
+    await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctxId(id))
+
+    const r = await overview(authed('http://x/api/admin/overview?soonDays=7', 'GET', tk))
+    const body = await r.json()
+    expect(body.expiringSoon.length).toBe(1)
+    expect(body.expiringSoon[0].system).toBe('客服助手')
+    expect(body.expiringSoon[0].system_id).toBe(systemId)
   })
 })

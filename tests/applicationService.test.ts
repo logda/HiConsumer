@@ -1,116 +1,396 @@
 import { describe, test, expect } from 'vitest'
-import { openDb } from '../src/lib/db'
-import { ApplicationsRepo } from '../src/lib/db/applications.repo'
+import { openDb, type DB } from '../src/lib/db'
+import { SystemsRepo } from '../src/lib/db/systems.repo'
 import { ConsumersRepo } from '../src/lib/db/consumers.repo'
+import { ApplicationsRepo } from '../src/lib/db/applications.repo'
+import { ApplicationItemsRepo } from '../src/lib/db/applicationItems.repo'
+import { GrantRepo } from '../src/lib/db/grants.repo'
+import { ModelCatalogRepo } from '../src/lib/db/modelCatalog.repo'
 import { AuditRepo } from '../src/lib/db/audit.repo'
-import { ApplicationService, InvalidStateError } from '../src/lib/services/applicationService'
+import {
+  ApplicationService,
+  InvalidStateError,
+  BusinessRuleError,
+  isInvalidStateError,
+  isBusinessRuleError,
+  normalizeSystemCode,
+  type SubmitInput,
+} from '../src/lib/services/applicationService'
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const input: any = {
-  applicant_name: '张',
-  applicant_empno: 'E1',
-  business_system: '订单助手',
-  scenario: 's',
-  models: ['qwen-turbo'],
-  remark: '',
-  validity_type: 'short',
-  valid_from: '2026-10-10',
-  valid_to: '2026-10-20',
+const TZ = 'Asia/Shanghai'
+const NOW = '2026-10-10T00:00:00.000Z'
+
+interface Ctx {
+  svc: ApplicationService
+  db: DB
+  systems: SystemsRepo
+  consumers: ConsumersRepo
+  applications: ApplicationsRepo
+  items: ApplicationItemsRepo
+  grants: GrantRepo
+  models: ModelCatalogRepo
+  audit: AuditRepo
+  syncCalls: string[]
+  turbo: number
+  max: number
+  noroute: number
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function mk(issueImpl: any) {
+function mk(syncImpl: (actor: string) => Promise<void> = async () => {}): Ctx {
   const db = openDb(':memory:')
-  const cons = new ConsumersRepo(db)
+  const systems = new SystemsRepo(db)
+  const consumers = new ConsumersRepo(db)
+  const applications = new ApplicationsRepo(db)
+  const items = new ApplicationItemsRepo(db)
+  const grants = new GrantRepo(db)
+  const models = new ModelCatalogRepo(db)
+  const audit = new AuditRepo(db)
+  models.upsert({ model_key: 'qwen-turbo', display_name: 'Turbo', route_name: 'r-turbo', enabled: 1, sort_order: 1 }, NOW)
+  models.upsert({ model_key: 'qwen-max', display_name: 'Max', route_name: 'r-max', enabled: 1, sort_order: 2 }, NOW)
+  models.upsert({ model_key: 'no-route', display_name: 'NoRoute', route_name: null, enabled: 1, sort_order: 3 }, NOW)
+  const syncCalls: string[] = []
   const svc = new ApplicationService({
-    applications: new ApplicationsRepo(db),
-    consumers: cons,
-    audit: new AuditRepo(db),
-    clock: () => '2026-10-10T00:00:00.000Z',
-    codeGen: () => 'ABCD1234',
-    tz: 'Asia/Shanghai',
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    consumerService: { issue: issueImpl, revoke: async () => {}, renew: () => {}, expire: async () => {} } as any,
+    db,
+    systems,
+    consumers,
+    applications,
+    items,
+    grants,
+    modelCatalog: models,
+    audit,
+    sync: {
+      trigger: async (actor: string) => {
+        syncCalls.push(actor)
+        await syncImpl(actor)
+      },
+    },
+    clock: () => NOW,
+    tz: TZ,
+    genCredential: () => 'sk-DETERMINISTIC-KEY-0001',
   })
-  return { svc, db, cons }
+  return {
+    svc, db, systems, consumers, applications, items, grants, models, audit, syncCalls,
+    turbo: models.getByKey('qwen-turbo')!.id,
+    max: models.getByKey('qwen-max')!.id,
+    noroute: models.getByKey('no-route')!.id,
+  }
 }
 
-describe('ApplicationService', () => {
-  test('submit 落 pending 并返回 applyCode', () => {
-    const { svc, db } = mk(async () => ({ credential: 'sk-x', consumerName: 'agent-7' }))
-    const r = svc.submit(input)
-    expect(r.applyCode).toBe('ABCD1234')
-    expect(new ApplicationsRepo(db).getByCode('ABCD1234')!.status).toBe('pending')
+const newSys = { system_code: 'ORDER-HELPER', name: '订单助手', owner_name: '张三', owner_empno: 'E1' }
+function submitInput(over: Partial<SubmitInput> = {}): SubmitInput {
+  return {
+    new_system: newSys,
+    request_type: 'add',
+    applicant_name: '张三',
+    applicant_empno: 'E1',
+    scenario: '客服',
+    remark: '',
+    items: [{ model_id: 1, requested_expires_at: '2026-12-31' }],
+    ...over,
+  }
+}
+
+describe('ApplicationService.submit', () => {
+  test('新系统首次提交: 原子建 pending 系统 + reserved 消费者 + 申请 + 明细', () => {
+    const c = mk()
+    const r = c.svc.submit(submitInput({ items: [{ model_id: c.turbo, requested_expires_at: '2026-12-31' }] }))
+    expect(r.newSystem).toBe(true)
+    expect(r.systemStatus).toBe('pending')
+    const sys = c.systems.getById(r.systemId)!
+    expect(sys.status).toBe('pending')
+    expect(sys.system_code).toBe('ORDER-HELPER')
+    const consumer = c.consumers.getBySystemId(r.systemId)!
+    expect(consumer.status).toBe('reserved')
+    expect(consumer.credential).toBeNull()
+    expect(consumer.consumer_name).toBe('agent-order-helper')
+    const app = c.applications.getById(r.id)!
+    expect(app.status).toBe('pending')
+    expect(app.system_snapshot).toEqual({ system_code: 'ORDER-HELPER', name: '订单助手', owner_name: '张三', owner_empno: 'E1' })
+    const its = c.items.listByApplication(r.id)
+    expect(its).toHaveLength(1)
+    expect(its[0].model_id).toBe(c.turbo)
+    expect(its[0].requested_expires_at).toBe('2026-12-31T15:59:59.000Z') // tz 归一化到 UTC
   })
 
-  test('approve 成功→approved, 返回明文一次', async () => {
-    const { svc, db } = mk(async () => ({ credential: 'sk-plain', consumerName: 'agent-7' }))
-    const { id } = svc.submit(input)
-    const r = await svc.approve(id, 'admin')
-    expect(r.credential).toBe('sk-plain')
-    expect(new ApplicationsRepo(db).getById(id)!.status).toBe('approved')
+  test('已有系统再次提交: 复用同一消费者, 不新建', () => {
+    const c = mk()
+    const first = c.svc.submit(submitInput())
+    const second = c.svc.submit(submitInput({ system_id: first.systemId, new_system: undefined, items: [{ model_id: c.max }] }))
+    expect(second.newSystem).toBe(false)
+    expect(second.systemId).toBe(first.systemId)
+    expect(c.consumers.listAll()).toHaveLength(1) // 仍只有一个消费者
   })
 
-  test('approve 时 issue 抛错→保持 pending', async () => {
-    const { svc, db } = mk(async () => {
-      throw new Error('console down')
+  test('重复系统编码 → BusinessRuleError, 提示选择已有系统', () => {
+    const c = mk()
+    c.svc.submit(submitInput())
+    expect(() => c.svc.submit(submitInput())).toThrow(BusinessRuleError)
+  })
+
+  test('同一申请重复模型 → BusinessRuleError', () => {
+    const c = mk()
+    expect(() =>
+      c.svc.submit(submitInput({ items: [{ model_id: c.turbo }, { model_id: c.turbo }] })),
+    ).toThrow(BusinessRuleError)
+  })
+
+  test('空明细 → BusinessRuleError', () => {
+    const c = mk()
+    expect(() => c.svc.submit(submitInput({ items: [] }))).toThrow(BusinessRuleError)
+  })
+
+  test('新增/续期: 模型未绑定路由被拒; 撤销: 不要求路由', () => {
+    const c = mk()
+    expect(() => c.svc.submit(submitInput({ items: [{ model_id: c.noroute }] }))).toThrow(BusinessRuleError)
+    // 先建一个合法系统，再验证撤销同一未绑定路由模型不报错（模型存在即可）
+    const r = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    expect(() =>
+      c.svc.submit(submitInput({ system_id: r.systemId, new_system: undefined, request_type: 'revoke', items: [{ model_id: c.noroute }] })),
+    ).not.toThrow()
+  })
+
+  test('停用系统禁止提交新增; 允许撤销', () => {
+    const c = mk()
+    const r = c.svc.submit(submitInput())
+    c.systems.setStatus(r.systemId, 'disabled', NOW, '整改')
+    expect(() => c.svc.submit(submitInput({ system_id: r.systemId, new_system: undefined, items: [{ model_id: c.max }] }))).toThrow(BusinessRuleError)
+    expect(() =>
+      c.svc.submit(submitInput({ system_id: r.systemId, new_system: undefined, request_type: 'revoke', items: [{ model_id: c.turbo }] })),
+    ).not.toThrow()
+  })
+})
+
+describe('ApplicationService.approve', () => {
+  test('首次批准新增: 系统转 active, 消费者开通生成 Key, 权限 active, 明细写前后快照, 触发同步', async () => {
+    const c = mk()
+    const r = c.svc.submit(submitInput({ items: [{ model_id: c.turbo, requested_expires_at: '2026-12-31' }] }))
+    const res = await c.svc.approve(r.id, 'admin')
+    expect(res.firstActivated).toBe(true)
+    expect(res.syncPending).toBe(true)
+    expect(res.consumerName).toBe('agent-order-helper')
+    expect(c.systems.getById(r.systemId)!.status).toBe('active')
+    const consumer = c.consumers.getBySystemId(r.systemId)!
+    expect(consumer.status).toBe('active')
+    expect(consumer.credential).toBe('sk-DETERMINISTIC-KEY-0001')
+    expect(consumer.credential_mask).toBe('sk-****0001')
+    const g = c.grants.getByConsumerAndModel(consumer.id, c.turbo)!
+    expect(g.status).toBe('active')
+    expect(g.version).toBe(1)
+    expect(g.sync_state).toBe('pending')
+    const item = c.items.listByApplication(r.id)[0]
+    expect(item.before_snapshot).toBeNull()
+    expect(item.after_snapshot).toEqual({ status: 'active', expires_at: g.expires_at, version: 1 })
+    expect(item.grant_version).toBe(1)
+    expect(c.applications.getById(r.id)!.status).toBe('approved')
+    expect(c.syncCalls).toEqual(['admin'])
+  })
+
+  test('approve 响应不含明文 Key', async () => {
+    const c = mk()
+    const r = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const res = await c.svc.approve(r.id, 'admin')
+    expect(JSON.stringify(res)).not.toContain('sk-DETERMINISTIC-KEY-0001')
+  })
+
+  test('第二次申请(续期)批准: 不重新开通, Key 不变, 权限 version+1', async () => {
+    const c = mk()
+    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo, requested_expires_at: '2026-12-31' }] }))
+    await c.svc.approve(r1.id, 'admin')
+    const consumer = c.consumers.getBySystemId(r1.systemId)!
+    const r2 = c.svc.submit(submitInput({ system_id: r1.systemId, new_system: undefined, request_type: 'renew', items: [{ model_id: c.turbo, requested_expires_at: '2027-06-30' }] }))
+    const res2 = await c.svc.approve(r2.id, 'admin')
+    expect(res2.firstActivated).toBe(false)
+    expect(c.consumers.getBySystemId(r1.systemId)!.credential).toBe('sk-DETERMINISTIC-KEY-0001')
+    const g = c.grants.getByConsumerAndModel(consumer.id, c.turbo)!
+    expect(g.version).toBe(2)
+    expect(g.status).toBe('active')
+  })
+
+  test('新增遇已存在有效权限 → BusinessRuleError 且整单回滚(申请仍 pending, 无新权限)', async () => {
+    const c = mk()
+    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    await c.svc.approve(r1.id, 'admin')
+    const r2 = c.svc.submit(submitInput({ system_id: r1.systemId, new_system: undefined, request_type: 'add', items: [{ model_id: c.turbo }] }))
+    await expect(c.svc.approve(r2.id, 'admin')).rejects.toThrow(BusinessRuleError)
+    expect(c.applications.getById(r2.id)!.status).toBe('pending')
+  })
+
+  test('多模型整单冲突: 一项非法 → 全部回滚, 不产生部分权限', async () => {
+    const c = mk()
+    // turbo 先建有效权限
+    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    await c.svc.approve(r1.id, 'admin')
+    // 新单同时申请 max(可新增) 与 turbo(已有效 → 冲突)
+    const r2 = c.svc.submit(submitInput({ system_id: r1.systemId, new_system: undefined, request_type: 'add', items: [{ model_id: c.max }, { model_id: c.turbo }] }))
+    await expect(c.svc.approve(r2.id, 'admin')).rejects.toThrow(BusinessRuleError)
+    const consumer = c.consumers.getBySystemId(r1.systemId)!
+    expect(c.grants.getByConsumerAndModel(consumer.id, c.max)).toBeUndefined() // max 未残留
+    expect(c.applications.getById(r2.id)!.status).toBe('pending')
+  })
+
+  test('续期: 缩短到期被拒; 长期权限续期被拒; 转长期允许', async () => {
+    const c = mk()
+    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo, requested_expires_at: '2026-12-31' }] }))
+    await c.svc.approve(r1.id, 'admin')
+    const sysId = r1.systemId
+    // 缩短
+    const shorter = c.svc.submit(submitInput({ system_id: sysId, new_system: undefined, request_type: 'renew', items: [{ model_id: c.turbo, requested_expires_at: '2026-11-01' }] }))
+    await expect(c.svc.approve(shorter.id, 'admin')).rejects.toThrow(BusinessRuleError)
+    // 转长期(null)允许
+    const toLong = c.svc.submit(submitInput({ system_id: sysId, new_system: undefined, request_type: 'renew', items: [{ model_id: c.turbo, requested_expires_at: null }] }))
+    await expect(c.svc.approve(toLong.id, 'admin')).resolves.toBeDefined()
+    const consumer = c.consumers.getBySystemId(sysId)!
+    expect(c.grants.getByConsumerAndModel(consumer.id, c.turbo)!.expires_at).toBeNull()
+    // 长期再续期被拒
+    const renewLong = c.svc.submit(submitInput({ system_id: sysId, new_system: undefined, request_type: 'renew', items: [{ model_id: c.turbo, requested_expires_at: '2028-01-01' }] }))
+    await expect(c.svc.approve(renewLong.id, 'admin')).rejects.toThrow(BusinessRuleError)
+  })
+
+  test('撤销: active → revoked, 明细写快照, 触发同步', async () => {
+    const c = mk()
+    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    await c.svc.approve(r1.id, 'admin')
+    const r2 = c.svc.submit(submitInput({ system_id: r1.systemId, new_system: undefined, request_type: 'revoke', items: [{ model_id: c.turbo }] }))
+    await c.svc.approve(r2.id, 'admin')
+    const consumer = c.consumers.getBySystemId(r1.systemId)!
+    const g = c.grants.getByConsumerAndModel(consumer.id, c.turbo)!
+    expect(g.status).toBe('revoked')
+    const item = c.items.listByApplication(r2.id)[0]
+    expect(item.before_snapshot?.status).toBe('active')
+    expect(item.after_snapshot?.status).toBe('revoked')
+  })
+
+  test('非 pending 再 approve → InvalidStateError', async () => {
+    const c = mk()
+    const r = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    await c.svc.approve(r.id, 'admin')
+    await expect(c.svc.approve(r.id, 'admin')).rejects.toBeInstanceOf(InvalidStateError)
+  })
+
+  test('approve 后 sync.trigger 抛错不阻塞(仍 approved + 审计 sync_failed)', async () => {
+    const c = mk(async () => {
+      throw new Error('sync boom')
     })
-    const { id } = svc.submit(input)
-    await expect(svc.approve(id, 'admin')).rejects.toThrow('console down')
-    expect(new ApplicationsRepo(db).getById(id)!.status).toBe('pending')
+    const r = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    await expect(c.svc.approve(r.id, 'admin')).resolves.toBeDefined()
+    expect(c.applications.getById(r.id)!.status).toBe('approved')
+    const consumer = c.consumers.getBySystemId(r.systemId)!
+    expect(c.audit.listFor('application', r.id).some((a) => a.action === 'sync_failed')).toBe(true)
+    expect(consumer).toBeDefined()
+  })
+})
+
+describe('ApplicationService.reject', () => {
+  test('pending → rejected 记录原因; 非 pending 再 reject 抛 InvalidStateError', () => {
+    const c = mk()
+    const r = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    c.svc.reject(r.id, 'admin', '信息不全')
+    expect(c.applications.getById(r.id)!.status).toBe('rejected')
+    expect(c.applications.getById(r.id)!.reject_reason).toBe('信息不全')
+    expect(() => c.svc.reject(r.id, 'admin', 'x')).toThrow(InvalidStateError)
+  })
+})
+
+describe('ApplicationService.adminRevoke', () => {
+  test('紧急撤销: 生成 admin 发起已通过撤销单 + 撤销权限 + 触发同步', async () => {
+    const c = mk()
+    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    await c.svc.approve(r1.id, 'admin')
+    const before = c.syncCalls.length
+    const res = await c.svc.adminRevoke({ systemId: r1.systemId, model_id: c.turbo, reason: '疑似滥用', admin: 'root' })
+    const app = c.applications.getById(res.applicationId)!
+    expect(app.request_type).toBe('revoke')
+    expect(app.initiated_by).toBe('admin')
+    expect(app.status).toBe('approved')
+    expect(app.revoke_reason).toBe('疑似滥用')
+    const consumer = c.consumers.getBySystemId(r1.systemId)!
+    expect(c.grants.getByConsumerAndModel(consumer.id, c.turbo)!.status).toBe('revoked')
+    expect(c.syncCalls.length).toBe(before + 1)
   })
 
-  test('非 pending 再 approve 抛 InvalidStateError', async () => {
-    const { svc } = mk(async () => ({ credential: 'sk-p', consumerName: 'n' }))
-    const { id } = svc.submit(input)
-    await svc.approve(id, 'admin')
-    await expect(svc.approve(id, 'admin')).rejects.toBeInstanceOf(InvalidStateError)
+  test('对无有效权限的模型紧急撤销 → BusinessRuleError', async () => {
+    const c = mk()
+    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    await c.svc.approve(r1.id, 'admin')
+    await expect(c.svc.adminRevoke({ systemId: r1.systemId, model_id: c.max, reason: 'x', admin: 'root' })).rejects.toThrow(BusinessRuleError)
+  })
+})
+
+describe('ApplicationService.disableSystem / restoreSystem', () => {
+  test('停用: 系统 disabled + 消费者 revoked + 触发同步; 权限行保留', async () => {
+    const c = mk()
+    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    await c.svc.approve(r1.id, 'admin')
+    await c.svc.disableSystem(r1.systemId, 'admin', '合规整改')
+    expect(c.systems.getById(r1.systemId)!.status).toBe('disabled')
+    expect(c.systems.getById(r1.systemId)!.disabled_reason).toBe('合规整改')
+    expect(c.consumers.getBySystemId(r1.systemId)!.status).toBe('revoked')
+    const consumer = c.consumers.getBySystemId(r1.systemId)!
+    expect(c.grants.getByConsumerAndModel(consumer.id, c.turbo)!.status).toBe('active') // 业务权限保留
   })
 
-  test('reject 记录原因; 非 pending 再 reject 抛错', () => {
-    const { svc, db } = mk(async () => ({ credential: 'sk-p', consumerName: 'n' }))
-    const a = svc.submit(input)
-    svc.reject(a.id, 'admin', '信息不全')
-    expect(new ApplicationsRepo(db).getById(a.id)!.status).toBe('rejected')
-    expect(new ApplicationsRepo(db).getById(a.id)!.reject_reason).toBe('信息不全')
-    expect(() => svc.reject(a.id, 'admin', 'x')).toThrow(InvalidStateError)
+  test('停用必须填原因', async () => {
+    const c = mk()
+    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    await c.svc.approve(r1.id, 'admin')
+    await expect(c.svc.disableSystem(r1.systemId, 'admin', '  ')).rejects.toThrow(BusinessRuleError)
   })
 
-  test('cancel 凭 code 撤回 pending; 非 pending 再 cancel 抛错', () => {
-    const { svc, db } = mk(async () => ({ credential: 'sk-p', consumerName: 'n' }))
-    const { applyCode, id } = svc.submit(input)
-    svc.cancel(applyCode)
-    expect(new ApplicationsRepo(db).getById(id)!.status).toBe('cancelled')
-    expect(() => svc.cancel(applyCode)).toThrow(InvalidStateError)
+  test('恢复: 系统 active + 消费者复用原身份 reactivate(原 Key 不变)', async () => {
+    const c = mk()
+    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    await c.svc.approve(r1.id, 'admin')
+    await c.svc.disableSystem(r1.systemId, 'admin', 'x')
+    await c.svc.restoreSystem(r1.systemId, 'admin')
+    expect(c.systems.getById(r1.systemId)!.status).toBe('active')
+    const consumer = c.consumers.getBySystemId(r1.systemId)!
+    expect(consumer.status).toBe('active')
+    expect(consumer.credential).toBe('sk-DETERMINISTIC-KEY-0001') // 复用原 Key
   })
 
-  test('getStatus 不含明文, 含掩码', async () => {
-    const { svc, cons, db } = mk(async (app: { id: number }) => {
-      cons.insert({
-        application_id: app.id,
-        consumer_name: 'agent-7',
-        credential_mask: 'sk-****1234',
-        validity_type: 'short',
-        status: 'active',
-        issued_at: 't',
-        expires_at: '2026-10-20T15:59:59.000Z',
-        higress_synced: 1,
-      })
-      return { credential: 'sk-plain', consumerName: 'agent-7' }
-    })
-    const { applyCode } = svc.submit(input)
-    const id = new ApplicationsRepo(db).getByCode(applyCode)!.id
-    await svc.approve(id, 'admin')
-    const st = svc.getStatus(applyCode)!
-    expect(JSON.stringify(st)).not.toContain('sk-plain')
-    expect(st.credential_mask).toBe('sk-****1234')
-    expect(st.expires_at).toBe('2026-10-20T15:59:59.000Z')
-    expect(st.status).toBe('approved')
-    expect(st.consumer_status).toBe('active')
+  test('恢复非停用系统 → InvalidStateError', async () => {
+    const c = mk()
+    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    await c.svc.approve(r1.id, 'admin')
+    await expect(c.svc.restoreSystem(r1.systemId, 'admin')).rejects.toThrow(InvalidStateError)
+  })
+})
+
+describe('normalizeSystemCode', () => {
+  test('去空格 + 大写; 非法字符被拒', () => {
+    expect(normalizeSystemCode('  order-helper ')).toBe('ORDER-HELPER')
+    expect(normalizeSystemCode('sys_1.2')).toBe('SYS_1.2')
+    expect(() => normalizeSystemCode('订单助手')).toThrow(BusinessRuleError)
+    expect(() => normalizeSystemCode('')).toThrow(BusinessRuleError)
+  })
+})
+
+// 跨 webpack 层（instrument vs rsc）时错误类会被复制成两份类身份，instanceof 失效，
+// 导致路由把承诺的 400/409 退化成 500。守卫须靠稳定的 err.name 判定，而非 instanceof。
+describe('错误类型守卫（跨模块身份稳健）', () => {
+  // 模拟来自另一份模块拷贝的错误：name 匹配但并非本模块类的实例。
+  const foreignBusiness = Object.assign(new Error('停用系统必须填写原因'), { name: 'BusinessRuleError' })
+  const foreignInvalidState = Object.assign(new Error('system 1 已停用'), { name: 'InvalidStateError' })
+
+  test('识别本模块真实实例', () => {
+    expect(isBusinessRuleError(new BusinessRuleError('x'))).toBe(true)
+    expect(isInvalidStateError(new InvalidStateError('x'))).toBe(true)
   })
 
-  test('getStatus 未知 code → null', () => {
-    const { svc } = mk(async () => ({ credential: 'sk-x', consumerName: 'n' }))
-    expect(svc.getStatus('NOPE')).toBeNull()
+  test('识别 name 匹配的跨模块错误（instanceof 会漏判）', () => {
+    expect(foreignBusiness).not.toBeInstanceOf(BusinessRuleError)
+    expect(isBusinessRuleError(foreignBusiness)).toBe(true)
+    expect(foreignInvalidState).not.toBeInstanceOf(InvalidStateError)
+    expect(isInvalidStateError(foreignInvalidState)).toBe(true)
+  })
+
+  test('不误判其它错误与非错误值', () => {
+    expect(isBusinessRuleError(new Error('plain'))).toBe(false)
+    expect(isInvalidStateError(new Error('plain'))).toBe(false)
+    expect(isBusinessRuleError(foreignInvalidState)).toBe(false)
+    expect(isInvalidStateError(foreignBusiness)).toBe(false)
+    expect(isBusinessRuleError(null)).toBe(false)
+    expect(isInvalidStateError(undefined)).toBe(false)
+    expect(isBusinessRuleError('BusinessRuleError')).toBe(false)
   })
 })

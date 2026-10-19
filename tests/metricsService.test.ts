@@ -89,7 +89,7 @@ describe('MetricsService', () => {
       route_upstream_model_consumer_metric_llm_first_token_duration: scalar('500'),
     })
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, applications: {} as any })
+    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, systems: {} as any })
     const s = await svc.consumerSummary('agent-x', '30d')
     expect(s).toEqual({ inputToken: 100, outputToken: 50, requests: 10, avgFirstTokenMs: 50, avgServiceMs: 200 })
   })
@@ -97,7 +97,7 @@ describe('MetricsService', () => {
   test('consumerSummary 请求数为 0 时均值为 null', async () => {
     const prom = fakeProm({ [M_COUNT]: scalar('0') })
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, applications: {} as any })
+    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, systems: {} as any })
     const s = await svc.consumerSummary('agent-x', '30d')
     expect(s.avgServiceMs).toBeNull()
     expect(s.avgFirstTokenMs).toBeNull()
@@ -109,7 +109,7 @@ describe('MetricsService', () => {
       [M_OUTPUT]: { resultType: 'vector', result: [{ metric: { ai_model: 'gpt-4' }, value: [1790812800, '30'] }] },
     })
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, applications: {} as any })
+    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, systems: {} as any })
     const rows = await svc.consumerByModel('agent-x', '30d')
     expect(rows).toEqual([
       { model: 'gpt-4', input: 100, output: 30 },
@@ -123,7 +123,7 @@ describe('MetricsService', () => {
       [M_OUTPUT]: { resultType: 'matrix', result: [{ metric: {}, values: [[1790812800, '3']] }] },
     })
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, applications: {} as any })
+    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, systems: {} as any })
     const rows = await svc.consumerTimeseries('agent-x', 'day', '1790726400', '1790812800')
     // 原始 Prom 采样点(桶结束): 1790726400=2026-09-30T00Z, 1790812800=2026-10-01T00Z
     // step=1d → 回标桶起点: 09-29T00Z, 09-30T00Z（避免 10-01 点被误归入自然月 2026-10）
@@ -149,37 +149,62 @@ describe('MetricsService', () => {
       },
     })
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, applications: {} as any })
+    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, systems: {} as any })
     const top = await svc.overviewTopN('30d', 1)
     // agent-a: 100+10=110, agent-b: 50+80=130 → top1 = agent-b
     expect(top).toEqual([{ consumerName: 'agent-b', total: 130 }])
   })
 
-  test('overviewByBusinessSystem 经 consumers→applications 聚合', async () => {
+  test('overviewByBusinessSystem 经 consumers→systems 按系统 ID 聚合，用系统名展示', async () => {
     const prom = fakeProm({
       [M_INPUT]: fx('prom-by-consumer.json').data,
       [M_OUTPUT]: { resultType: 'vector', result: [] },
     })
     const consumers = {
       getByConsumerName: (name: string) =>
-        name === 'agent-a' ? { application_id: 1 } : name === 'agent-b' ? { application_id: 2 } : undefined,
+        name === 'agent-a' ? { system_id: 1 } : name === 'agent-b' ? { system_id: 2 } : undefined,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     } as any
-    const applications = {
-      getById: (id: number) =>
-        id === 1 ? { business_system: 'CRM' } : id === 2 ? { business_system: 'CRM' } : undefined,
+    const systems = {
+      getById: (id: number) => (id === 1 ? { id: 1, name: 'CRM' } : id === 2 ? { id: 2, name: 'ERP' } : undefined),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     } as any
-    const svc = new MetricsService({ prom: prom as any, consumers, applications })
+    const svc = new MetricsService({ prom: prom as any, consumers, systems })
     const rows = await svc.overviewByBusinessSystem('30d')
-    // agent-a(100)+agent-b(50) 都属 CRM → 150
-    expect(rows).toEqual([{ businessSystem: 'CRM', total: 150 }])
+    // agent-a(sys1 CRM)=100, agent-b(sys2 ERP)=50 → 按总量降序
+    expect(rows).toEqual([
+      { businessSystem: 'CRM', total: 100 },
+      { businessSystem: 'ERP', total: 50 },
+    ])
+  })
+
+  test('overviewByBusinessSystem 同名不同系统按 ID 分开统计（不因名称合并）', async () => {
+    const prom = fakeProm({
+      [M_INPUT]: fx('prom-by-consumer.json').data,
+      [M_OUTPUT]: { resultType: 'vector', result: [] },
+    })
+    const consumers = {
+      getByConsumerName: (name: string) =>
+        name === 'agent-a' ? { system_id: 1 } : name === 'agent-b' ? { system_id: 2 } : undefined,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any
+    const systems = {
+      getById: (id: number) => (id === 1 ? { id: 1, name: 'CRM' } : id === 2 ? { id: 2, name: 'CRM' } : undefined),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any
+    const svc = new MetricsService({ prom: prom as any, consumers, systems })
+    const rows = await svc.overviewByBusinessSystem('30d')
+    // 两个不同系统都叫 CRM → 按 ID 各自成行，不合并为 150
+    expect(rows).toEqual([
+      { businessSystem: 'CRM', total: 100 },
+      { businessSystem: 'CRM', total: 50 },
+    ])
   })
 
   test('overviewByBusinessSystem 未知 consumer 归入 未知', async () => {
     const prom = fakeProm({ [M_INPUT]: fx('prom-by-consumer.json').data })
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const svc = new MetricsService({ prom: prom as any, consumers: { getByConsumerName: () => undefined } as any, applications: {} as any })
+    const svc = new MetricsService({ prom: prom as any, consumers: { getByConsumerName: () => undefined } as any, systems: {} as any })
     const rows = await svc.overviewByBusinessSystem('30d')
     expect(rows).toEqual([{ businessSystem: '未知', total: 150 }])
   })

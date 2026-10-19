@@ -1,73 +1,22 @@
 /**
- * POST /api/applications — 申请人免登提交申请（薄适配：解析 body → 校验 → service → 响应）。
- * models 必须全部是 model_catalog 中 enabled 的 key，否则 400。成功返回 201 {applyCode}。
+ * POST /api/applications — 申请人免登提交申请（薄适配：解析 body → 共享 Zod schema 校验 → service → 响应）。
+ *   一张申请归属一个系统（system_id 或 new_system 二选一）、一种 request_type、一组模型明细。
+ *   服务端最终校验：新增/续期的到期日必须晚于当前（杜绝到期即被回收的死权限，C2）；模型可用性/系统编码唯一由 service 校验。
+ *   成功返回 201 {id, systemId, newSystem, systemStatus}；业务规则冲突 → 400。
+ *
+ * GET /api/applications — 免登「所有申请记录」公开看板（created_at 倒序 + 可选 status 过滤 + 分页）。
+ *   对外仅列表级信息 + 系统编码/名称 + 明细摘要（模型与申请期限）；剔除审批内部字段
+ *   （decided_by/decided_at/reject_reason、前后快照）与负责人联系方式，绝不含密钥。
  */
 import { NextResponse } from 'next/server'
-import { getDeps } from '../../../lib/deps'
-import { computeExpiresAt } from '../../../lib/time'
-import type { NewApplication, ValidityType } from '../../../lib/db/applications.repo'
+import { getDeps, type Deps } from '../../../lib/deps'
+import { isBusinessRuleError } from '../../../lib/services/applicationService'
+import { normalizeExpiry } from '../../../lib/services/identity'
+import { submitApplicationSchema } from '../../../lib/validation/applicationSchema'
+import type { ApplicationRow, ApplicationStatus } from '../../../lib/db/applications.repo'
 
-/** 仅接受合法 YYYY-MM-DD（回环校验拒绝 2026-02-30 这类被 JS 归一化的伪日期）；返回 UTC 毫秒或 null。 */
-function parseDateOnly(s: string): number | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null
-  const t = Date.parse(`${s}T00:00:00Z`)
-  if (Number.isNaN(t)) return null
-  return new Date(t).toISOString().slice(0, 10) === s ? t : null
-}
-
-const MAX_LEN = { applicant_name: 100, applicant_empno: 100, business_system: 100, scenario: 2000 } as const
-
-/** 校验请求体，返回 {ok:true, value} 或 {ok:false, error}。nowIso/tz 用于短期到期时刻的下界校验（C2）。 */
-function validate(
-  body: unknown,
-  enabledModels: Set<string>,
-  nowIso: string,
-  tz: string,
-): { ok: true; value: NewApplication } | { ok: false; error: string } {
-  if (!body || typeof body !== 'object') return { ok: false, error: '请求体必须是 JSON 对象' }
-  const b = body as Record<string, unknown>
-
-  for (const f of ['applicant_name', 'applicant_empno', 'business_system', 'scenario'] as const) {
-    if (typeof b[f] !== 'string' || (b[f] as string).trim() === '') return { ok: false, error: `${f} 必填且非空` }
-    if ((b[f] as string).length > MAX_LEN[f]) return { ok: false, error: `${f} 过长（上限 ${MAX_LEN[f]} 字符）` }
-  }
-  if (!Array.isArray(b.models) || b.models.length === 0) return { ok: false, error: 'models 至少选择一个' }
-  for (const m of b.models) {
-    if (typeof m !== 'string' || !enabledModels.has(m)) return { ok: false, error: `未知或未启用的模型: ${String(m)}` }
-  }
-  if (typeof b.remark === 'string' && b.remark.length > 2000) return { ok: false, error: 'remark 过长（上限 2000 字符）' }
-  const vt = b.validity_type
-  if (vt !== 'long' && vt !== 'short') return { ok: false, error: 'validity_type 必须是 long 或 short' }
-  if (vt === 'short') {
-    if (typeof b.valid_from !== 'string' || typeof b.valid_to !== 'string') {
-      return { ok: false, error: '短期申请必须提供 valid_from 与 valid_to' }
-    }
-    const from = parseDateOnly(b.valid_from)
-    const to = parseDateOnly(b.valid_to)
-    if (from === null || to === null) return { ok: false, error: 'valid_from/valid_to 必须是合法的 YYYY-MM-DD 日期' }
-    if (to < from) return { ok: false, error: 'valid_to 不得早于 valid_from' }
-    // 到期时刻（与签发同一 tz 数学）必须晚于当前：杜绝经正常 UI 签出「立刻被 Reaper 删除」的死 Key（C2）。
-    const expiresAt = computeExpiresAt('short', b.valid_to as string, tz)
-    if (expiresAt === null || new Date(expiresAt).getTime() <= new Date(nowIso).getTime()) {
-      return { ok: false, error: 'valid_to 已过期，请选择今天或以后的日期' }
-    }
-  }
-
-  return {
-    ok: true,
-    value: {
-      applicant_name: (b.applicant_name as string).trim(),
-      applicant_empno: (b.applicant_empno as string).trim(),
-      business_system: (b.business_system as string).trim(),
-      scenario: (b.scenario as string).trim(),
-      models: b.models as string[],
-      remark: typeof b.remark === 'string' ? b.remark : '',
-      validity_type: vt as ValidityType,
-      valid_from: vt === 'short' ? (b.valid_from as string) : null,
-      valid_to: vt === 'short' ? (b.valid_to as string) : null,
-    },
-  }
-}
+// 依赖运行时 DB/config，禁止构建期静态预渲染。
+export const dynamic = 'force-dynamic'
 
 export async function POST(request: Request): Promise<Response> {
   const deps = getDeps()
@@ -78,15 +27,109 @@ export async function POST(request: Request): Promise<Response> {
     return NextResponse.json({ error: 'invalid JSON body' }, { status: 400 })
   }
 
-  const enabledModels = new Set(deps.modelCatalog.listEnabled().map((m) => m.model_key))
-  const result = validate(body, enabledModels, deps.clock(), deps.config.timezone)
-  if (!result.ok) return NextResponse.json({ error: result.error }, { status: 400 })
+  const parsed = submitApplicationSchema.safeParse(body)
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]
+    return NextResponse.json({ error: issue?.message ?? '请求体校验失败' }, { status: 400 })
+  }
+  const input = parsed.data
+
+  // 服务端最终校验（C2）：新增/续期的到期日必须晚于当前，否则签出即被 Reaper 回收。
+  // 撤销不看期限（revoke 明细的 requested_expires_at 被忽略）。
+  if (input.request_type !== 'revoke') {
+    const now = deps.clock()
+    for (const it of input.items) {
+      if (it.requested_expires_at == null) continue
+      const exp = normalizeExpiry(it.requested_expires_at, deps.config.timezone)
+      if (exp !== null && new Date(exp).getTime() <= new Date(now).getTime()) {
+        return NextResponse.json(
+          { error: 'requested_expires_at 已过期，请选择今天以后的日期' },
+          { status: 400 },
+        )
+      }
+    }
+  }
 
   try {
-    const { applyCode } = deps.applicationService.submit(result.value)
-    return NextResponse.json({ applyCode }, { status: 201 })
+    const r = deps.applicationService.submit(input)
+    return NextResponse.json(
+      { id: r.id, systemId: r.systemId, newSystem: r.newSystem, systemStatus: r.systemStatus },
+      { status: 201 },
+    )
   } catch (err) {
+    // 业务规则冲突（重复系统编码、模型未启用/未绑定路由、系统已停用等）→ 400，透出可读原因。
+    if (isBusinessRuleError(err)) {
+      return NextResponse.json({ error: err.message }, { status: 400 })
+    }
     console.error('[api] submit application failed', err)
     return NextResponse.json({ error: '提交失败，请稍后重试' }, { status: 500 })
+  }
+}
+
+const ALLOWED_STATUS: readonly ApplicationStatus[] = ['pending', 'approved', 'rejected', 'cancelled']
+
+/**
+ * 公开看板对外行：列表级信息 + 系统编码/名称（取自提交快照，无需回表）+ 明细摘要（模型与申请期限）。
+ * 剔除 decided_by/decided_at/reject_reason 与审批前后快照（管理员可见），不含负责人联系方式与任何密钥。
+ */
+function toPublicView(r: ApplicationRow, deps: Deps) {
+  const items = deps.items.listByApplication(r.id).map((it) => {
+    const m = deps.modelCatalog.getById(it.model_id)
+    return {
+      model_id: it.model_id,
+      model_key: m?.model_key ?? null,
+      display_name: m?.display_name ?? null,
+      requested_expires_at: it.requested_expires_at,
+    }
+  })
+  return {
+    id: r.id,
+    applicant_name: r.applicant_name,
+    applicant_empno: r.applicant_empno,
+    request_type: r.request_type,
+    status: r.status,
+    scenario: r.scenario,
+    remark: r.remark,
+    created_at: r.created_at,
+    system: {
+      id: r.system_id,
+      system_code: r.system_snapshot.system_code,
+      name: r.system_snapshot.name,
+    },
+    items,
+  }
+}
+
+/** 解析整数查询参：非法/缺省回退 def，再钳制到 [min,max]（避免 0 被 falsy 误伤）。 */
+function parseIntParam(raw: string | null, def: number, min: number, max: number): number {
+  const n = Number.parseInt(raw ?? '', 10)
+  const v = Number.isNaN(n) ? def : n
+  return Math.min(max, Math.max(min, v))
+}
+
+export async function GET(request: Request): Promise<Response> {
+  const deps = getDeps()
+  const sp = new URL(request.url).searchParams
+
+  const rawStatus = (sp.get('status') ?? '').trim()
+  let status: ApplicationStatus | undefined
+  if (rawStatus && rawStatus !== 'all') {
+    if (!ALLOWED_STATUS.includes(rawStatus as ApplicationStatus)) {
+      return NextResponse.json({ error: 'status 非法' }, { status: 400 })
+    }
+    status = rawStatus as ApplicationStatus
+  }
+
+  const page = parseIntParam(sp.get('page'), 1, 1, 1_000_000)
+  const pageSize = parseIntParam(sp.get('pageSize'), 20, 1, 100)
+  const offset = (page - 1) * pageSize
+
+  try {
+    const rows = deps.applications.listPage({ status, limit: pageSize, offset })
+    const total = deps.applications.countAll(status)
+    return NextResponse.json({ applications: rows.map((r) => toPublicView(r, deps)), total, page, pageSize })
+  } catch (err) {
+    console.error('[api] list applications failed', err)
+    return NextResponse.json({ error: '查询失败，请稍后重试' }, { status: 500 })
   }
 }

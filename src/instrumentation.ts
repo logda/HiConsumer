@@ -1,6 +1,8 @@
 /**
  * Next.js instrumentation hook：服务启动时运行一次（仅 nodejs runtime）。
- * 用于拉起内嵌的到期回收器 Reaper —— 单副本部署下「到期自动失效」的核心。
+ * 拉起两个内嵌定时任务 —— 单副本部署下的后台能力核心：
+ *  - Reaper：到期自动失效（间隔由 EXPIRY_SCAN_INTERVAL_MIN 配置）；
+ *  - ConsistencyScheduler：DB 期望态 vs 网关 allow 实际态一致性巡检（默认 10min）。
  * 需 next.config.mjs 开启 experimental.instrumentationHook（Next 14）。
  */
 export async function register(): Promise<void> {
@@ -16,8 +18,25 @@ export async function register(): Promise<void> {
     // 惰性 import，避免在非 nodejs 环境解析 better-sqlite3 等原生依赖
     const { getDeps } = await import('./lib/deps')
     const deps = getDeps()
+
+    // 启动补偿：排空上次进程遗留的待办（version>synced_version / sync_state!=synced）与失败重试。
+    // fire-and-forget，独立 catch 防止未处理的 promise rejection 拖垮启动。
+    void deps.routeGrantService
+      .processAll('system-boot')
+      .catch((err) => console.error('[boot-sync] failed', err))
+
     deps.reaper.start(deps.config.expiryScanIntervalMin)
     console.log(`[reaper] started, interval=${deps.config.expiryScanIntervalMin}min`)
+
+    // 一致性巡检独立调度（缺省 */10min）：内层 try 隔离，避免与 Reaper 互相牵连启动失败
+    // （例如巡检间隔配置非法时，到期回收仍须正常工作）。
+    try {
+      const { CONSISTENCY_CHECK_INTERVAL_MIN } = await import('./lib/reaper/consistencyScheduler')
+      deps.consistencyScheduler.start()
+      console.log(`[consistency] started, interval=${CONSISTENCY_CHECK_INTERVAL_MIN}min`)
+    } catch (err) {
+      console.error('[consistency] failed to start', err)
+    }
   } catch (err) {
     // 启动失败不得让服务崩溃（多为缺 env）；记录后由运维排查
     console.error('[reaper] failed to start', err)

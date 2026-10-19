@@ -1,0 +1,81 @@
+# 本地验证栈：Higress all-in-one（网关 + Console + ai-proxy/ai-statistics/model-router）+ 独立 Prometheus。
+#
+# 为什么不用 o11y 镜像内置的 Prometheus：它只监听容器内 localhost:9090、走 /prometheus 反代、
+# retention 仅 6h，与本项目 .env.local 里 PROMETHEUS_URL=http://localhost:9090 的直连假设不匹配。
+# 这里改为独立 Prometheus 容器，直连网关指标端口 15020(/stats/prometheus)，retention 30d，端口对齐 9090。
+#
+# 端口（均绑定 127.0.0.1，仅本机可访问）：
+#   8001  Higress Console（/v1/consumers 控制面 API + Web UI）
+#   8080  Higress 网关 HTTP（AI 路由：POST /v1/chat/completions）
+#   8443  Higress 网关 HTTPS
+#   15020 网关 Envoy 指标（供 Prometheus 抓取；all-in-one 默认不发布，这里显式暴露）
+#   9090  Prometheus（本项目 PROMETHEUS_URL 指向此处）
+services:
+  higress:
+    image: higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/all-in-one:latest
+    container_name: higress-ai-local
+    restart: unless-stopped
+    env_file:
+      - ./higress.env
+    ports:
+      - "127.0.0.1:8001:8001"
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8443:8443"
+      - "127.0.0.1:15020:15020"
+    volumes:
+      # all-in-one 的配置即文件（apiserver --storage file --file-root-dir /data）。
+      # 首启会 cp -rn /opt/data/defaultConfig/* /data 播种，再按 CONFIG_TEMPLATE=ai-gateway 生成
+      # ai-proxy / ai-statistics / model-router / AI 路由。持久化到宿主 ./data 便于复用与排障。
+      - ./data:/data
+    networks:
+      - higress-local
+    healthcheck:
+      # 网关就绪：Envoy 指标端口可访问即认为数据面已起。
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 15020 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 40s
+
+  # global-auth-watcher：补偿 Higress Console 的行为。
+  # Console 的 /v1/consumers 每次建/改 consumer 都会把 key-auth.internal.yaml 的 global_auth
+  # 硬编码重置为 false（见 KeyAuthCredentialHandler.saveConsumer），导致本项目依赖的
+  # "实例级 global_auth:true"（模式 A：无 key 一律 401）失效。此 sidecar 持续把 global_auth
+  # 改回 true，apiserver 以 file 存储模式热加载 /data，改动无需重启即生效。详见脚本头部注释。
+  global-auth-watcher:
+    image: redis:7-alpine
+    container_name: higress-global-auth-watcher
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/watcher/global-auth-watcher.sh"]
+    environment:
+      - WATCH_INTERVAL=2
+    volumes:
+      - ./data:/data
+      - ./global-auth-watcher.sh:/watcher/global-auth-watcher.sh:ro
+    networks:
+      - higress-local
+    depends_on:
+      - higress
+
+  prometheus:
+    image: prom/prometheus:v2.45.6
+    container_name: higress-prometheus-local
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --web.listen-address=:9090
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./data/prometheus:/prometheus
+    networks:
+      - higress-local
+    depends_on:
+      - higress
+
+networks:
+  higress-local:
+    name: higress-local-net

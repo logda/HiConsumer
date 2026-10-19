@@ -63,18 +63,18 @@ export interface PromPort {
   queryRange(promql: string, start: string, end: string, step: string): Promise<PromData>
 }
 
-/** 仓储端口：把 ai_consumer 映射到业务系统所需的最小读能力。 */
+/** 仓储端口：把 ai_consumer 映射到所属系统所需的最小读能力（方案§7：按系统 ID 聚合）。 */
 export interface ConsumersPort {
-  getByConsumerName(name: string): { application_id: number } | undefined
+  getByConsumerName(name: string): { system_id: number } | undefined
 }
-export interface ApplicationsPort {
-  getById(id: number): { business_system: string } | undefined
+export interface SystemsPort {
+  getById(id: number): { id: number; name: string } | undefined
 }
 
 export interface MetricsServiceDeps {
   prom: PromPort
   consumers: ConsumersPort
-  applications: ApplicationsPort
+  systems: SystemsPort
 }
 
 /**
@@ -215,16 +215,24 @@ export class MetricsService {
       .slice(0, Math.max(0, n))
   }
 
-  /** 按业务系统聚合 Token 总量：ai_consumer → consumers.repo → applications.business_system。 */
+  /**
+   * 按系统聚合 Token 总量：ai_consumer → consumers.system_id → systems.name。
+   * 以**系统 ID** 为聚合键（系统更名不改变统计主体、同名不同系统不合并），仅用系统名称展示；
+   * 无法关联到系统的消费者归入单一 '未知' 桶。
+   */
   async overviewByBusinessSystem(window: string): Promise<{ businessSystem: string; total: number }[]> {
     const totals = await this.totalsByConsumer(window)
-    const byBiz = new Map<string, number>()
+    const bySystem = new Map<number | 'unknown', { name: string; total: number }>()
     for (const [consumerName, total] of totals) {
-      const biz = this.businessSystemOf(consumerName)
-      byBiz.set(biz, (byBiz.get(biz) ?? 0) + total)
+      const consumer = this.deps.consumers.getByConsumerName(consumerName)
+      const system = consumer ? this.deps.systems.getById(consumer.system_id) : undefined
+      const key = system ? system.id : 'unknown'
+      const entry = bySystem.get(key) ?? { name: system?.name ?? '未知', total: 0 }
+      entry.total += total
+      bySystem.set(key, entry)
     }
-    return [...byBiz.entries()]
-      .map(([businessSystem, total]) => ({ businessSystem, total }))
+    return [...bySystem.values()]
+      .map(({ name, total }) => ({ businessSystem: name, total }))
       .sort((a, b) => b.total - a.total)
   }
 
@@ -245,11 +253,5 @@ export class MetricsService {
       }
     }
     return totals
-  }
-
-  private businessSystemOf(consumerName: string): string {
-    const consumer = this.deps.consumers.getByConsumerName(consumerName)
-    const app = consumer ? this.deps.applications.getById(consumer.application_id) : undefined
-    return app?.business_system ?? '未知'
   }
 }

@@ -10,17 +10,32 @@ interface ModelRow {
   display_name: string
   enabled: number
   sort_order: number
+  route_name: string | null
   created_at: string
   updated_at: string
+}
+
+interface RouteModelPredicate {
+  matchType?: string
+  matchValue?: string
+}
+
+/** AI 路由下拉项：name 为与 Console「AI Route Config」页一致的短名（即落库的 route_name）。 */
+interface RouteOption {
+  name: string
+  domains?: string[]
+  modelPredicates?: RouteModelPredicate[]
 }
 
 export default function ModelsPage() {
   const router = useRouter()
   const [rows, setRows] = useState<ModelRow[]>([])
+  const [routes, setRoutes] = useState<RouteOption[]>([])
+  const [routesLoading, setRoutesLoading] = useState(true)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [ok, setOk] = useState<string | null>(null)
-  const [form, setForm] = useState({ model_key: '', display_name: '', sort_order: '0' })
+  const [form, setForm] = useState({ model_key: '', display_name: '', sort_order: '0', route_name: '' })
   const [busyId, setBusyId] = useState<number | null>(null)
 
   const handleErr = useCallback(
@@ -34,6 +49,18 @@ export default function ModelsPage() {
     },
     [router],
   )
+
+  const loadRoutes = useCallback(async () => {
+    setRoutesLoading(true)
+    try {
+      const r = await adminApi<{ routes: RouteOption[] }>('/api/admin/routes')
+      setRoutes(r.routes)
+    } catch (err) {
+      handleErr(err)
+    } finally {
+      setRoutesLoading(false)
+    }
+  }, [handleErr])
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -50,7 +77,8 @@ export default function ModelsPage() {
 
   useEffect(() => {
     void load()
-  }, [load])
+    void loadRoutes()
+  }, [load, loadRoutes])
 
   async function onAdd(e: React.FormEvent) {
     e.preventDefault()
@@ -59,9 +87,14 @@ export default function ModelsPage() {
     try {
       await adminApi('/api/admin/models', {
         method: 'POST',
-        body: { model_key: form.model_key, display_name: form.display_name, sort_order: Number(form.sort_order) || 0 },
+        body: {
+          model_key: form.model_key,
+          display_name: form.display_name,
+          sort_order: Number(form.sort_order) || 0,
+          route_name: form.route_name || null,
+        },
       })
-      setForm({ model_key: '', display_name: '', sort_order: '0' })
+      setForm({ model_key: '', display_name: '', sort_order: '0', route_name: '' })
       setOk('模型已保存')
       await load()
     } catch (err) {
@@ -82,6 +115,22 @@ export default function ModelsPage() {
     }
   }
 
+  async function onRouteChange(m: ModelRow, routeName: string) {
+    setBusyId(m.id)
+    setError(null)
+    try {
+      await adminApi(`/api/admin/models/${m.id}`, {
+        method: 'PATCH',
+        body: { route_name: routeName || null },
+      })
+      await load()
+    } catch (err) {
+      handleErr(err)
+    } finally {
+      setBusyId(null)
+    }
+  }
+
   return (
     <div>
       <h1>模型目录</h1>
@@ -92,7 +141,7 @@ export default function ModelsPage() {
       <div className="card">
         <h2>新增 / 更新模型</h2>
         <form onSubmit={onAdd}>
-          <div className="grid-3">
+          <div className="grid-2">
             <div>
               <label>model_key</label>
               <input type="text" value={form.model_key} onChange={(e) => setForm((f) => ({ ...f, model_key: e.target.value }))} required placeholder="如 qwen-turbo" />
@@ -104,6 +153,29 @@ export default function ModelsPage() {
             <div>
               <label>排序</label>
               <input type="number" value={form.sort_order} onChange={(e) => setForm((f) => ({ ...f, sort_order: e.target.value }))} />
+            </div>
+            <div>
+              <label>关联路由</label>
+              <select
+                value={form.route_name}
+                onChange={(e) => setForm((f) => ({ ...f, route_name: e.target.value }))}
+                disabled={routesLoading}
+              >
+                <option value="">{routesLoading ? '加载中…' : '（不关联）'}</option>
+                {routes.map((r) => {
+                  const models = (r.modelPredicates ?? [])
+                    .map((p) => p.matchValue)
+                    .filter((v): v is string => Boolean(v))
+                    .join(', ')
+                  return (
+                    <option key={r.name} value={r.name}>
+                      {r.name}
+                      {models ? ` — 模型 ${models}` : ''}
+                    </option>
+                  )
+                })}
+              </select>
+              <div className="field-hint">名称与 Console「AI Route Config」页一致；绑定后模型调用经该 AI 路由的 key-auth 名单鉴权</div>
             </div>
           </div>
           <div className="actions">
@@ -124,6 +196,7 @@ export default function ModelsPage() {
               <tr>
                 <th>model_key</th>
                 <th>显示名</th>
+                <th>关联路由</th>
                 <th>排序</th>
                 <th>状态</th>
                 <th>操作</th>
@@ -134,14 +207,37 @@ export default function ModelsPage() {
                 <tr key={m.id}>
                   <td>{m.model_key}</td>
                   <td>{m.display_name}</td>
+                  <td>
+                    {m.route_name ? (
+                      <span className="badge badge-active">{m.route_name}</span>
+                    ) : (
+                      <span className="badge badge-unbound">未关联</span>
+                    )}
+                  </td>
                   <td>{m.sort_order}</td>
                   <td>
                     <span className={`badge ${m.enabled ? 'badge-active' : 'badge-expired'}`}>{m.enabled ? '启用' : '禁用'}</span>
                   </td>
                   <td>
-                    <button className="btn-ghost btn-sm" disabled={busyId === m.id} onClick={() => onToggle(m)}>
-                      {m.enabled ? '禁用' : '启用'}
-                    </button>
+                    <div className="actions" style={{ marginTop: 0 }}>
+                      <button className="btn-ghost btn-sm" disabled={busyId === m.id} onClick={() => onToggle(m)}>
+                        {m.enabled ? '禁用' : '启用'}
+                      </button>
+                      <select
+                        className="btn-ghost btn-sm"
+                        style={{ padding: '4px 8px', fontSize: 12 }}
+                        disabled={busyId === m.id || routesLoading}
+                        value={m.route_name ?? ''}
+                        onChange={(e) => onRouteChange(m, e.target.value)}
+                      >
+                        <option value="">解绑路由</option>
+                        {routes.map((r) => (
+                          <option key={r.name} value={r.name}>
+                            {r.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </td>
                 </tr>
               ))}

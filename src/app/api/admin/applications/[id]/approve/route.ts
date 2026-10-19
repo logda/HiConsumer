@@ -1,11 +1,14 @@
 /**
- * POST /api/admin/applications/[id]/approve — 审批通过：签发 consumer 并**一次性**返回明文 credential。
- * 200 {credential, consumerName}；非 pending → 409；网关签发失败 → 502。
+ * POST /api/admin/applications/[id]/approve — 审批通过（方案§7）。
+ * 单事务落业务期望态（确认系统、首次生成唯一 Key、逐条 upsert/revoke 当前权限 + 前后快照），
+ * 提交后 best-effort 触发统一同步；同步失败不回退审批（方案§5）。
+ * 200 {applicationId, systemId, consumerName, firstActivated, syncPending}（不返回明文 Key，走管理员保护接口按需查看）；
+ * 非 pending / 明细与当前权限冲突 → 409；申请不存在 → 404。
  */
 import { NextResponse } from 'next/server'
 import { getDeps } from '@/lib/deps'
 import { admin } from '@/lib/auth/adminRoute'
-import { InvalidStateError } from '@/lib/services/applicationService'
+import { isInvalidStateError, isBusinessRuleError } from '@/lib/services/applicationService'
 
 export async function POST(request: Request, { params }: { params: { id: string } }): Promise<Response> {
   const g = await admin(request)
@@ -18,19 +21,13 @@ export async function POST(request: Request, { params }: { params: { id: string 
 
   try {
     const result = await deps.applicationService.approve(id, g.admin)
-    // 明文 credential 仅在此响应出现一次，DB 只存掩码
-    return NextResponse.json({ credential: result.credential, consumerName: result.consumerName })
+    return NextResponse.json(result)
   } catch (err) {
-    if (err instanceof InvalidStateError) {
+    // 非 pending（已审批/驳回）或明细与当前权限冲突（并发覆盖、add 遇有效权限等）：整体拒绝，不产生部分变更 → 409。
+    if (isInvalidStateError(err) || isBusinessRuleError(err)) {
       return NextResponse.json({ error: err.message }, { status: 409 })
     }
-    // 到期时刻无法计算（DB 内 valid_to 畴形/缺失）：属数据问题、非网关故障、重试无效 → 400（C2）。
-    // （提交时 validate 已强制合法日期，此处为防御纵深：避免legacy/损坏数据被误归 502 而永久 pending。）
-    if (err instanceof RangeError) {
-      console.error('[api] approve rejected: invalid validity window', err)
-      return NextResponse.json({ error: '有效期数据非法（valid_to 无法解析），请驳回后让申请人重新提交' }, { status: 400 })
-    }
     console.error('[api] approve failed', err)
-    return NextResponse.json({ error: '签发失败（网关同步异常），申请仍为待审批，可重试' }, { status: 502 })
+    return NextResponse.json({ error: '审批失败' }, { status: 500 })
   }
 }

@@ -1,50 +1,72 @@
-# Higress 消费者自助管理系统
+# Higress 系统级模型授权管理系统
 
-轻量的「自助申请 + 管理员审批」系统，与生产环境的 **Higress AI 网关**联动：申请人在线填表 → 管理员审批 → 系统自动在 Higress 注册 consumer 并签发 APIKEY；支持长期/短期有效期，短期**到期自动失效**；并按消费者统计 Token 用量、绘图。
+轻量的「自助申请 + 管理员审批」系统，与生产环境的 **Higress AI 网关**联动：申请人在线填表 → 管理员审批 → 系统自动在 Higress 开通**系统级消费者身份**并按模型下发路由准入名单；支持长期/短期有效期，短期**到期自动回收**；并按**业务系统**统计 Token 用量、绘图。
 
-本系统是**纯控制面服务，不在数据面**：大模型请求流量仍直连 Higress，不经过本系统。系统宕机不影响已发放 Key 的正常使用（仅影响新建/自动失效/查看用量）。
+本系统是**纯控制面服务，不在数据面**：大模型请求流量仍直连 Higress，不经过本系统。系统宕机不影响已发放 Key 的正常使用（仅影响新建/自动回收/查看用量）。
+
+> **本次重构取代范围**：以「业务系统」为稳定资产主体，系统与消费者一对一、消费者与模型多对多、申请单与系统多对一。取代旧版的「一张申请发一个新消费者」「模型仅登记不绑定路由」「消费者级整体续期/吊销」等设计。旧设计文档见 `docs/superpowers/`（已标注为历史，被本方案取代）。
 
 ---
 
 ## 1. 架构
 
 ```
-申请人(免登:填表/查状态)        管理员(账号密码登录:审批/总览/失效/续期)
+申请人(免登:填表/看记录)        管理员(账号密码登录:审批/系统管理/失效/用量)
         │                                │
         ▼                                ▼
    Next.js 全栈单应用（App Router，单副本）
-   ├─ 前端页面（申请门户 / 管理端 / recharts 用量图表）
-   ├─ API Route Handlers（薄适配层）
-   ├─ ApplicationService / ConsumerService / MetricsService
-   ├─ HigressConsoleClient（封装 /v1/consumers，Basic Auth）
-   ├─ Reaper（node-cron，内嵌进程，扫过期→删网关凭证）
-   └─ instrumentation.register()（服务启动时拉起 Reaper）
+   ├─ 前端页面（申请门户 / 管理端 / 系统列表与详情 / recharts 用量图表）
+   ├─ API Route Handlers（薄适配层，共享 Zod schema 前后端一致校验）
+   ├─ ApplicationService（审批事务：建档/新增/续期/撤销/停用/恢复 + 前后快照）
+   ├─ RouteGrantService（统一授权同步：按最新期望态写 Higress 路由 authConfig 名单）
+   ├─ MetricsService（按系统 ID 聚合用量）
+   ├─ HigressConsoleClient（封装 /v1/consumers 与 /v1/ai/routes，Basic Auth）
+   ├─ Reaper（node-cron，内嵌进程，扫到期权限→移除网关准入）
+   ├─ ConsistencyScheduler（node-cron */10，DB 期望态 vs 路由 allow 名单对账→自愈补写/告警）
+   └─ instrumentation.register()（服务启动时拉起 Reaper、ConsistencyScheduler 与待办补偿）
         │ SQL                    │ HTTPS Basic Auth       │ HTTP
         ▼                        ▼                        ▼
    SQLite(PVC/WAL)         Higress Console           Prometheus
-                           /v1/consumers ─▶ 数据面(Higress + ai-proxy/ai-statistics/key-auth)
+                           /v1/consumers + /v1/ai/routes ─▶ 数据面(Higress + ai-proxy/ai-statistics/key-auth)
 ```
 
-- **技术栈**：Node 20 / TypeScript / Next.js 14（App Router）/ SQLite（better-sqlite3，WAL）/ node-cron / jose（JWT）/ recharts。
-- **唯一事实源**：SQLite（有效期以此为准，Higress 无原生 TTL）。
-- **单副本**是硬约束：Reaper 内嵌于该进程，多副本会重复扫描、重复删网关凭证。
+### 领域模型
+
+```
+业务系统 ──1:1── 消费者 ──1:N── 当前模型权限 ──N:1── 模型目录
+   │                              ▲
+   └──1:N── 申请单 ──1:N── 申请明细 ┘ 记录变更来源及审批前后快照
+```
+
+- **系统**：稳定的业务资产与用量归属主体；状态为待确认 / 已启用 / 已停用。
+- **消费者**：系统的稳定网关身份（不是一次申请的产物），系统级不可变名称 + 单 Key，创建一次后固定，不因申请、更名或同步重试而变化。
+- **当前权限**：回答「系统现在是否可用某模型、何时到期」；每个「消费者×模型」只有一份当前权限，状态为有效 / 已撤销 / 已到期。
+- **申请单及明细**：回答「谁申请、为何、谁批、改了什么」，含审批前后快照；不参与日常权限判断。
+- **网关同步**：执行当前权限，不独立决定权限。
+
+不另外维护「系统—模型」表：该关系通过系统唯一消费者推导，避免双重写入。
+
+- **技术栈**：Node 20 / TypeScript / Next.js 14（App Router）/ SQLite（better-sqlite3，WAL）/ node-cron / jose（JWT）/ zod / recharts。
+- **唯一事实源**：SQLite（有效期与权限状态以此为准，Higress 无原生 TTL）。
+- **单副本**是硬约束：Reaper 与 ConsistencyScheduler 内嵌于该进程，多副本会重复扫描、重复回收网关准入。
 
 ---
 
 ## 2. 前置条件（务必先满足）
 
-> ⚠️ **部署前必须人工验证清单**（对真实 Higress，Task0 的 e2e 交付项——本仓库无运行中的网关，尚未跑通）
-> 下面 1~3 是本系统对 Higress 的**关键假设**，代码契约据此校准但**未在真实网关端到端验证**。上线前请在目标实例逐条打勾，任一不符都会导致签发/失效/用量对齐失败：
-> - [ ] **key-auth = 实例级 `global_auth: true`、AI 路由无 `allow` 名单**（见下 1）：建 consumer 即可访问、删 consumer 即失效。
-> - [ ] **Console `/v1/consumers` 字段契约**（见下 2）：`POST` body = `{name, credentials:[{type:"key-auth", source:"BEARER", values:[<sk>]}]}`；`addOrUpdate` 对已存在 name 静默 upsert；`DELETE` 返回 204、404 视为成功。若与实际 console 版本不符，仅需改 `src/lib/higress/consoleClient.ts`。
-> - [ ] **Prometheus `ai_consumer` 标签值 == 本系统 `consumer_name`**（见下 3）：否则用量无法与消费者对齐。
+> ⚠️ **部署前必须人工验证清单**（对真实 Higress）——本系统对 Higress 的关键假设，代码契约据此校准。上线前请在目标实例逐条打勾，任一不符都会导致签发/回收/用量对齐失败：
+> - [ ] **每模型独立 AI 路由 + 路由级 `authConfig` 允许名单**（见下 1）：授权=把系统消费者名写入该模型路由的 `allowedConsumers`，撤权=移出。
+> - [ ] **空允许名单 = 默认拒绝**（见下 1）：`authConfig.enabled=true` 且 `allowedConsumers=[]` 时，任何身份调用该模型均被拒（HTTP 403）。
+> - [ ] **Console REST 字段契约**（见下 2）：`/v1/consumers` 与 `/v1/ai/routes`。
+> - [ ] **Prometheus `ai_consumer` 标签值 == 本系统 `consumer_name`**（见下 3）。
 >
-> **验证方法**：手工建一个 consumer → 用其 credential 请求一次 AI 路由 → 在 Prometheus 查 `route_upstream_model_consumer_metric_input_token{ai_consumer="<name>"}` 是否有增量 → 删该 consumer → 再请求应得 `401 Invalid API key`。
+> **验证方法**：给某模型路由写入一个消费者名 → 用其 Key 请求该模型应放行、请求未授权模型应 403 → 从名单移除 → 再请求应 403。
 
-1. **Higress 已启用 `ai-proxy` + `ai-statistics` + `key-auth` 插件**，且 key-auth 采用**实例级 `global_auth: true`、AI 路由无 `allow` 名单**的模式：
-   - 建 consumer = 该 credential 立即可访问 AI 路由；删 consumer = credential 立即失效（返回 `401 Invalid API key`）。
-   - 因此本系统**只管 consumer 本身，无需维护路由授权名单**。
-2. **Higress Console REST API 可达**：`/v1/consumers`（增删查改），HTTP Basic Auth（管理员账号）。
+1. **Higress 已启用 `ai-proxy` + `ai-statistics` + `key-auth`，且采用「每模型独立路由 + 路由级 `authConfig` 允许名单」模式**：
+   - 授权即把系统消费者名加入目标模型路由 `authConfig.allowedConsumers`（落地为 `key-auth` 的 internal 允许名单）；撤权即移出。
+   - **空名单默认拒绝**：`enabled=true` 且名单为空时该模型对所有人 403，杜绝「无授权记录=放行」的绕过。
+   - 生产环境每模型精确路由、无通配兜底路由；本地 all-in-one 模板可能自动播种 `.*`/前缀兜底路由，会遮蔽精确路由，验收时需临时移除（属开发环境产物，不代表生产）。
+2. **Higress Console REST API 可达**：`/v1/consumers`（增删查改）与 `/v1/ai/routes`（读写路由及其 `authConfig`），HTTP Basic Auth（管理员账号）。若与实际 Console 版本不符，仅需改 `src/lib/higress/consoleClient.ts`。
 3. **集群已有 Prometheus 在抓取 Higress 网关指标**。`ai-statistics` 依据网关注入的 `X-Mse-Consumer` 头产出带 `ai_consumer` 标签的指标，`ai_consumer` 值即本系统的 `consumer_name`，用于用量对齐。指标前缀 `route_upstream_model_consumer_metric_`（`input_token`/`output_token`/`llm_service_duration`/`llm_duration_count`/`llm_first_token_duration`）。
 4. **Prometheus retention**：月维度统计（自然月分组）依赖历史数据，建议 retention ≥ 100 天。
 
@@ -62,8 +84,8 @@
 | `ADMIN_USERNAME` | 是 | — | 本系统管理员登录名（敏感，走 Secret） |
 | `ADMIN_PASSWORD` | 是 | — | 本系统管理员登录密码（敏感，走 Secret） |
 | `JWT_SECRET` | 是 | — | 管理端 JWT 签名密钥，建议 `openssl rand -base64 48`（敏感，走 Secret） |
-| `EXPIRY_SCAN_INTERVAL_MIN` | 否 | `5` | Reaper 到期扫描间隔（分钟）。**必须是 [1,59] 的整数**，越界启动即 fail-fast（cron `*/N` 约束）；配置笔误会令就绪探针失败而非静默不失效。 |
-| `TIMEZONE` | 否 | `Asia/Shanghai` | 短期有效期「到期日 23:59:59」按此时区换算为 UTC |
+| `EXPIRY_SCAN_INTERVAL_MIN` | 否 | `5` | Reaper 到期扫描间隔（分钟）。**必须是 [1,59] 的整数**，越界启动即 fail-fast（cron `*/N` 约束）。 |
+| `TIMEZONE` | 否 | `Asia/Shanghai` | 短期有效期「到期日 23:59:59」按此时区换算为 UTC 存储 |
 | `NOTIFY_WEBHOOK_URL` | 否 | 空 | 审批/到期通知 webhook（默认关，可选） |
 
 > 敏感项（Console 凭证、管理员账密、JWT 密钥）通过 K8s Secret 注入；非敏感项通过 ConfigMap。
@@ -75,11 +97,11 @@
 ```bash
 npm install
 
-# 备齐环境变量（示例）
+# 备齐环境变量（示例，亦可写入 .env.local）
 export SQLITE_PATH="./data/app.sqlite"
 export CONSOLE_URL="http://localhost:8001"
 export CONSOLE_ADMIN_USER="admin"
-export CONSOLE_ADMIN_PASSWORD="admin"
+export CONSOLE_ADMIN_PASSWORD="change-me"
 export PROMETHEUS_URL="http://localhost:9090"
 export ADMIN_USERNAME="admin"
 export ADMIN_PASSWORD="admin123"
@@ -88,9 +110,13 @@ export JWT_SECRET="dev-secret-change-me"
 npm run dev      # http://localhost:3000（申请门户）；/admin/login（管理端）
 ```
 
-- 申请门户：`/`（免登填表 + 凭 apply_code 查状态，**看不到明文 Key**）。
-- 管理端：`/admin/login` 登录（JWT 存 localStorage）→ `/admin` 审批队列 + 总览、`/admin/consumers` 消费者管理、`/admin/consumers/[id]` 用量图表、`/admin/models` 模型目录。
-- **APIKEY 只在审批通过弹层一次性展示**，数据库仅存掩码；关闭后无法再次查看，只能吊销重签。
+- 申请门户：`/`（免登填表 + 「所有申请记录」公开看板；**看不到明文 Key**）。归属系统二选一（已有系统 / 新系统随单建档），申请类型三选一（新增 / 续期 / 撤销），逐模型可设不同到期日（留空=长期）。
+- 管理端：`/admin/login` 登录（JWT 存 localStorage）→
+  - `/admin`：审批队列（展示「系统当前权限 → 本次变更」+ 新系统待确认提示）+ 总览 + 同步异常卡。
+  - `/admin/systems`：系统列表（状态过滤）；`/admin/systems/[id]`：系统详情（基本资料 + 网关身份/Key 按需揭示 + 当前模型权限含逐模型撤销 + 申请历史含前后快照 + 同步异常 + 用量图表 + 停用/恢复）。
+  - `/admin/models`：模型目录（每模型绑定唯一路由）。
+  - `/admin/consumers`、`/admin/consumers/[id]`：**已重定向**到所属系统详情（消费者不再独立管理）。
+- **APIKEY 交付**：审批响应**不返回明文 Key**；管理员在系统详情页按需揭示，走受保护接口 `GET /api/admin/consumers/[id]/credential` 取回。数据库仅存掩码。
 
 ### 测试
 
@@ -111,7 +137,7 @@ docker push <your-registry>/higress-consumer-portal:<tag>
 
 多阶段构建（`node:20-alpine`）：`deps`（编译 better-sqlite3 原生模块）→ `builder`（`next build` 产出 `.next/standalone`）→ `runner`（最小运行时，非 root）。
 
-> **注意**：Dockerfile 防御性地把 `src/lib/db/schema.sql` 显式复制到运行时 `cwd` 对应位置（`<cwd>/src/lib/db/schema.sql`）——Next 的 nft 通常已追踪 `readFileSync` 读取的它进 standalone，但不对其做跨版本假设；并用 deps 阶段完整编译的 better-sqlite3 覆盖 standalone 追踪结果，确保原生绑定 `build/Release/better_sqlite3.node` 存在。
+> **注意**：Dockerfile 防御性地把 `src/lib/db/schema.sql` 显式复制到运行时 `cwd` 对应位置（`<cwd>/src/lib/db/schema.sql`）——`openDb` 通过 `readFileSync` 读取它，按 `process.cwd()` 探测而非 `import.meta.url`（避免 Next webpack 打包注入独立 URL 类导致校验失败）。并用 deps 阶段完整编译的 better-sqlite3 覆盖 standalone 追踪结果，确保原生绑定存在。
 
 ---
 
@@ -136,7 +162,8 @@ kubectl apply -f deploy/service.yaml
 
 # 5) 校验
 kubectl get pods -l app=higress-consumer-portal
-kubectl logs -l app=higress-consumer-portal | grep reaper   # 应见 "[reaper] started, interval=5min"
+kubectl logs -l app=higress-consumer-portal | grep reaper        # 应见 "[reaper] started"
+kubectl logs -l app=higress-consumer-portal | grep consistency   # 应见 "[consistency] started"
 ```
 
 - Deployment `replicas: 1` + `strategy: Recreate`（ReadWriteOnce PVC 同一时刻只能被一个 Pod 挂载，滚动更新会因卷独占而死锁）。
@@ -147,13 +174,16 @@ kubectl logs -l app=higress-consumer-portal | grep reaper   # 应见 "[reaper] s
 
 ## 7. 运维注意
 
-- **单副本硬约束**：切勿把 `replicas` 调大。Reaper 内嵌进程依赖 in-flight 锁防重入，多副本会重复删除网关凭证。
+- **单副本硬约束**：切勿把 `replicas` 调大。Reaper 与 ConsistencyScheduler 均为内嵌进程（各自依赖 in-flight 锁防重入），多副本会重复回收网关准入、重复对账补写。
 - **管理端登录限流（强制）**：`/api/admin/login` 自身不做限流；生产**必须**在 Ingress / Higress 层叠加 TLS、访问控制（IP 白名单/内网）与登录限流，否则管理员账密可被在线爆破。
-- **`valid_from` 仅作登记**：到期自动失效只依据 `valid_to`（换算为到期日 23:59:59 时区时刻）；`valid_from` 不触发「到点才生效」的延迟激活，填过去日期也不会推迟签发。
-- **Key 交付**：管理员审批通过后，明文 APIKEY 仅在弹层显示一次，由管理员线下转交申请人；申请人门户只能看到掩码与状态。
-- **到期自动失效**：服务启动时 `instrumentation.register()` 拉起 Reaper，每 `EXPIRY_SCAN_INTERVAL_MIN` 分钟扫描一次，对到期的短期 consumer 调 Console 删除并置 `expired`。长期 consumer（`expires_at=NULL`）永不命中，仅管理员可手动吊销。
-- **schema 迁移**：`openDb` 每次启动执行幂等迁移（`CREATE TABLE IF NOT EXISTS`），无需额外迁移步骤。
-- **用量统计**：实时查 Prometheus，不落库。月维度支持滚动 30 天与自然月分组两种视图；自然月归属按桶起点回标，避免整桶错位。
+- **有效期只依据 `expires_at`**：长期权限 `expires_at=NULL` 永不命中回收；短期权限按 `TIMEZONE` 换算到期日 23:59:59 时刻。无「预约生效」，审批通过即开通。
+- **Key 交付**：明文 APIKEY 仅通过管理员受保护接口按需查看（系统详情页揭示），数据库仅存掩码；公开看板只展示审批状态，不含密钥。Key 在首次审批事务中只生成一次，超时/重启/重试复用同一身份与 Key，不因同步重试重签。
+- **申请人无访问控制**：免登提交，选择某系统不等于证明拥有该系统；管理员需核实申请人与系统负责人关系。公开看板会向任意访问者展示申请人姓名/工号/系统/场景与审批状态（已剔除密钥），请仅在内网可信环境发布或叠加访问控制。
+- **到期自动回收**：服务启动时 `instrumentation.register()` 拉起 Reaper，每 `EXPIRY_SCAN_INTERVAL_MIN` 分钟扫描到期权限，从对应模型路由名单移除并置 `expired`；**不删除系统消费者身份**。回收为最终一致（受扫描间隔与网关配置传播延迟影响），回收失败会展示并告警，本期不承诺秒级或控制面宕机时强制 TTL。
+- **一致性巡检**：`ConsistencyScheduler` 每 10 分钟以 DB 中有效授权为期望态，比对各受管模型路由（**含当前授权数为零的路由**）的 `authConfig` 名单：本地有而网关无→自动补写（自愈，失败降级告警）；网关有而本地无的**未知身份仅告警不删除**（不按名称前缀批量删，可能是运维手工添加）。结果落 `audit_logs` `action='consistency_check'`，有漂移时日志级别 `warn`。
+- **审批与同步解耦**：审批结果、权限更新、待办标记、审计在同一 SQLite 事务提交，网络请求不在事务内。批准后触发统一同步服务；同步开通失败不退回待审批、不删已批记录，界面提供重试入口（`/api/admin/grants/retry`）。
+- **schema 版本守卫**：`openDb` 读 `PRAGMA user_version`。全新库→执行 `schema.sql` 建表并写 `user_version=1`；已建表但版本≠要求值→**抛「schema 版本不兼容」，不自动清空或破坏性升级**。本次为破坏性重构，开发环境须切换到新的 SQLite 文件，旧文件保留备份。
+- **用量统计**：实时查 Prometheus，不落库，按**系统 ID** 聚合、用系统名展示（更名不改主体、同名不合并）。月维度支持滚动 30 天与自然月分组，自然月归属按桶起点回标。不做申请单级归因，避免多张申请重复计算同一份用量。
 - **数据备份**：SQLite 位于 PVC，按集群常规 PVC/快照策略备份即可。
 
 ---
@@ -161,19 +191,26 @@ kubectl logs -l app=higress-consumer-portal | grep reaper   # 应见 "[reaper] s
 ## 8. API 概览
 
 **申请人（免登）**
-- `POST /api/applications` — 提交申请，返回 `{applyCode}`
-- `GET /api/applications/status?code=` — 凭申请码查状态（**不含明文 Key**）
-- `POST /api/applications/cancel` — 凭申请码 `{code}` 撤回**待审批**申请（仅 pending 可撤；未找到 404、非 pending 409）
-- `GET /api/models?enabled=1` — 公开只读模型目录（仅 `model_key`/`display_name`），供申请表单多选
+- `POST /api/applications` — 提交申请，返回 `{id, systemId, newSystem, systemStatus}`（**不含 Key**）。body 经共享 `submitApplicationSchema` 校验：归属二选一（`system_id` 或 `new_system`）、`request_type`（add/renew/revoke）、逐模型 `items[{model_id, requested_expires_at|null}]`。
+- `GET /api/applications?status=&page=&pageSize=` — 公开「所有申请记录」看板（created_at 倒序 + 状态过滤 + 分页）；**剔除密钥与内部快照**，含系统摘要与明细摘要。
+- `GET /api/systems` — 公开系统选择器（排除已停用，仅 id/system_code/name/status）。
+- `GET /api/models?enabled=1` — 公开只读模型目录（`id`/`model_key`/`display_name`），供申请表单多选。
 
 **管理员（`Authorization: Bearer <JWT>`）**
-- `POST /api/admin/login` — 登录，返回 `{token}`（唯一免守卫）
-- `GET /api/admin/applications?status=pending` — 待审批队列
-- `POST /api/admin/applications/[id]/approve` — 通过，返回 `{credential, consumerName}`（**明文仅此一次**）
-- `POST /api/admin/applications/[id]/reject` — 驳回 `{reason}`
-- `GET /api/admin/consumers` — 消费者列表（仅掩码）
-- `POST /api/admin/consumers/[id]/revoke` — 失效
-- `POST /api/admin/consumers/[id]/renew` — 续期 `{validTo}`
-- `GET /api/admin/consumers/[id]/metrics` — 用量聚合 `{summary, byModel[, timeseries]}`
-- `GET|POST /api/admin/models`、`PATCH /api/admin/models/[id]` — 模型目录读写
-- `GET /api/admin/overview` — `{topN, byBusinessSystem, expiringSoon}`
+- `POST /api/admin/login` — 登录，返回 `{token}`（唯一免守卫）。
+- `GET /api/admin/applications?status=pending` — 待审批队列（内嵌 system_status/items/current_grants 供预览）。
+- `POST /api/admin/applications/[id]/approve` — 通过，返回 `{applicationId, systemId, consumerName, firstActivated, syncPending}`（**不含 credential**）；非 pending 或明细与当前权限冲突→409。
+- `POST /api/admin/applications/[id]/reject` — 驳回 `{reason}`；非 pending→409。
+- `GET /api/admin/systems?status=` — 系统列表。
+- `GET /api/admin/systems/[id]` — 系统详情（system + consumer 掩码不含明文 + grants 含 model_key/route_name + applications 含 items 快照）。
+- `POST /api/admin/systems/[id]/status` — `{action:'disable'|'restore', reason?}`；disable 缺原因→400、不存在→404、非法跃迁→409。停用撤销网关身份并清理受管路由准入（保留历史与本地身份）；恢复复用原身份与 Key、仅恢复仍有效权限。
+- `GET /api/admin/consumers` — 消费者列表（仅掩码）。
+- `GET /api/admin/consumers/[id]/credential` — 受保护取回明文 Key。
+- `GET /api/admin/consumers/[id]/grants` — 该消费者当前模型权限列表（含 status/expires_at/sync_state）。
+- `POST /api/admin/consumers/[id]/grants/[grantId]/revoke` — 管理员紧急撤销单模型权限 `{reason?}`，走同一授权变更服务生成撤销单+前后快照；无有效权限→409。
+- `GET /api/admin/consumers/[id]/metrics` — 用量聚合 `{summary, byModel[, timeseries]}`。
+- `GET /api/admin/grants/failed` — 待补偿/失败的同步项（含 consumer_name/model_key/route_name/system）。
+- `POST /api/admin/grants/retry` — 触发统一同步服务处理全部待办，返回 SyncResult。
+- `GET|POST /api/admin/models`、`PATCH /api/admin/models/[id]` — 模型目录读写（每模型绑定唯一路由）。
+- `GET /api/admin/routes` — 代理 Console 列出全部 AI 路由（供模型目录绑定 `route_name` 下拉）；网关异常→502。
+- `GET /api/admin/overview` — `{topN, byBusinessSystem, expiringSoon}`（按系统聚合）。

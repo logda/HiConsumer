@@ -1,7 +1,12 @@
-import type { ApplicationsRepo, ApplicationRow, NewApplication } from '../db/applications.repo'
+import type { DB } from '../db'
+import type { SystemsRepo, SystemStatus } from '../db/systems.repo'
 import type { ConsumersRepo } from '../db/consumers.repo'
+import type { ApplicationsRepo, ApplicationRow, RequestType } from '../db/applications.repo'
+import type { ApplicationItemsRepo, ApplicationItemRow, GrantSnapshot } from '../db/applicationItems.repo'
+import type { GrantRepo, GrantRow } from '../db/grants.repo'
+import type { ModelCatalogRepo, ModelRow } from '../db/modelCatalog.repo'
 import type { AuditRepo } from '../db/audit.repo'
-import { generateApplyCode } from '../code'
+import { generateConsumerName, generateCredential, maskCredential, normalizeExpiry } from './identity'
 
 /** 状态机非法跃迁（如对非 pending 的申请审批/驳回/撤回）。 */
 export class InvalidStateError extends Error {
@@ -11,128 +16,515 @@ export class InvalidStateError extends Error {
   }
 }
 
-/** ApplicationService 仅需 ConsumerService 的签发能力，用端口隔离便于测试注入 stub。 */
-export interface ConsumerServicePort {
-  issue(app: ApplicationRow): Promise<{ credential: string; consumerName: string }>
+/** 业务规则冲突/校验失败（重复系统编码、模型不可申请、新增遇有效权限、续期缩短等）。整体拒绝，不产生部分变更。 */
+export class BusinessRuleError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'BusinessRuleError'
+  }
+}
+
+/**
+ * 跨模块身份稳健的类型守卫。Next 会把 applicationService 同时打进 (instrument) 与 (rsc)
+ * 两个 webpack 层，错误类被复制成两份类身份，API 路由里的 `err instanceof XxxError` 会漏判，
+ * 令承诺的 400/409 退化为 500。改用实例上稳定的 `name` 字符串判定（Error 为全局内建，不被复制）。
+ */
+export function isInvalidStateError(err: unknown): err is InvalidStateError {
+  return err instanceof Error && err.name === 'InvalidStateError'
+}
+
+export function isBusinessRuleError(err: unknown): err is BusinessRuleError {
+  return err instanceof Error && err.name === 'BusinessRuleError'
+}
+
+/** 归一化系统编码：去首尾空格 + 大写；只接受字母/数字/._- 分隔符，否则拒绝。 */
+export function normalizeSystemCode(raw: string): string {
+  const code = (raw || '').trim().toUpperCase()
+  if (!/^[A-Z0-9._-]+$/.test(code)) {
+    throw new BusinessRuleError(`系统编码格式非法（仅允许字母、数字与 . _ - 分隔符）：${raw}`)
+  }
+  return code
+}
+
+/** 提交后触发一次统一同步的端口（Task 4 的统一授权同步服务实现；测试注入 stub）。best-effort，失败不阻塞已提交的业务决策。 */
+export interface SyncTriggerPort {
+  trigger(actor: string): Promise<void>
 }
 
 export interface ApplicationServiceDeps {
-  applications: ApplicationsRepo
+  db: DB
+  systems: SystemsRepo
   consumers: ConsumersRepo
-  consumerService: ConsumerServicePort
+  applications: ApplicationsRepo
+  items: ApplicationItemsRepo
+  grants: GrantRepo
+  modelCatalog: ModelCatalogRepo
   audit: AuditRepo
+  sync: SyncTriggerPort
   clock: () => string
-  codeGen: () => string
   tz: string
+  /** 可注入的凭证生成器（测试用确定性 Key）。缺省用 generateCredential。 */
+  genCredential?: () => string
+}
+
+export interface SubmitItemInput {
+  model_id: number
+  /** 申请到期日：null/缺省=长期；'YYYY-MM-DD' 或完整 ISO 归一化为 UTC。 */
+  requested_expires_at?: string | null
+}
+
+export interface NewSystemInput {
+  system_code: string
+  name: string
+  owner_name: string
+  owner_empno: string
+}
+
+export interface SubmitInput {
+  /** 已有系统二选一：system_id 或 new_system。 */
+  system_id?: number
+  new_system?: NewSystemInput
+  request_type: RequestType
+  applicant_name: string
+  applicant_empno: string
+  scenario: string
+  remark?: string
+  items: SubmitItemInput[]
 }
 
 export interface SubmitResult {
   id: number
-  applyCode: string
+  systemId: number
+  newSystem: boolean
+  systemStatus: SystemStatus
 }
 
 export interface ApproveResult {
-  credential: string
+  applicationId: number
+  systemId: number
   consumerName: string
+  /** 本次是否首次开通网关身份（生成了新 Key）。Key 不随响应返回，走管理员保护接口按需查看。 */
+  firstActivated: boolean
+  syncPending: true
 }
 
-/** getStatus 对外返回体：绝不含明文 credential，只暴露掩码与到期时刻。 */
-export interface ApplicationStatusView {
-  status: string
-  business_system: string
-  validity_type: string
+interface Plan {
+  item: ApplicationItemRow
+  model: ModelRow
+  current: GrantRow | undefined
+  action: 'upsert' | 'revoke'
   expires_at: string | null
-  credential_mask: string | null
-  /**
-   * 已发放 consumer 的生命周期态（Carry-forward#1）：申请人门户据此展示「已过期/已吊销」，
-   * 而非只看申请级 status。未发放（pending/rejected/cancelled）时为 null。
-   */
-  consumer_status: 'active' | 'expired' | 'revoked' | null
 }
 
 export class ApplicationService {
   constructor(private deps: ApplicationServiceDeps) {}
 
-  /** 提交申请：生成短码 → 落 pending → 审计 submit。 */
-  submit(input: NewApplication): SubmitResult {
-    const { applications, audit, clock, codeGen } = this.deps
-    const applyCode = codeGen()
-    const id = applications.insert(input, applyCode, clock())
-    audit.log({
-      actor: 'applicant',
-      action: 'submit',
-      target_type: 'application',
-      target_id: id,
-      detail: { applyCode, businessSystem: input.business_system },
-      created_at: clock(),
+  /**
+   * 提交申请（单事务）：解析或新建系统（新系统 status=pending）→ 预留系统级消费者身份 →
+   * 落申请单 + 明细 + 审计。所有校验（模型可用/唯一、系统未停用、到期日合法）在事务前或事务内完成，
+   * 任一失败整体回滚，不产生部分数据。
+   */
+  submit(input: SubmitInput): SubmitResult {
+    const { db, systems, consumers, applications, items, modelCatalog, audit, clock, tz } = this.deps
+    const now = clock()
+
+    if (!input.items || input.items.length === 0) throw new BusinessRuleError('至少选择一个模型')
+    const modelIds = input.items.map((i) => i.model_id)
+    if (new Set(modelIds).size !== modelIds.length) {
+      throw new BusinessRuleError('同一申请不可重复选择同一模型')
+    }
+    // 模型可用性校验：撤销不受"是否接受新申请/是否绑定路由"限制，只要求模型存在。
+    for (const it of input.items) {
+      const m = modelCatalog.getById(it.model_id)
+      if (!m) throw new BusinessRuleError(`模型不存在: ${it.model_id}`)
+      if (input.request_type !== 'revoke') {
+        if (!m.enabled) throw new BusinessRuleError(`模型已停用申请: ${m.model_key}`)
+        if (!m.route_name) throw new BusinessRuleError(`模型未绑定有效路由，不能申请: ${m.model_key}`)
+      }
+    }
+    // 到期日归一化（在任何副作用前校验非法值）
+    const normalized = input.items.map((it) => ({
+      model_id: it.model_id,
+      requested_expires_at: normalizeExpiry(it.requested_expires_at ?? null, tz),
+    }))
+
+    const run = db.transaction((): SubmitResult => {
+      let systemId: number
+      let newSystem = false
+      if (input.system_id != null) {
+        const s = systems.getById(input.system_id)
+        if (!s) throw new BusinessRuleError(`系统不存在: ${input.system_id}`)
+        systemId = s.id
+      } else if (input.new_system) {
+        const code = normalizeSystemCode(input.new_system.system_code)
+        if (systems.getByCode(code)) {
+          throw new BusinessRuleError(`系统编码已存在，请选择已有系统: ${code}`)
+        }
+        systemId = systems.insert(
+          {
+            system_code: code,
+            name: input.new_system.name.trim(),
+            owner_name: input.new_system.owner_name,
+            owner_empno: input.new_system.owner_empno,
+            status: 'pending',
+          },
+          now,
+        )
+        newSystem = true
+      } else {
+        throw new BusinessRuleError('必须指定 system_id 或新系统资料')
+      }
+
+      const system = systems.getById(systemId)!
+      if (input.request_type !== 'revoke' && system.status === 'disabled') {
+        throw new BusinessRuleError('系统已停用，不能提交新增或续期申请')
+      }
+
+      // 预留系统级消费者身份（不存在时）：仅本地预留，不生成网关凭证。
+      if (!consumers.getBySystemId(systemId)) {
+        consumers.reserve({
+          system_id: systemId,
+          consumer_name: generateConsumerName(system.system_code, systemId),
+          created_at: now,
+        })
+      }
+
+      const appId = applications.insert(
+        {
+          system_id: systemId,
+          request_type: input.request_type,
+          applicant_name: input.applicant_name,
+          applicant_empno: input.applicant_empno,
+          scenario: input.scenario,
+          remark: input.remark ?? '',
+          initiated_by: 'applicant',
+          system_snapshot: {
+            system_code: system.system_code,
+            name: system.name,
+            owner_name: system.owner_name,
+            owner_empno: system.owner_empno,
+          },
+        },
+        now,
+      )
+      items.bulkInsert(
+        normalized.map((n) => ({
+          application_id: appId,
+          model_id: n.model_id,
+          requested_expires_at: n.requested_expires_at,
+        })),
+      )
+      audit.log({
+        actor: 'applicant',
+        action: 'submit',
+        target_type: 'application',
+        target_id: appId,
+        detail: {
+          systemId,
+          requestType: input.request_type,
+          models: normalized.map((n) => n.model_id),
+          newSystem,
+        },
+        created_at: now,
+      })
+      return { id: appId, systemId, newSystem, systemStatus: system.status }
     })
-    return { id, applyCode }
+    return run()
   }
 
   /**
-   * 审批通过：校验 pending → consumerService.issue（先建网关+落 consumer 行）
-   * → 成功后才 setDecision('approved') + 审计。issue 抛错则申请保持 pending，错误上抛。
-   * 明文 credential 仅此处随返回体交给管理员一次性转交。
+   * 审批通过（单事务）：以最新权限为准逐条校验全部明细（并发安全），任一不符 → 整体冲突回滚，
+   * 不产生部分变更。通过后：确认系统(pending→active) → 首次批准生成并持久化唯一 Key(reserved→active)
+   * → 逐条 upsert/revoke 当前权限并回写前后快照与权限版本 → 置申请 approved + 审计。
+   * 事务提交后再 best-effort 触发统一同步；同步失败绝不回退已提交的审批决策。
+   * Key 不随响应返回（走管理员保护接口按需查看）。
    */
   async approve(id: number, admin: string): Promise<ApproveResult> {
-    const { applications, consumerService, audit, clock } = this.deps
-    const app = this.requirePending(applications.getById(id), `application ${id}`)
-    const result = await consumerService.issue(app) // 抛错 → 不 setDecision，保持 pending
-    applications.setDecision(id, 'approved', { decidedBy: admin, decidedAt: clock() })
-    audit.log({
-      actor: admin,
-      action: 'approve',
-      target_type: 'application',
-      target_id: id,
-      detail: { consumerName: result.consumerName },
-      created_at: clock(),
-    })
+    const { db, systems, consumers, applications, items, grants, modelCatalog, audit, clock, sync } =
+      this.deps
+    const now = clock()
+
+    const result = db.transaction((): ApproveResult => {
+      const app = this.requirePending(applications.getById(id), `application ${id}`)
+      const system = systems.getById(app.system_id)
+      if (!system) throw new BusinessRuleError(`系统不存在: ${app.system_id}`)
+      const consumer = consumers.getBySystemId(app.system_id)
+      if (!consumer) throw new BusinessRuleError('系统缺少预留消费者身份')
+      const appItems = items.listByApplication(id)
+      if (appItems.length === 0) throw new BusinessRuleError('申请无模型明细')
+      if (app.request_type !== 'revoke' && system.status === 'disabled') {
+        throw new BusinessRuleError('系统已停用，不能批准新增或续期申请')
+      }
+
+      // 阶段一：全部明细按当前状态校验（任一失败即抛，事务整体回滚）
+      const plans: Plan[] = appItems.map((item) =>
+        this.planItem(app.request_type, item, consumer.id, modelCatalog, grants),
+      )
+
+      // 阶段二：应用变更
+      if (system.status === 'pending') systems.setStatus(system.id, 'active', now)
+      let firstActivated = false
+      if (consumer.status === 'reserved') {
+        const credential = (this.deps.genCredential ?? generateCredential)()
+        consumers.activate(consumer.id, {
+          credential,
+          credential_mask: maskCredential(credential),
+          issued_at: now,
+        })
+        firstActivated = true
+      }
+      for (const p of plans) {
+        const before: GrantSnapshot | null = p.current
+          ? { status: p.current.status, expires_at: p.current.expires_at, version: p.current.version }
+          : null
+        const g =
+          p.action === 'revoke'
+            ? grants.revoke(consumer.id, p.item.model_id, { item_id: p.item.id, nowIso: now })
+            : grants.upsertActive(consumer.id, p.item.model_id, {
+                expires_at: p.expires_at,
+                item_id: p.item.id,
+                nowIso: now,
+              })
+        items.recordDecision(p.item.id, {
+          before,
+          after: { status: g.status, expires_at: g.expires_at, version: g.version },
+          grant_version: g.version,
+        })
+      }
+      applications.setDecision(id, 'approved', { decidedBy: admin, decidedAt: now })
+      audit.log({
+        actor: admin,
+        action: 'approve',
+        target_type: 'application',
+        target_id: id,
+        detail: {
+          systemId: system.id,
+          requestType: app.request_type,
+          models: plans.map((p) => p.model.model_key),
+          firstActivated,
+        },
+        created_at: now,
+      })
+      const c2 = consumers.getById(consumer.id)!
+      return {
+        applicationId: id,
+        systemId: system.id,
+        consumerName: c2.consumer_name,
+        firstActivated,
+        syncPending: true,
+      }
+    })()
+
+    await this.triggerSync(admin, id)
     return result
   }
 
-  /** 驳回：校验 pending → setDecision('rejected', reason) + 审计。 */
+  /** 驳回：校验 pending → setDecision('rejected', reason) + 审计（单事务）。 */
   reject(id: number, admin: string, reason: string): void {
-    const { applications, audit, clock } = this.deps
-    this.requirePending(applications.getById(id), `application ${id}`)
-    applications.setDecision(id, 'rejected', { decidedBy: admin, decidedAt: clock(), rejectReason: reason })
-    audit.log({
-      actor: admin,
-      action: 'reject',
-      target_type: 'application',
-      target_id: id,
-      detail: { reason },
-      created_at: clock(),
-    })
+    const { db, applications, audit, clock } = this.deps
+    const now = clock()
+    db.transaction(() => {
+      this.requirePending(applications.getById(id), `application ${id}`)
+      applications.setDecision(id, 'rejected', {
+        decidedBy: admin,
+        decidedAt: now,
+        rejectReason: reason,
+      })
+      audit.log({
+        actor: admin,
+        action: 'reject',
+        target_type: 'application',
+        target_id: id,
+        detail: { reason },
+        created_at: now,
+      })
+    })()
   }
 
-  /** 撤回（申请人凭 code）：校验 pending → setDecision('cancelled') + 审计。 */
-  cancel(applyCode: string): void {
-    const { applications, audit, clock } = this.deps
-    const app = this.requirePending(applications.getByCode(applyCode), `applyCode ${applyCode}`)
-    applications.setDecision(app.id, 'cancelled', { decidedAt: clock() })
-    audit.log({
-      actor: 'applicant',
-      action: 'cancel',
-      target_type: 'application',
-      target_id: app.id,
-      detail: { applyCode },
-      created_at: clock(),
-    })
+  /**
+   * 管理员紧急撤销单个模型权限：走同一授权变更路径，生成"管理员发起、已通过"的撤销单 + 明细 + 前后快照，
+   * 立即置业务状态为 revoked，事务提交后触发同步移除网关准入。不绕过历史记录。
+   */
+  async adminRevoke(opts: {
+    systemId: number
+    model_id: number
+    reason: string
+    admin: string
+  }): Promise<{ applicationId: number }> {
+    const { db, systems, consumers, applications, items, grants, modelCatalog, audit, clock } =
+      this.deps
+    const now = clock()
+    const appId = db.transaction((): number => {
+      const system = systems.getById(opts.systemId)
+      if (!system) throw new BusinessRuleError(`系统不存在: ${opts.systemId}`)
+      const consumer = consumers.getBySystemId(opts.systemId)
+      if (!consumer) throw new BusinessRuleError('系统缺少消费者身份')
+      const model = modelCatalog.getById(opts.model_id)
+      if (!model) throw new BusinessRuleError(`模型不存在: ${opts.model_id}`)
+      const current = grants.getByConsumerAndModel(consumer.id, opts.model_id)
+      if (!current || current.status !== 'active') {
+        throw new BusinessRuleError(`模型 ${model.model_key} 当前无有效权限，无法撤销`)
+      }
+      const id = applications.insert(
+        {
+          system_id: opts.systemId,
+          request_type: 'revoke',
+          applicant_name: opts.admin,
+          applicant_empno: '',
+          scenario: '管理员紧急撤销',
+          remark: opts.reason,
+          initiated_by: 'admin',
+          revoke_reason: opts.reason,
+          system_snapshot: {
+            system_code: system.system_code,
+            name: system.name,
+            owner_name: system.owner_name,
+            owner_empno: system.owner_empno,
+          },
+        },
+        now,
+      )
+      const [itemId] = items.bulkInsert([
+        { application_id: id, model_id: opts.model_id, requested_expires_at: null },
+      ])
+      const before: GrantSnapshot = {
+        status: current.status,
+        expires_at: current.expires_at,
+        version: current.version,
+      }
+      const g = grants.revoke(consumer.id, opts.model_id, { item_id: itemId, nowIso: now })
+      items.recordDecision(itemId, {
+        before,
+        after: { status: g.status, expires_at: g.expires_at, version: g.version },
+        grant_version: g.version,
+      })
+      applications.setDecision(id, 'approved', { decidedBy: opts.admin, decidedAt: now })
+      audit.log({
+        actor: opts.admin,
+        action: 'admin_revoke',
+        target_type: 'application',
+        target_id: id,
+        detail: { systemId: opts.systemId, model: model.model_key, reason: opts.reason },
+        created_at: now,
+      })
+      return id
+    })()
+    await this.triggerSync(opts.admin, appId)
+    return { applicationId: appId }
   }
 
-  /** 查状态（申请人免登，凭 code）：无则 null；绝不含明文 credential，仅掩码+到期。 */
-  getStatus(applyCode: string): ApplicationStatusView | null {
-    const { applications, consumers } = this.deps
-    const app = applications.getByCode(applyCode)
-    if (!app) return null
-    const consumer = consumers.getByApplicationId(app.id)
-    return {
-      status: app.status,
-      business_system: app.business_system,
-      validity_type: app.validity_type,
-      expires_at: consumer?.expires_at ?? null,
-      credential_mask: consumer?.credential_mask ?? null,
-      consumer_status: consumer?.status ?? null,
+  /**
+   * 系统停用（管理员，须填原因）：置系统 disabled，撤销网关消费者身份（markRevoked → 期望态"网关不存在该消费者"）。
+   * 当前权限行业务状态保留（active 仍 active）——访问判定同时检查系统启用，故停用即不可访问；
+   * 网关准入清理由统一同步服务按 revoked 消费者执行。历史与本地身份全部保留。
+   */
+  async disableSystem(systemId: number, admin: string, reason: string): Promise<void> {
+    const { db, systems, consumers, audit, clock } = this.deps
+    if (!reason || !reason.trim()) throw new BusinessRuleError('停用系统必须填写原因')
+    const now = clock()
+    db.transaction(() => {
+      const system = systems.getById(systemId)
+      if (!system) throw new BusinessRuleError(`系统不存在: ${systemId}`)
+      if (system.status === 'disabled') throw new InvalidStateError(`system ${systemId} 已停用`)
+      systems.setStatus(systemId, 'disabled', now, reason.trim())
+      const consumer = consumers.getBySystemId(systemId)
+      if (consumer && consumer.status !== 'revoked') consumers.markRevoked(consumer.id)
+      audit.log({
+        actor: admin,
+        action: 'disable_system',
+        target_type: 'system',
+        target_id: systemId,
+        detail: { reason: reason.trim(), consumerId: consumer?.id ?? null },
+        created_at: now,
+      })
+    })()
+    await this.triggerSync(admin, systemId, 'system')
+  }
+
+  /**
+   * 系统恢复（管理员）：置系统 active，复用原身份与 Key（revoked→active，reactivate → 期望态"网关重新开通"）。
+   * 不改动权限行：仍有效（active 且未到期）的权限由统一同步服务重新下发；已到期/已撤销的权限不复活。
+   */
+  async restoreSystem(systemId: number, admin: string): Promise<void> {
+    const { db, systems, consumers, audit, clock } = this.deps
+    const now = clock()
+    db.transaction(() => {
+      const system = systems.getById(systemId)
+      if (!system) throw new BusinessRuleError(`系统不存在: ${systemId}`)
+      if (system.status !== 'disabled') throw new InvalidStateError(`system ${systemId} 未处于停用状态`)
+      systems.setStatus(systemId, 'active', now, null)
+      const consumer = consumers.getBySystemId(systemId)
+      if (consumer && consumer.status === 'revoked') consumers.reactivate(consumer.id)
+      audit.log({
+        actor: admin,
+        action: 'restore_system',
+        target_type: 'system',
+        target_id: systemId,
+        detail: { consumerId: consumer?.id ?? null },
+        created_at: now,
+      })
+    })()
+    await this.triggerSync(admin, systemId, 'system')
+  }
+
+  /** 逐条明细按当前权限状态生成执行计划；不符规则即抛 BusinessRuleError（触发整单回滚）。 */
+  private planItem(
+    requestType: RequestType,
+    item: ApplicationItemRow,
+    consumerId: number,
+    modelCatalog: ModelCatalogRepo,
+    grants: GrantRepo,
+  ): Plan {
+    const model = modelCatalog.getById(item.model_id)
+    if (!model) throw new BusinessRuleError(`模型不存在: ${item.model_id}`)
+    const current = grants.getByConsumerAndModel(consumerId, item.model_id)
+
+    if (requestType === 'revoke') {
+      if (!current || current.status !== 'active') {
+        throw new BusinessRuleError(`模型 ${model.model_key} 当前无有效权限，无法撤销`)
+      }
+      return { item, model, current, action: 'revoke', expires_at: null }
+    }
+
+    // add / renew 共同前置：模型须仍接受新申请且绑定路由
+    if (!model.enabled) throw new BusinessRuleError(`模型已停用申请: ${model.model_key}`)
+    if (!model.route_name) throw new BusinessRuleError(`模型未绑定有效路由，不能申请: ${model.model_key}`)
+
+    if (requestType === 'add') {
+      if (current && current.status === 'active') {
+        throw new BusinessRuleError(`模型 ${model.model_key} 已有有效权限，请改用续期`)
+      }
+      return { item, model, current, action: 'upsert', expires_at: item.requested_expires_at }
+    }
+
+    // renew：当前须为有效限期权限，新到期严格晚于旧值（或转长期）；不允许缩短；长期无需续期。
+    if (!current || current.status !== 'active') {
+      throw new BusinessRuleError(`模型 ${model.model_key} 当前无有效权限，无法续期（请改用新增）`)
+    }
+    if (current.expires_at === null) {
+      throw new BusinessRuleError(`模型 ${model.model_key} 为长期权限，无需续期`)
+    }
+    const newExp = item.requested_expires_at
+    if (newExp !== null && new Date(newExp).getTime() <= new Date(current.expires_at).getTime()) {
+      throw new BusinessRuleError(`模型 ${model.model_key} 续期到期必须严格晚于当前到期时间`)
+    }
+    return { item, model, current, action: 'upsert', expires_at: newExp }
+  }
+
+  /** 事务提交后触发统一同步：best-effort，失败仅审计不抛，绝不回退已提交的业务决策。 */
+  private async triggerSync(actor: string, targetId: number, targetType: 'application' | 'system' = 'application'): Promise<void> {
+    const { sync, audit, clock } = this.deps
+    try {
+      await sync.trigger(actor)
+    } catch (err) {
+      audit.log({
+        actor,
+        action: 'sync_failed',
+        target_type: targetType,
+        target_id: targetId,
+        detail: { phase: 'post_commit_trigger', error: String((err as Error)?.message ?? err) },
+        created_at: clock(),
+      })
     }
   }
 
@@ -142,5 +534,3 @@ export class ApplicationService {
     return app
   }
 }
-
-export { generateApplyCode }

@@ -1,5 +1,7 @@
 # Higress 消费者自助管理系统 Implementation Plan
 
+> ⚠️ **历史实施计划，已被取代（2026-10-14）**：本计划对应重构前的「一单一消费者 / 模型仅登记 / 消费者级续期」设计，已随《系统、消费者与模型授权重构方案》落地而作废。现行架构与 API 以 `README.md` 为准，本文仅留档。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 建一个轻量的"自助申请 + 管理员审批"控制面系统，直连 Higress Console 自动增删 consumer，支持长期/短期有效期与到期自动失效，并按消费者展示 Token 用量统计。

@@ -1,0 +1,17 @@
+# Prometheus 抓取 Higress 网关的 Envoy 指标。
+# 网关在容器内 15020 端口以 /stats/prometheus 暴露指标；同一 compose 网络下用服务名 higress 访问。
+# ai-statistics 插件产出的 route_upstream_model_consumer_metric_*{ai_consumer="..."} 即来源于此。
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: 'higress-gateway'
+    metrics_path: /stats/prometheus
+    static_configs:
+      - targets: ['higress:15020']
+        labels:
+          container: 'higress-gateway'
+          namespace: 'higress-system'
+          higress: 'higress-system-higress-gateway'
+          pod: 'higress'

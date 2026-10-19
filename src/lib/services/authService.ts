@@ -27,6 +27,10 @@ function safeEqual(a: string, b: string): boolean {
  * 单一管理员，凭据来自配置（Secret 注入）。
  */
 export async function login(username: string, password: string, cfg: LoginConfig): Promise<string | null> {
+  // 防御性校验：凭据/密钥未配置时抛出清晰的配置错误，避免静默比对或签发无效令牌
+  if (!cfg.adminPassword || !cfg.jwtSecret) {
+    throw new Error('ADMIN_PASSWORD 或 JWT_SECRET 环境变量必须配置（登录凭据/签名密钥缺失）')
+  }
   // 两项比较均先执行再合并，避免短路造成的时序差异
   const okUser = safeEqual(username, cfg.adminUsername)
   const okPass = safeEqual(password, cfg.adminPassword)

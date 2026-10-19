@@ -4,9 +4,11 @@ import { useEffect, useState } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
 import { clearToken, getToken } from '../components/api'
 
+// 菜单调整为系统管理 / 申请审批 / 模型目录（方案§7）：消费者不再是独立入口，
+// 而是系统详情中的技术身份。/admin 为申请审批 + 总览。
 const NAV = [
-  { href: '/admin', label: '审批 / 总览' },
-  { href: '/admin/consumers', label: '消费者' },
+  { href: '/admin/systems', label: '系统管理' },
+  { href: '/admin', label: '申请审批' },
   { href: '/admin/models', label: '模型目录' },
 ]
 

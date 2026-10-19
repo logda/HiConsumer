@@ -19,6 +19,10 @@ build/
 # 真实 K8s Secret（仅提交 secret.example.yaml）
 deploy/secret.yaml
 
+# 本地 Higress 验证栈（deploy/local）：容器持久化数据与含密钥的 env-file 不入库
+deploy/local/data/
+deploy/local/higress.env
+
 # SDD 执行账本/临时产物（git-ignored scratch）
 .superpowers/
 *.tsbuildinfo

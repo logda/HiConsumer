@@ -31,22 +31,24 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('instrumentation.register（Reaper 启动接线）', () => {
-  test('nodejs runtime → 以配置间隔启动 reaper(cron.schedule)', async () => {
+describe('instrumentation.register（Reaper + 一致性巡检 启动接线）', () => {
+  test('nodejs runtime → 以配置间隔启动 reaper，并以缺省 10min 启动巡检(cron.schedule)', async () => {
     process.env.NEXT_RUNTIME = 'nodejs'
     const { register } = await import('../src/instrumentation')
     await register()
-    expect(scheduleMock).toHaveBeenCalledTimes(1)
-    expect(scheduleMock.mock.calls[0][0]).toBe('*/5 * * * *') // 默认 5min
+    expect(scheduleMock).toHaveBeenCalledTimes(2) // reaper + consistencyScheduler
+    expect(scheduleMock.mock.calls[0][0]).toBe('*/5 * * * *') // reaper 默认 5min
+    expect(scheduleMock.mock.calls[1][0]).toBe('*/10 * * * *') // 巡检固定 10min
     expect(G.__higressReaperStarted).toBe(true)
   })
 
-  test('自定义 EXPIRY_SCAN_INTERVAL_MIN 反映到 cron pattern', async () => {
+  test('自定义 EXPIRY_SCAN_INTERVAL_MIN 只影响 reaper，巡检仍为 10min', async () => {
     process.env.NEXT_RUNTIME = 'nodejs'
     process.env.EXPIRY_SCAN_INTERVAL_MIN = '10'
     const { register } = await import('../src/instrumentation')
     await register()
     expect(scheduleMock.mock.calls[0][0]).toBe('*/10 * * * *')
+    expect(scheduleMock.mock.calls[1][0]).toBe('*/10 * * * *')
   })
 
   test('重复 register 幂等（globalThis 守卫，dev 热重载安全）', async () => {
@@ -54,7 +56,47 @@ describe('instrumentation.register（Reaper 启动接线）', () => {
     const { register } = await import('../src/instrumentation')
     await register()
     await register()
-    expect(scheduleMock).toHaveBeenCalledTimes(1)
+    expect(scheduleMock).toHaveBeenCalledTimes(2)
+  })
+
+  test('启动补偿：register 触发一次 routeGrantService.processAll(system-boot)', async () => {
+    process.env.NEXT_RUNTIME = 'nodejs'
+    const processAll = vi.fn(async () => ({
+      consumersProvisioned: 0,
+      consumersRevoked: 0,
+      grantsAdded: 0,
+      grantsRemoved: 0,
+      failed: 0,
+    }))
+    // 预置假 deps（getDeps 命中缓存直接返回），隔离真实网关调用，只观测接线
+    G.__higressPortalDeps = {
+      config: { expiryScanIntervalMin: 5 },
+      reaper: { start: vi.fn() },
+      consistencyScheduler: { start: vi.fn() },
+      routeGrantService: { processAll },
+    }
+    const { register } = await import('../src/instrumentation')
+    await register()
+    expect(processAll).toHaveBeenCalledWith('system-boot')
+  })
+
+  test('启动补偿失败被隔离（processAll reject 不影响 register resolve）', async () => {
+    process.env.NEXT_RUNTIME = 'nodejs'
+    const processAll = vi.fn(async () => {
+      throw new Error('gw down')
+    })
+    G.__higressPortalDeps = {
+      config: { expiryScanIntervalMin: 5 },
+      reaper: { start: vi.fn() },
+      consistencyScheduler: { start: vi.fn() },
+      routeGrantService: { processAll },
+    }
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { register } = await import('../src/instrumentation')
+    await expect(register()).resolves.toBeUndefined()
+    await Promise.resolve()
+    expect(processAll).toHaveBeenCalledWith('system-boot')
+    errSpy.mockRestore()
   })
 
   test('非 nodejs runtime（edge）→ 提前返回，不构造 deps', async () => {

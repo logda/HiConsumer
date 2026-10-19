@@ -1,6 +1,6 @@
 /**
  * GET  /api/admin/models — 列出全部模型目录（含禁用项，供后管配置）。
- * POST /api/admin/models — 新增/更新模型：body {model_key, display_name, enabled?, sort_order?} → 201。
+ * POST /api/admin/models — 新增/更新模型：body {model_key, display_name, enabled?, sort_order?, route_name?} → 201。
  */
 import { NextResponse } from 'next/server'
 import { getDeps } from '@/lib/deps'
@@ -46,7 +46,15 @@ export async function POST(request: Request): Promise<Response> {
     typeof body.sort_order === 'number' && Number.isFinite(body.sort_order)
       ? body.sort_order
       : (existing?.sort_order ?? 0)
+  // route_name 可选：未显式给（undefined/null）沿用旧值，避免「改显示名顺带解绑路由」；
+  // 显式给字符串时 trim，空串视为解绑（null）。
+  const routeName =
+    body.route_name === undefined || body.route_name === null
+      ? (existing?.route_name ?? null)
+      : typeof body.route_name === 'string'
+        ? (body.route_name.trim() || null)
+        : (existing?.route_name ?? null)
 
-  deps.modelCatalog.upsert({ model_key: modelKey, display_name: displayName, enabled, sort_order: sortOrder }, deps.clock())
+  deps.modelCatalog.upsert({ model_key: modelKey, display_name: displayName, route_name: routeName, enabled, sort_order: sortOrder }, deps.clock())
   return NextResponse.json({ ok: true }, { status: 201 })
 }

@@ -5,32 +5,44 @@
  */
 import { loadConfig, type AppConfig } from './config'
 import { openDb, type DB } from './db'
+import { SystemsRepo } from './db/systems.repo'
 import { ApplicationsRepo } from './db/applications.repo'
+import { ApplicationItemsRepo } from './db/applicationItems.repo'
 import { ConsumersRepo } from './db/consumers.repo'
 import { ModelCatalogRepo } from './db/modelCatalog.repo'
 import { AuditRepo } from './db/audit.repo'
+import { GrantRepo } from './db/grants.repo'
 import { HigressConsoleClient } from './higress/consoleClient'
 import { PrometheusClient } from './metrics/prometheusClient'
 import { MetricsService } from './metrics/metricsService'
-import { ConsumerService } from './services/consumerService'
 import { ApplicationService } from './services/applicationService'
+import { RouteGrantService } from './services/routeGrantService'
+import { ConsistencyChecker } from './services/consistencyChecker'
 import { Reaper } from './reaper/reaper'
-import { generateApplyCode } from './code'
+import { ConsistencyScheduler } from './reaper/consistencyScheduler'
 
 export interface Deps {
   config: AppConfig
   db: DB
+  systems: SystemsRepo
   applications: ApplicationsRepo
+  items: ApplicationItemsRepo
   consumers: ConsumersRepo
   modelCatalog: ModelCatalogRepo
   audit: AuditRepo
+  grants: GrantRepo
   console: HigressConsoleClient
   prom: PrometheusClient
-  consumerService: ConsumerService
   applicationService: ApplicationService
+  /** 统一授权同步服务：审批触发、启动补偿、到期扫描、手动重试都调它。 */
+  routeGrantService: RouteGrantService
   metricsService: MetricsService
+  /** 一致性巡检器（DB 期望态 vs 网关 allow 实际态对账 + 自愈/告警）。 */
+  consistencyChecker: ConsistencyChecker
   /** 到期回收器（仅构造，不启动）；由 instrumentation.register() 在服务启动时 start。 */
   reaper: Reaper
+  /** 巡检调度器（仅构造，不启动）；同样由 instrumentation.register() start。 */
+  consistencyScheduler: ConsistencyScheduler
   clock: () => string
 }
 
@@ -44,10 +56,13 @@ export function getDeps(): Deps {
   const db = openDb(config.sqlitePath)
   const clock = () => new Date().toISOString()
 
+  const systems = new SystemsRepo(db)
   const applications = new ApplicationsRepo(db)
+  const items = new ApplicationItemsRepo(db)
   const consumers = new ConsumersRepo(db)
   const modelCatalog = new ModelCatalogRepo(db)
   const audit = new AuditRepo(db)
+  const grants = new GrantRepo(db)
 
   const console = new HigressConsoleClient({
     baseUrl: config.consoleUrl,
@@ -56,32 +71,62 @@ export function getDeps(): Deps {
   })
   const prom = new PrometheusClient({ baseUrl: config.prometheusUrl })
 
-  const consumerService = new ConsumerService({ consumers, audit, console, clock, tz: config.timezone })
-  const applicationService = new ApplicationService({
-    applications,
+  // 统一同步服务：不依赖其它业务服务，先建以供 applicationService（作为 SyncTriggerPort）与 reaper 注入。
+  const routeGrantService = new RouteGrantService({
+    grants,
     consumers,
-    consumerService,
+    systems,
+    modelCatalog,
+    console,
     audit,
     clock,
-    codeGen: generateApplyCode,
+  })
+  const applicationService = new ApplicationService({
+    db,
+    systems,
+    consumers,
+    applications,
+    items,
+    grants,
+    modelCatalog,
+    audit,
+    sync: routeGrantService,
+    clock,
     tz: config.timezone,
   })
-  const metricsService = new MetricsService({ prom, consumers, applications })
-  const reaper = new Reaper({ consumers, consumerService, clock })
+  // 方案§7：按系统 ID 聚合用量（consumer.system_id → systems.name），系统更名不改变统计主体。
+  const metricsService = new MetricsService({ prom, consumers, systems })
+  // 巡检器与同步服务共用 grantPresence 口径；只读 repos + 读改网关名单，独立构造。
+  const consistencyChecker = new ConsistencyChecker({
+    grants,
+    consumers,
+    systems,
+    modelCatalog,
+    console,
+    audit,
+    clock,
+  })
+  const reaper = new Reaper({ grants, sync: routeGrantService, clock })
+  const consistencyScheduler = new ConsistencyScheduler({ checker: consistencyChecker })
 
   G.__higressPortalDeps = {
     config,
     db,
+    systems,
     applications,
+    items,
     consumers,
     modelCatalog,
     audit,
+    grants,
     console,
     prom,
-    consumerService,
     applicationService,
+    routeGrantService,
     metricsService,
+    consistencyChecker,
     reaper,
+    consistencyScheduler,
     clock,
   }
   return G.__higressPortalDeps
