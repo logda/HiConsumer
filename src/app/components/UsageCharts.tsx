@@ -106,3 +106,62 @@ export function ByModelChart({ data }: { data: ByModel[] }) {
     </div>
   )
 }
+
+// —— 调用量（请求数）图表：与上方 Token 图同构，仅将 dataKey 换为 requests，颜色区分。 ——
+
+export function RequestsTrendChart({ data }: { data: TsPoint[] }) {
+  const rows = data.map((d) => ({ ...d, label: shortTs(d.ts) }))
+  return (
+    <div className="chart-box">
+      <ResponsiveContainer>
+        <LineChart data={rows} margin={{ top: 8, right: 16, bottom: 8, left: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#eef0f3" />
+          <XAxis dataKey="label" fontSize={11} />
+          <YAxis fontSize={11} />
+          <Tooltip />
+          <Legend />
+          <Line type="monotone" dataKey="requests" name="调用量" stroke="#0ea5e9" dot={false} />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  )
+}
+
+export function RequestsMonthChart({ data }: { data: TsPoint[] }) {
+  const rows = bucketByMonth(data)
+  return (
+    <div className="chart-box">
+      {/* I10 缓解：与 Token 月视图一致，明确标注归月时区。 */}
+      <div className="field-hint" style={{ marginBottom: 4 }}>
+        按 UTC 自然月归组（跨月临界 ≤8h 的量可能归入相邻月份）
+      </div>
+      <ResponsiveContainer>
+        <BarChart data={rows} margin={{ top: 8, right: 16, bottom: 8, left: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#eef0f3" />
+          <XAxis dataKey="month" fontSize={11} />
+          <YAxis fontSize={11} />
+          <Tooltip />
+          <Legend />
+          <Bar dataKey="requests" name="调用量" fill="#0ea5e9" />
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
+  )
+}
+
+export function RequestsByModelChart({ data }: { data: ByModel[] }) {
+  return (
+    <div className="chart-box">
+      <ResponsiveContainer>
+        <BarChart data={data} margin={{ top: 8, right: 16, bottom: 8, left: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#eef0f3" />
+          <XAxis dataKey="model" fontSize={11} />
+          <YAxis fontSize={11} />
+          <Tooltip />
+          <Legend />
+          <Bar dataKey="requests" name="调用量" fill="#0ea5e9" />
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
+  )
+}

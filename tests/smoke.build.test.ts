@@ -6,13 +6,13 @@ import { ApiError } from '../src/app/components/api'
 describe('bucketByMonth（月视图聚合）', () => {
   test('按自然月求和并升序', () => {
     const out = bucketByMonth([
-      { ts: '2026-10-02T00:00:00.000Z', input: 3, output: 1 },
-      { ts: '2026-09-30T00:00:00.000Z', input: 5, output: 2 },
-      { ts: '2026-10-15T00:00:00.000Z', input: 4, output: 0 },
+      { ts: '2026-10-02T00:00:00.000Z', input: 3, output: 1, requests: 2 },
+      { ts: '2026-09-30T00:00:00.000Z', input: 5, output: 2, requests: 4 },
+      { ts: '2026-10-15T00:00:00.000Z', input: 4, output: 0, requests: 3 },
     ])
     expect(out).toEqual([
-      { month: '2026-09', input: 5, output: 2 },
-      { month: '2026-10', input: 7, output: 1 },
+      { month: '2026-09', input: 5, output: 2, requests: 4 },
+      { month: '2026-10', input: 7, output: 1, requests: 5 },
     ])
   })
 
