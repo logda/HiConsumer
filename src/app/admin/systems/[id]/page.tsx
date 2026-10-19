@@ -275,6 +275,8 @@ export default function SystemDetailPage() {
         body: { model_id: modelId, requested_expires_at: grantExpires || null, reason: grantReason.trim() },
       })
       setGrantReason('')
+      setGrantModelId('')
+      setGrantExpires('')
       await load()
     } catch (err) {
       handleErr(err)
@@ -536,9 +538,11 @@ export default function SystemDetailPage() {
                   <td>
                     {g.status === 'active' && (
                       <div className="actions" style={{ marginTop: 0 }}>
-                        <button className="btn-ghost btn-sm" disabled={busy} onClick={() => void onRenewGrant(g)}>
-                          改期
-                        </button>
+                        {system.status !== 'disabled' && (
+                          <button className="btn-ghost btn-sm" disabled={busy} onClick={() => void onRenewGrant(g)}>
+                            改期
+                          </button>
+                        )}
                         <button className="btn-danger btn-sm" disabled={busy} onClick={() => void onRevokeGrant(g)}>
                           撤销
                         </button>
