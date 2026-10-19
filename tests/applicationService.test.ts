@@ -431,3 +431,57 @@ describe('ApplicationService.adminCreateSystem', () => {
     expect(() => c.svc.adminCreateSystem({ system_code: '订单', name: 'x', owner_name: 'y', owner_empno: 'z' }, 'root')).toThrow(BusinessRuleError)
   })
 })
+
+describe('ApplicationService.adminUpsertGrant', () => {
+  test('无消费者的 active 系统直接授权: 懒开通生成 Key + grant active + admin add 单', async () => {
+    const c = mk()
+    const sid = c.svc.adminCreateSystem({ system_code: 'ORDER-HELPER', name: '订单助手', owner_name: '张三', owner_empno: 'E1' }, 'root')
+    const res = await c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.turbo, requested_expires_at: '2026-12-31', admin: 'root' })
+    expect(res.firstActivated).toBe(true)
+    const consumer = c.consumers.getBySystemId(sid.id)!
+    expect(consumer.status).toBe('active')
+    expect(consumer.credential).toBe('sk-DETERMINISTIC-KEY-0001')
+    const g = c.grants.getByConsumerAndModel(consumer.id, c.turbo)!
+    expect(g.status).toBe('active')
+    const app = c.applications.getById(res.applicationId)!
+    expect(app.initiated_by).toBe('admin'); expect(app.status).toBe('approved'); expect(app.request_type).toBe('add')
+    expect(c.items.listByApplication(res.applicationId)[0].before_snapshot).toBeNull()
+  })
+  test('对已有 active 权限改期(缩短也允许): request_type=renew, version+1, 前快照 active', async () => {
+    const c = mk()
+    const sid = c.svc.adminCreateSystem({ system_code: 'S1', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'root')
+    await c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.turbo, requested_expires_at: '2026-12-31', admin: 'root' })
+    const res = await c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.turbo, requested_expires_at: '2026-11-01', admin: 'root' })
+    const consumer = c.consumers.getBySystemId(sid.id)!
+    const g = c.grants.getByConsumerAndModel(consumer.id, c.turbo)!
+    expect(g.version).toBe(2)
+    expect(g.expires_at).toBe('2026-11-01T15:59:59.000Z')
+    const app = c.applications.getById(res.applicationId)!
+    expect(app.request_type).toBe('renew')
+    expect(c.items.listByApplication(res.applicationId)[0].before_snapshot?.status).toBe('active')
+  })
+  test('转长期(null): expires_at 置空', async () => {
+    const c = mk()
+    const sid = c.svc.adminCreateSystem({ system_code: 'S2', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'root')
+    await c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.turbo, requested_expires_at: '2026-12-31', admin: 'root' })
+    await c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.turbo, requested_expires_at: null, admin: 'root' })
+    const consumer = c.consumers.getBySystemId(sid.id)!
+    expect(c.grants.getByConsumerAndModel(consumer.id, c.turbo)!.expires_at).toBeNull()
+  })
+  test('停用系统授权 → BusinessRuleError', async () => {
+    const c = mk()
+    const sid = c.svc.adminCreateSystem({ system_code: 'S3', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'root')
+    c.systems.setStatus(sid.id, 'disabled', NOW, 'x')
+    await expect(c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.turbo, admin: 'root' })).rejects.toThrow(BusinessRuleError)
+  })
+  test('过期到期日(<=now) → BusinessRuleError', async () => {
+    const c = mk()
+    const sid = c.svc.adminCreateSystem({ system_code: 'S4', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'root')
+    await expect(c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.turbo, requested_expires_at: '2020-01-01', admin: 'root' })).rejects.toThrow(BusinessRuleError)
+  })
+  test('模型未绑定路由 → BusinessRuleError', async () => {
+    const c = mk()
+    const sid = c.svc.adminCreateSystem({ system_code: 'S5', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'root')
+    await expect(c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.noroute, admin: 'root' })).rejects.toThrow(BusinessRuleError)
+  })
+})

@@ -426,6 +426,116 @@ export class ApplicationService {
   }
 
   /**
+   * 管理员手动新增/改期单个模型权限（spec §6.1）：走同一授权变更路径，生成“管理员发起、已通过”
+   * 的新增/续期单 + 明细 + 前后快照，不绕过历史记录。与申请审批的区别：不做“缩短到期”校验
+   * （管理员可自由改期，含缩短/转长期）。消费者懒开通：无则预留，reserved 则首次生成并持久化唯一 Key。
+   * 当前无有效权限→request_type=add；已有 active→request_type=renew。事务提交后 best-effort 触发同步。
+   */
+  async adminUpsertGrant(opts: {
+    systemId: number
+    model_id: number
+    requested_expires_at?: string | null
+    reason?: string
+    admin: string
+  }): Promise<{ applicationId: number; firstActivated: boolean }> {
+    const { db, systems, consumers, applications, items, grants, modelCatalog, audit, clock, tz } =
+      this.deps
+    const now = clock()
+    const result = db.transaction((): { id: number; firstActivated: boolean } => {
+      const system = systems.getById(opts.systemId)
+      if (!system) throw new BusinessRuleError(`系统不存在: ${opts.systemId}`)
+      if (system.status === 'disabled') {
+        throw new BusinessRuleError('系统已停用，不能新增或改期权限')
+      }
+      const model = modelCatalog.getById(opts.model_id)
+      if (!model) throw new BusinessRuleError(`模型不存在: ${opts.model_id}`)
+      if (!model.enabled) throw new BusinessRuleError(`模型已停用申请: ${model.model_key}`)
+      if (!model.route_name) throw new BusinessRuleError(`模型未绑定有效路由，不能授权: ${model.model_key}`)
+
+      const expires = normalizeExpiry(opts.requested_expires_at ?? null, tz)
+      if (expires !== null && new Date(expires).getTime() <= new Date(now).getTime()) {
+        throw new BusinessRuleError('到期日已过期，请选择今天以后的日期')
+      }
+
+      // 懒开通系统级消费者：无则预留本地身份；reserved 则首次生成并持久化唯一 Key。
+      let consumer = consumers.getBySystemId(opts.systemId)
+      let firstActivated = false
+      if (!consumer) {
+        const cid = consumers.reserve({
+          system_id: opts.systemId,
+          consumer_name: generateConsumerName(system.system_code, opts.systemId),
+          created_at: now,
+        })
+        consumer = consumers.getById(cid)!
+      }
+      if (consumer.status === 'reserved') {
+        const credential = (this.deps.genCredential ?? generateCredential)()
+        consumers.activate(consumer.id, {
+          credential,
+          credential_mask: maskCredential(credential),
+          issued_at: now,
+        })
+        firstActivated = true
+      }
+
+      const current = grants.getByConsumerAndModel(consumer.id, opts.model_id)
+      const requestType: RequestType = current && current.status === 'active' ? 'renew' : 'add'
+
+      const id = applications.insert(
+        {
+          system_id: opts.systemId,
+          request_type: requestType,
+          applicant_name: opts.admin,
+          applicant_empno: '',
+          scenario: '管理员手动调整',
+          remark: opts.reason ?? '',
+          initiated_by: 'admin',
+          system_snapshot: {
+            system_code: system.system_code,
+            name: system.name,
+            owner_name: system.owner_name,
+            owner_empno: system.owner_empno,
+          },
+        },
+        now,
+      )
+      const [itemId] = items.bulkInsert([
+        { application_id: id, model_id: opts.model_id, requested_expires_at: expires },
+      ])
+      const before: GrantSnapshot | null = current
+        ? { status: current.status, expires_at: current.expires_at, version: current.version }
+        : null
+      const g = grants.upsertActive(consumer.id, opts.model_id, {
+        expires_at: expires,
+        item_id: itemId,
+        nowIso: now,
+      })
+      items.recordDecision(itemId, {
+        before,
+        after: { status: g.status, expires_at: g.expires_at, version: g.version },
+        grant_version: g.version,
+      })
+      applications.setDecision(id, 'approved', { decidedBy: opts.admin, decidedAt: now })
+      audit.log({
+        actor: opts.admin,
+        action: 'admin_grant',
+        target_type: 'application',
+        target_id: id,
+        detail: {
+          systemId: opts.systemId,
+          model: model.model_key,
+          expires_at: expires,
+          requestType,
+        },
+        created_at: now,
+      })
+      return { id, firstActivated }
+    })()
+    await this.triggerSync(opts.admin, result.id)
+    return { applicationId: result.id, firstActivated: result.firstActivated }
+  }
+
+  /**
    * 系统停用（管理员，须填原因）：置系统 disabled，撤销网关消费者身份（markRevoked → 期望态"网关不存在该消费者"）。
    * 当前权限行业务状态保留（active 仍 active）——访问判定同时检查系统启用，故停用即不可访问；
    * 网关准入清理由统一同步服务按 revoked 消费者执行。历史与本地身份全部保留。
