@@ -14,6 +14,7 @@ import { GET as overview } from '@/app/api/admin/overview/route'
 import { GET as listSystems, POST as createSystem } from '@/app/api/admin/systems/route'
 import { GET as systemDetail } from '@/app/api/admin/systems/[id]/route'
 import { POST as systemStatus } from '@/app/api/admin/systems/[id]/status/route'
+import { POST as upsertGrant } from '@/app/api/admin/systems/[id]/grants/route'
 import { GET as failedGrants } from '@/app/api/admin/grants/failed/route'
 import { POST as retryGrants } from '@/app/api/admin/grants/retry/route'
 
@@ -475,6 +476,42 @@ describe('POST /api/admin/systems', () => {
   })
   test('未授权 → 401', async () => {
     const r = await createSystem(asReq(new Request('http://x/api/admin/systems', { method: 'POST', body: JSON.stringify({ system_code: 'Y', name: 'y', owner_name: 'o', owner_empno: 'e' }) })))
+    expect(r.status).toBe(401)
+  })
+})
+
+describe('POST /api/admin/systems/[id]/grants', () => {
+  test('管理员直接授权 → 200 firstActivated', async () => {
+    const tk = await token()
+    const deps = getDeps()
+    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT1', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    const modelId = deps.modelCatalog.getByKey('qwen-turbo')!.id
+    const r = await upsertGrant(authed(`http://x/api/admin/systems/${sid}/grants`, 'POST', tk, { model_id: modelId, requested_expires_at: '2099-12-31' }), ctxId(sid))
+    expect(r.status).toBe(200)
+    const b = await r.json(); expect(b.ok).toBe(true); expect(b.firstActivated).toBe(true)
+  })
+  test('系统不存在 → 404', async () => {
+    const tk = await token()
+    const r = await upsertGrant(authed('http://x/api/admin/systems/99999/grants', 'POST', tk, { model_id: 1 }), ctxId(99999))
+    expect(r.status).toBe(404)
+  })
+  test('过期到期日 → 409', async () => {
+    const tk = await token()
+    const deps = getDeps()
+    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT2', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    const modelId = deps.modelCatalog.getByKey('qwen-turbo')!.id
+    const r = await upsertGrant(authed(`http://x/api/admin/systems/${sid}/grants`, 'POST', tk, { model_id: modelId, requested_expires_at: '2000-01-01' }), ctxId(sid))
+    expect(r.status).toBe(409)
+  })
+  test('缺 model_id → 400', async () => {
+    const tk = await token()
+    const deps = getDeps()
+    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT3', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    const r = await upsertGrant(authed(`http://x/api/admin/systems/${sid}/grants`, 'POST', tk, {}), ctxId(sid))
+    expect(r.status).toBe(400)
+  })
+  test('未授权 → 401', async () => {
+    const r = await upsertGrant(asReq(new Request('http://x/api/admin/systems/1/grants', { method: 'POST', body: JSON.stringify({ model_id: 1 }) })), ctxId(1))
     expect(r.status).toBe(401)
   })
 })
