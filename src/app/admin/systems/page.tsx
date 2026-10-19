@@ -35,6 +35,11 @@ export default function SystemsPage() {
   const [statusFilter, setStatusFilter] = useState<string>('all')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  // 新建系统表单（建档已收归管理端）：showForm 控制展开，字段对齐 newSystemSchema。
+  const [showForm, setShowForm] = useState(false)
+  const [newSys, setNewSys] = useState({ system_code: '', name: '', owner_name: '', owner_empno: '' })
+  const [submitting, setSubmitting] = useState(false)
+  const [formError, setFormError] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -59,22 +64,105 @@ export default function SystemsPage() {
     void load()
   }, [load])
 
+  const setField =
+    (k: keyof typeof newSys) => (e: React.ChangeEvent<HTMLInputElement>) =>
+      setNewSys((f) => ({ ...f, [k]: e.target.value }))
+
+  async function onCreate(e: React.FormEvent) {
+    e.preventDefault()
+    setFormError(null)
+    setSubmitting(true)
+    try {
+      await adminApi('/api/admin/systems', { method: 'POST', body: { ...newSys } })
+      setShowForm(false)
+      setNewSys({ system_code: '', name: '', owner_name: '', owner_empno: '' })
+      await load()
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearToken()
+        router.replace('/admin/login')
+        return
+      }
+      setFormError(err instanceof ApiError ? err.message : '创建失败，请稍后重试')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   return (
     <div>
       <div className="row-between">
         <h1>系统管理</h1>
-        <label style={{ margin: 0 }}>
-          状态{' '}
-          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-            {STATUS_OPTIONS.map((o) => (
-              <option key={o.value} value={o.value}>
-                {o.label}
-              </option>
-            ))}
-          </select>
-        </label>
+        <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              setShowForm((v) => !v)
+              setFormError(null)
+            }}
+          >
+            {showForm ? '收起' : '新建系统'}
+          </button>
+          <label style={{ margin: 0 }}>
+            状态{' '}
+            <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+              {STATUS_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
       </div>
       <p className="subtitle">每个业务系统对应唯一网关身份（消费者）与一份当前模型权限。点击系统查看身份、权限、申请历史与用量。</p>
+
+      {showForm && (
+        <div className="card">
+          <h2>新建系统</h2>
+          <div className="field-hint" style={{ marginBottom: 8 }}>
+            建档后系统即为「已启用」，可立即在其详情页授予模型权限；系统编码唯一、创建后不可变。
+          </div>
+          {formError && <div className="alert alert-error">{formError}</div>}
+          <form onSubmit={onCreate}>
+            <div className="grid-2" style={{ gap: 12 }}>
+              <div>
+                <label>系统编码</label>
+                <input type="text" value={newSys.system_code} onChange={setField('system_code')} placeholder="唯一，创建后不可变" />
+              </div>
+              <div>
+                <label>系统名称</label>
+                <input type="text" value={newSys.name} onChange={setField('name')} />
+              </div>
+              <div>
+                <label>负责人姓名</label>
+                <input type="text" value={newSys.owner_name} onChange={setField('owner_name')} />
+              </div>
+              <div>
+                <label>负责人工号</label>
+                <input type="text" value={newSys.owner_empno} onChange={setField('owner_empno')} />
+              </div>
+            </div>
+            <div className="actions">
+              <button type="submit" disabled={submitting}>
+                {submitting ? '创建中…' : '创建'}
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={submitting}
+                onClick={() => {
+                  setShowForm(false)
+                  setFormError(null)
+                }}
+              >
+                取消
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {error && <div className="alert alert-error">{error}</div>}
 
