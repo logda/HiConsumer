@@ -103,24 +103,33 @@ describe('MetricsService', () => {
     expect(s.avgFirstTokenMs).toBeNull()
   })
 
-  test('consumerByModel 合并 input/output 按 ai_model', async () => {
+  test('consumerByModel 合并 input/output/requests 按 ai_model', async () => {
     const prom = fakeProm({
       [M_INPUT]: fx('prom-by-model.json').data,
       [M_OUTPUT]: { resultType: 'vector', result: [{ metric: { ai_model: 'gpt-4' }, value: [1790812800, '30'] }] },
+      [M_COUNT]: { resultType: 'vector', result: [{ metric: { ai_model: 'gpt-4' }, value: [1790812800, '8'] }] },
     })
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const svc = new MetricsService({ prom: prom as any, consumers: {} as any, systems: {} as any })
     const rows = await svc.consumerByModel('agent-x', '30d')
     expect(rows).toEqual([
-      { model: 'gpt-4', input: 100, output: 30 },
-      { model: 'gpt-3.5', input: 40, output: 0 },
+      { model: 'gpt-4', input: 100, output: 30, requests: 8 },
+      { model: 'gpt-3.5', input: 40, output: 0, requests: 0 },
     ])
   })
 
-  test('consumerTimeseries 合并 input/output 序列并把桶结束回标为桶起点', async () => {
+  test('consumerByModel 空结果 → []', async () => {
+    const prom = fakeProm({})
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, systems: {} as any })
+    expect(await svc.consumerByModel('agent-x', '30d')).toEqual([])
+  })
+
+  test('consumerTimeseries 合并 input/output/requests 序列并把桶结束回标为桶起点', async () => {
     const prom = fakeProm({
       [M_INPUT]: fx('prom-matrix.json').data,
       [M_OUTPUT]: { resultType: 'matrix', result: [{ metric: {}, values: [[1790812800, '3']] }] },
+      [M_COUNT]: { resultType: 'matrix', result: [{ metric: {}, values: [[1790726400, '2'], [1790812800, '4']] }] },
     })
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const svc = new MetricsService({ prom: prom as any, consumers: {} as any, systems: {} as any })
@@ -128,13 +137,23 @@ describe('MetricsService', () => {
     // 原始 Prom 采样点(桶结束): 1790726400=2026-09-30T00Z, 1790812800=2026-10-01T00Z
     // step=1d → 回标桶起点: 09-29T00Z, 09-30T00Z（避免 10-01 点被误归入自然月 2026-10）
     expect(rows).toEqual([
-      { ts: '2026-09-29T00:00:00.000Z', input: 5, output: 0 },
-      { ts: '2026-09-30T00:00:00.000Z', input: 7, output: 3 },
+      { ts: '2026-09-29T00:00:00.000Z', input: 5, output: 0, requests: 2 },
+      { ts: '2026-09-30T00:00:00.000Z', input: 7, output: 3, requests: 4 },
     ])
     // 自然月视图 = timeseries(day) 后 monthBuckets：两点桶起点均在 2026-09
     expect(monthBuckets(rows.map((r) => ({ ts: r.ts, value: r.input })))).toEqual([
       { month: '2026-09', total: 12 },
     ])
+  })
+
+  test('overviewTopNByRequests 按 ai_consumer 聚合 M_COUNT 降序取前 N', async () => {
+    const prom = fakeProm({ [M_COUNT]: { resultType: 'vector', result: [
+      { metric: { ai_consumer: 'agent-a' }, value: [1790812800, '30'] },
+      { metric: { ai_consumer: 'agent-b' }, value: [1790812800, '70'] },
+    ] } })
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, systems: {} as any })
+    expect(await svc.overviewTopNByRequests('30d', 1)).toEqual([{ consumerName: 'agent-b', requests: 70 }])
   })
 
   test('overviewTopN 应用层合并 input+output 并取前 N 降序', async () => {

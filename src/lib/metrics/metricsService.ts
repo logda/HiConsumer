@@ -164,26 +164,32 @@ export class MetricsService {
     }
   }
 
-  /** 单消费者按模型拆分 input/output（应用层按 ai_model 合并两次查询）。 */
-  async consumerByModel(name: string, window: string): Promise<{ model: string; input: number; output: number }[]> {
-    const [inData, outData] = await Promise.all([
+  /** 单消费者按模型拆分 input/output/requests（应用层按 ai_model 合并三次查询）。 */
+  async consumerByModel(name: string, window: string): Promise<{ model: string; input: number; output: number; requests: number }[]> {
+    const [inData, outData, countData] = await Promise.all([
       this.deps.prom.query(buildConsumerExpr(M_INPUT, name, window, 'ai_model')),
       this.deps.prom.query(buildConsumerExpr(M_OUTPUT, name, window, 'ai_model')),
+      this.deps.prom.query(buildConsumerExpr(M_COUNT, name, window, 'ai_model')),
     ])
-    const map = new Map<string, { model: string; input: number; output: number }>()
+    const map = new Map<string, { model: string; input: number; output: number; requests: number }>()
     for (const { key, value } of vectorPairs(inData, 'ai_model')) {
-      map.set(key, { model: key, input: value, output: 0 })
+      map.set(key, { model: key, input: value, output: 0, requests: 0 })
     }
     for (const { key, value } of vectorPairs(outData, 'ai_model')) {
       const row = map.get(key)
       if (row) row.output += value
-      else map.set(key, { model: key, input: 0, output: value })
+      else map.set(key, { model: key, input: 0, output: value, requests: 0 })
+    }
+    for (const { key, value } of vectorPairs(countData, 'ai_model')) {
+      const row = map.get(key)
+      if (row) row.requests += value
+      else map.set(key, { model: key, input: 0, output: 0, requests: value })
     }
     return [...map.values()]
   }
 
   /**
-   * 单消费者时间序列（input/output 按时间戳合并）。返回的 ts 是**桶起点**（ISO），
+   * 单消费者时间序列（input/output/requests 按时间戳合并）。返回的 ts 是**桶起点**（ISO），
    * 即该点用量覆盖 [ts, ts+step)。自然月视图 = 本方法('day') 后 monthBuckets。
    */
   async consumerTimeseries(
@@ -191,19 +197,21 @@ export class MetricsService {
     g: Granularity,
     start: string,
     end: string,
-  ): Promise<{ ts: string; input: number; output: number }[]> {
+  ): Promise<{ ts: string; input: number; output: number; requests: number }[]> {
     const step = STEP[g]
     const stepMs = STEP_MS[g]
-    const [inData, outData] = await Promise.all([
+    const [inData, outData, countData] = await Promise.all([
       this.deps.prom.queryRange(buildConsumerExpr(M_INPUT, name, step), start, end, step),
       this.deps.prom.queryRange(buildConsumerExpr(M_OUTPUT, name, step), start, end, step),
+      this.deps.prom.queryRange(buildConsumerExpr(M_COUNT, name, step), start, end, step),
     ])
     const inMap = matrixToTsMap(inData, stepMs)
     const outMap = matrixToTsMap(outData, stepMs)
-    const tsSet = new Set<string>([...inMap.keys(), ...outMap.keys()])
+    const reqMap = matrixToTsMap(countData, stepMs)
+    const tsSet = new Set<string>([...inMap.keys(), ...outMap.keys(), ...reqMap.keys()])
     return [...tsSet]
       .sort()
-      .map((ts) => ({ ts, input: inMap.get(ts) ?? 0, output: outMap.get(ts) ?? 0 }))
+      .map((ts) => ({ ts, input: inMap.get(ts) ?? 0, output: outMap.get(ts) ?? 0, requests: reqMap.get(ts) ?? 0 }))
   }
 
   /** 全体消费者 Token 总量 TopN（input+output 应用层合并后降序取前 n）。 */
@@ -212,6 +220,15 @@ export class MetricsService {
     return [...totals.entries()]
       .map(([consumerName, total]) => ({ consumerName, total }))
       .sort((a, b) => b.total - a.total)
+      .slice(0, Math.max(0, n))
+  }
+
+  /** 全体消费者调用量(请求数) TopN：按 ai_consumer 聚合 M_COUNT 降序取前 n。 */
+  async overviewTopNByRequests(window: string, n: number): Promise<{ consumerName: string; requests: number }[]> {
+    const data = await this.deps.prom.query(buildOverviewExpr(M_COUNT, window, 'ai_consumer'))
+    return vectorPairs(data, 'ai_consumer')
+      .map(({ key, value }) => ({ consumerName: key, requests: value }))
+      .sort((a, b) => b.requests - a.requests)
       .slice(0, Math.max(0, n))
   }
 
