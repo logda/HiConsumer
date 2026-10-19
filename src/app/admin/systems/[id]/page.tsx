@@ -4,7 +4,19 @@ import { useCallback, useEffect, useState } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import { adminApi, ApiError, clearToken } from '../../../components/api'
 import { StatusBadge, SystemStatusBadge, requestTypeLabel } from '../../../components/StatusBadge'
-import { SummaryStats, TrendChart, MonthChart, ByModelChart, type UsageSummary, type ByModel, type TsPoint } from '../../../components/UsageCharts'
+import {
+  SummaryStats,
+  TrendChart,
+  MonthChart,
+  ByModelChart,
+  RequestsTrendChart,
+  RequestsMonthChart,
+  RequestsByModelChart,
+  type UsageSummary,
+  type ByModel,
+  type TsPoint,
+} from '../../../components/UsageCharts'
+import { ChartCard } from '../../../components/ChartCard'
 
 interface SystemRow {
   id: number
@@ -81,6 +93,14 @@ interface MetricsResp {
   byModel: ByModel[]
   timeseries?: TsPoint[]
 }
+/** 模型目录行（GET /api/admin/models）；授权面板下拉仅列 enabled && route_name 项。 */
+interface ModelRow {
+  id: number
+  model_key: string
+  display_name: string
+  route_name: string | null
+  enabled: number
+}
 
 type Granularity = 'hour' | 'day' | 'week' | 'month'
 const RANGE_SEC: Record<Granularity, number> = { hour: 2 * 86400, day: 30 * 86400, week: 84 * 86400, month: 365 * 86400 }
@@ -116,6 +136,12 @@ export default function SystemDetailPage() {
   const [monthSeries, setMonthSeries] = useState<TsPoint[]>([])
   const [statsWindow, setStatsWindow] = useState('30d')
   const [granularity, setGranularity] = useState<Granularity>('day')
+  // 管理员授权面板（手动增/改期）
+  const [models, setModels] = useState<ModelRow[]>([])
+  const [grantModelId, setGrantModelId] = useState('')
+  const [grantExpires, setGrantExpires] = useState('')
+  const [grantReason, setGrantReason] = useState('')
+  const [grantBusy, setGrantBusy] = useState(false)
 
   const handleErr = useCallback(
     (err: unknown) => {
@@ -148,6 +174,19 @@ export default function SystemDetailPage() {
   useEffect(() => {
     void load()
   }, [load])
+
+  const loadModels = useCallback(async () => {
+    try {
+      const r = await adminApi<{ models: ModelRow[] }>('/api/admin/models')
+      setModels(r.models)
+    } catch (err) {
+      handleErr(err)
+    }
+  }, [handleErr])
+
+  useEffect(() => {
+    void loadModels()
+  }, [loadModels])
 
   const consumerId = detail?.consumer?.id ?? null
 
@@ -221,6 +260,52 @@ export default function SystemDetailPage() {
     }
   }
 
+  /** 管理员手动新增授权（授权面板提交）。到期日留空=长期。 */
+  async function onSubmitGrant() {
+    const modelId = Number(grantModelId)
+    if (!Number.isInteger(modelId) || modelId <= 0) {
+      setError('请选择要授权的模型')
+      return
+    }
+    setGrantBusy(true)
+    setError(null)
+    try {
+      await adminApi(`/api/admin/systems/${id}/grants`, {
+        method: 'POST',
+        body: { model_id: modelId, requested_expires_at: grantExpires || null, reason: grantReason.trim() },
+      })
+      setGrantReason('')
+      await load()
+    } catch (err) {
+      handleErr(err)
+    } finally {
+      setGrantBusy(false)
+    }
+  }
+
+  /** 管理员改期：prompt 输入新到期日（留空=长期），复用同一增/改期接口带该行 model_id。 */
+  async function onRenewGrant(g: GrantView) {
+    const input = globalThis.prompt(
+      `修改 ${g.model_key} 的到期日（YYYY-MM-DD，留空=长期）：`,
+      g.expires_at ? g.expires_at.slice(0, 10) : '',
+    )
+    if (input === null) return
+    const date = input.trim()
+    setBusy(true)
+    setError(null)
+    try {
+      await adminApi(`/api/admin/systems/${id}/grants`, {
+        method: 'POST',
+        body: { model_id: g.model_id, requested_expires_at: date || null, reason: '管理员改期' },
+      })
+      await load()
+    } catch (err) {
+      handleErr(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function onStatus(action: 'disable' | 'restore') {
     if (!detail) return
     let reason = ''
@@ -253,6 +338,12 @@ export default function SystemDetailPage() {
   const currentVersion = new Map<number, number>()
   for (const g of grants) currentVersion.set(g.model_id, g.version)
   const failedSync = grants.filter((g) => g.sync_state === 'failed')
+  // 可授权模型：仅 enabled 且已绑定路由（与后端 adminUpsertGrant 校验一致）。
+  const grantable = models.filter((m) => m.enabled && m.route_name)
+  // 图表数据可用性（交由 ChartCard 承载 loading/empty）。
+  const hasTs = !!(metrics?.timeseries && metrics.timeseries.length > 0)
+  const hasMonth = monthSeries.length > 0
+  const hasByModel = !!(metrics && metrics.byModel.length > 0)
 
   return (
     <div>
@@ -367,6 +458,51 @@ export default function SystemDetailPage() {
         )}
       </div>
 
+      {/* 管理员授权面板：手动新增授权（留痕由后端生成 admin 发起的申请单） */}
+      <div className="card">
+        <h2>新增模型授权</h2>
+        {system.status === 'disabled' ? (
+          <div className="muted">系统已停用，不能新增或改期权限。</div>
+        ) : grantable.length === 0 ? (
+          <div className="muted">暂无可授权模型（需在「模型目录」启用并绑定路由）。</div>
+        ) : (
+          <>
+            <div className="grid-2">
+              <label>
+                模型{' '}
+                <select value={grantModelId} onChange={(e) => setGrantModelId(e.target.value)} disabled={grantBusy}>
+                  <option value="">请选择模型</option>
+                  {grantable.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.display_name}（{m.model_key}）
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                到期日（留空=长期）{' '}
+                <input type="date" value={grantExpires} onChange={(e) => setGrantExpires(e.target.value)} disabled={grantBusy} />
+              </label>
+            </div>
+            <label style={{ marginTop: 8 }}>
+              原因/备注（可选）{' '}
+              <input
+                type="text"
+                value={grantReason}
+                onChange={(e) => setGrantReason(e.target.value)}
+                disabled={grantBusy}
+                placeholder="如：业务扩容临时授权"
+              />
+            </label>
+            <div className="actions" style={{ marginTop: 8 }}>
+              <button className="btn-sm" disabled={grantBusy} onClick={() => void onSubmitGrant()}>
+                {grantBusy ? '提交中…' : '授权'}
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+
       {/* 当前模型权限 */}
       <div className="card">
         <h2>当前模型权限</h2>
@@ -399,9 +535,14 @@ export default function SystemDetailPage() {
                   </td>
                   <td>
                     {g.status === 'active' && (
-                      <button className="btn-danger btn-sm" disabled={busy} onClick={() => void onRevokeGrant(g)}>
-                        撤销
-                      </button>
+                      <div className="actions" style={{ marginTop: 0 }}>
+                        <button className="btn-ghost btn-sm" disabled={busy} onClick={() => void onRenewGrant(g)}>
+                          改期
+                        </button>
+                        <button className="btn-danger btn-sm" disabled={busy} onClick={() => void onRevokeGrant(g)}>
+                          撤销
+                        </button>
+                      </div>
                     )}
                   </td>
                 </tr>
@@ -501,29 +642,39 @@ export default function SystemDetailPage() {
         {consumerId == null ? (
           <div className="muted">系统尚未开通网关身份，无用量数据。</div>
         ) : metrics ? (
-          <>
-            <SummaryStats s={metrics.summary} />
-            <h2 style={{ marginTop: 24 }}>趋势（{granularity}）</h2>
-            {metrics.timeseries && metrics.timeseries.length > 0 ? (
-              <TrendChart data={metrics.timeseries} />
-            ) : (
-              <div className="muted">窗口内无时序数据。</div>
-            )}
-            <div className="grid-2" style={{ marginTop: 24 }}>
-              <div>
-                <h2>自然月视图</h2>
-                {monthSeries.length > 0 ? <MonthChart data={monthSeries} /> : <div className="muted">无数据。</div>}
-              </div>
-              <div>
-                <h2>按模型分布</h2>
-                {metrics.byModel.length > 0 ? <ByModelChart data={metrics.byModel} /> : <div className="muted">无数据。</div>}
-              </div>
-            </div>
-          </>
+          <SummaryStats s={metrics.summary} />
         ) : (
           <div className="muted">加载中…</div>
         )}
       </div>
+
+      {/* 用量图表：Token 与调用量并列，统一用 ChartCard 承载 loading/empty。 */}
+      {consumerId != null && (
+        <>
+          <ChartCard title={`Token 趋势（${granularity}）`} loading={!metrics} empty={!hasTs}>
+            {metrics?.timeseries && <TrendChart data={metrics.timeseries} />}
+          </ChartCard>
+          <ChartCard title={`调用量趋势（${granularity}）`} loading={!metrics} empty={!hasTs}>
+            {metrics?.timeseries && <RequestsTrendChart data={metrics.timeseries} />}
+          </ChartCard>
+          <div className="grid-2">
+            <ChartCard title="Token 自然月视图" loading={!metrics} empty={!hasMonth}>
+              <MonthChart data={monthSeries} />
+            </ChartCard>
+            <ChartCard title="调用量自然月视图" loading={!metrics} empty={!hasMonth}>
+              <RequestsMonthChart data={monthSeries} />
+            </ChartCard>
+          </div>
+          <div className="grid-2">
+            <ChartCard title="Token 按模型分布" loading={!metrics} empty={!hasByModel}>
+              {metrics && <ByModelChart data={metrics.byModel} />}
+            </ChartCard>
+            <ChartCard title="调用量按模型分布" loading={!metrics} empty={!hasByModel}>
+              {metrics && <RequestsByModelChart data={metrics.byModel} />}
+            </ChartCard>
+          </div>
+        </>
+      )}
     </div>
   )
 }
