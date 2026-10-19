@@ -65,10 +65,8 @@ function fmtTime(iso: string): string {
 export default function ApplicantPortal() {
   const [models, setModels] = useState<ModelOption[]>([])
   const [systems, setSystems] = useState<SystemOption[]>([])
-  // 归属系统：已有系统 system_id 或新系统资料二选一（共享 schema refine 约束）。
-  const [systemMode, setSystemMode] = useState<'existing' | 'new'>('existing')
+  // 归属系统：从管理端已建档的系统中选择（system_id 必填；建档已收归管理端，门户不再随单建档）。
   const [systemId, setSystemId] = useState<string>('')
-  const [newSystem, setNewSystem] = useState({ system_code: '', name: '', owner_name: '', owner_empno: '' })
   const [requestType, setRequestType] = useState<'add' | 'renew' | 'revoke'>('add')
   const [form, setForm] = useState({ applicant_name: '', applicant_empno: '', scenario: '', remark: '' })
   const [selected, setSelected] = useState<number[]>([])
@@ -93,10 +91,7 @@ export default function ApplicantPortal() {
       .then((r) => setModels(r.models))
       .catch(() => setFormError('模型目录加载失败，请稍后重试'))
     api<{ systems: SystemOption[] }>('/api/systems')
-      .then((r) => {
-        setSystems(r.systems)
-        if (r.systems.length === 0) setSystemMode('new')
-      })
+      .then((r) => setSystems(r.systems))
       .catch(() => setFormError('系统列表加载失败，请稍后重试'))
   }, [])
 
@@ -121,8 +116,6 @@ export default function ApplicantPortal() {
 
   const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
     setForm((f) => ({ ...f, [k]: e.target.value }))
-  const setNew = (k: keyof typeof newSystem) => (e: React.ChangeEvent<HTMLInputElement>) =>
-    setNewSystem((f) => ({ ...f, [k]: e.target.value }))
 
   const toggleModel = (id: number) =>
     setSelected((s) => (s.includes(id) ? s.filter((m) => m !== id) : [...s, id]))
@@ -133,7 +126,9 @@ export default function ApplicantPortal() {
       model_id: id,
       requested_expires_at: requestType === 'revoke' ? null : expiry[id] ? expiry[id] : null,
     }))
-    const base = {
+    // system_id 恒取所选系统（未选时 Number('')=0，交由下方共享 schema 的 positive 校验拦截）。
+    return {
+      system_id: Number(systemId),
       request_type: requestType,
       applicant_name: form.applicant_name,
       applicant_empno: form.applicant_empno,
@@ -141,12 +136,7 @@ export default function ApplicantPortal() {
       remark: form.remark || undefined,
       items,
     }
-    const withSystem =
-      systemMode === 'existing'
-        ? { ...base, system_id: systemId ? Number(systemId) : undefined }
-        : { ...base, new_system: newSystem }
-    return withSystem as unknown as SubmitApplicationInput
-  }, [selected, expiry, requestType, form, systemMode, systemId, newSystem])
+  }, [selected, expiry, requestType, form, systemId])
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault()
@@ -193,48 +183,16 @@ export default function ApplicantPortal() {
         )}
         <form onSubmit={onSubmit}>
           <label>归属系统</label>
-          <div className="radio-row">
-            <label>
-              <input type="radio" name="sm" checked={systemMode === 'existing'} onChange={() => setSystemMode('existing')} disabled={systems.length === 0} />
-              选择已有系统
-            </label>
-            <label>
-              <input type="radio" name="sm" checked={systemMode === 'new'} onChange={() => setSystemMode('new')} />
-              新系统（首次申请，管理员核实建档）
-            </label>
-          </div>
-
-          {systemMode === 'existing' ? (
-            <>
-              <label>已有系统</label>
-              <select value={systemId} onChange={(e) => setSystemId(e.target.value)}>
-                <option value="">请选择…</option>
-                {systems.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}（{s.system_code}）{s.status === 'pending' ? ' · 待确认' : ''}
-                  </option>
-                ))}
-              </select>
-            </>
-          ) : (
-            <div className="grid-2" style={{ gap: 12 }}>
-              <div>
-                <label>系统编码</label>
-                <input type="text" value={newSystem.system_code} onChange={setNew('system_code')} placeholder="唯一，创建后不可变" />
-              </div>
-              <div>
-                <label>系统名称</label>
-                <input type="text" value={newSystem.name} onChange={setNew('name')} />
-              </div>
-              <div>
-                <label>负责人姓名</label>
-                <input type="text" value={newSystem.owner_name} onChange={setNew('owner_name')} />
-              </div>
-              <div>
-                <label>负责人工号</label>
-                <input type="text" value={newSystem.owner_empno} onChange={setNew('owner_empno')} />
-              </div>
-            </div>
+          <select value={systemId} onChange={(e) => setSystemId(e.target.value)} disabled={systems.length === 0}>
+            <option value="">请选择…</option>
+            {systems.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}（{s.system_code}）{s.status === 'pending' ? ' · 待确认' : ''}
+              </option>
+            ))}
+          </select>
+          {systems.length === 0 && (
+            <div className="muted">暂无可选系统，请联系管理员在后台建档。</div>
           )}
 
           <label>申请类型</label>
