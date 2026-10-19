@@ -1,8 +1,8 @@
 /**
  * POST /api/applications — 申请人免登提交申请（薄适配：解析 body → 共享 Zod schema 校验 → service → 响应）。
- *   一张申请归属一个系统（system_id 或 new_system 二选一）、一种 request_type、一组模型明细。
- *   服务端最终校验：新增/续期的到期日必须晚于当前（杜绝到期即被回收的死权限，C2）；模型可用性/系统编码唯一由 service 校验。
- *   成功返回 201 {id, systemId, newSystem, systemStatus}；业务规则冲突 → 400。
+ *   一张申请归属一个已有系统（system_id 必填）、一种 request_type、一组模型明细。
+ *   服务端最终校验：新增/续期的到期日必须晚于当前（杜绝到期即被回收的死权限，C2）；模型可用性由 service 校验。
+ *   成功返回 201 {id, systemId, systemStatus}；业务规则冲突 → 400。
  *
  * GET /api/applications — 免登「所有申请记录」公开看板（created_at 倒序 + 可选 status 过滤 + 分页）。
  *   对外仅列表级信息 + 系统编码/名称 + 明细摘要（模型与申请期限）；剔除审批内部字段
@@ -53,7 +53,7 @@ export async function POST(request: Request): Promise<Response> {
   try {
     const r = deps.applicationService.submit(input)
     return NextResponse.json(
-      { id: r.id, systemId: r.systemId, newSystem: r.newSystem, systemStatus: r.systemStatus },
+      { id: r.id, systemId: r.systemId, systemStatus: r.systemStatus },
       { status: 201 },
     )
   } catch (err) {

@@ -31,16 +31,23 @@ beforeEach(() => {
 const post = (body: unknown) =>
   POST(new Request('http://x/api/applications', { method: 'POST', body: JSON.stringify(body) }) as any)
 
-const newSystem = () => ({ system_code: 'ORDER', name: '订单助手', owner_name: '王负责', owner_empno: 'OW1' })
+/** 管理端建档（active）并返回 systemId；申请门户不再随单建档，只能归属已有系统。 */
+function seedSystem(code = 'ORDER'): number {
+  const deps = getDeps()
+  return deps.applicationService.adminCreateSystem(
+    { system_code: code, name: '订单助手', owner_name: '王负责', owner_empno: 'OW1' },
+    'admin',
+  ).id
+}
 
-/** 合法「新增」申请（新系统 + 单模型 + 远期到期）；turboId 在 beforeEach 后才有效，故用工厂。 */
-const baseAdd = () => ({
+/** 合法「新增」申请（已有系统 + 单模型 + 远期到期）；turboId 在 beforeEach 后才有效，故用工厂。 */
+const baseAdd = (system_id: number) => ({
   request_type: 'add' as const,
   applicant_name: '张',
   applicant_empno: 'E1',
   scenario: 's',
   remark: '',
-  new_system: newSystem(),
+  system_id,
   items: [{ model_id: turboId, requested_expires_at: '2027-12-31' }],
 })
 
@@ -51,71 +58,83 @@ async function postJson(body: unknown) {
 }
 
 describe('POST /api/applications', () => {
-  test('新系统合法申请 → 201 + newSystem/systemStatus=pending', async () => {
-    const { status, json } = await postJson(baseAdd())
+  test('已有系统合法申请 → 201 + systemStatus=active（不含 newSystem）', async () => {
+    const sid = seedSystem()
+    const { status, json } = await postJson(baseAdd(sid))
     expect(status).toBe(201)
     expect(json.id).toBeTruthy()
-    expect(json.newSystem).toBe(true)
-    expect(json.systemStatus).toBe('pending')
-    expect(json.systemId).toBeTruthy()
+    expect(json.systemId).toBe(sid)
+    expect(json.systemStatus).toBe('active')
+    expect(json).not.toHaveProperty('newSystem')
   })
 
-  test('已有系统(system_id) → 201 + newSystem=false', async () => {
-    const first = await postJson(baseAdd())
+  test('同一系统再次提交 → 201（复用系统，不新建）', async () => {
+    const sid = seedSystem()
+    const first = await postJson(baseAdd(sid))
     const second = await postJson({
-      ...baseAdd(),
-      new_system: undefined,
-      system_id: first.json.systemId,
+      ...baseAdd(sid),
       items: [{ model_id: turboId, requested_expires_at: null }],
     })
     expect(second.status).toBe(201)
-    expect(second.json.newSystem).toBe(false)
+    expect(second.json.systemId).toBe(first.json.systemId)
   })
 
   test('长期权限(requested_expires_at=null) → 201', async () => {
-    const r = await postJson({ ...baseAdd(), items: [{ model_id: turboId, requested_expires_at: null }] })
+    const sid = seedSystem()
+    const r = await postJson({ ...baseAdd(sid), items: [{ model_id: turboId, requested_expires_at: null }] })
     expect(r.status).toBe(201)
   })
 
   test('未知 model_id → 400（service BusinessRuleError）', async () => {
-    const r = await postJson({ ...baseAdd(), items: [{ model_id: 999999, requested_expires_at: null }] })
+    const sid = seedSystem()
+    const r = await postJson({ ...baseAdd(sid), items: [{ model_id: 999999, requested_expires_at: null }] })
     expect(r.status).toBe(400)
     expect(r.json.error).toContain('模型不存在')
   })
 
   test('模型未绑定路由 → 400', async () => {
+    const sid = seedSystem()
     const deps = getDeps()
     deps.modelCatalog.upsert(
       { model_key: 'no-route', display_name: 'No Route', enabled: 1, sort_order: 2 },
       deps.clock(),
     )
     const noRouteId = deps.modelCatalog.getByKey('no-route')!.id
-    const r = await postJson({ ...baseAdd(), items: [{ model_id: noRouteId, requested_expires_at: null }] })
+    const r = await postJson({ ...baseAdd(sid), items: [{ model_id: noRouteId, requested_expires_at: null }] })
     expect(r.status).toBe(400)
     expect(r.json.error).toContain('未绑定有效路由')
   })
 
-  test('重复系统编码 → 400', async () => {
-    expect((await postJson(baseAdd())).status).toBe(201)
-    const dup = await postJson(baseAdd())
-    expect(dup.status).toBe(400)
-    expect(dup.json.error).toContain('系统编码已存在')
+  test('系统不存在 → 400', async () => {
+    const r = await postJson(baseAdd(999999))
+    expect(r.status).toBe(400)
+    expect(r.json.error).toContain('系统不存在')
   })
 
   test('缺必填字段 → 400', async () => {
-    expect((await postJson({ ...baseAdd(), applicant_name: '' })).status).toBe(400)
-    expect((await postJson({ ...baseAdd(), scenario: '' })).status).toBe(400)
+    const sid = seedSystem()
+    expect((await postJson({ ...baseAdd(sid), applicant_name: '' })).status).toBe(400)
+    expect((await postJson({ ...baseAdd(sid), scenario: '' })).status).toBe(400)
   })
 
-  test('system_id 与 new_system 二选一（都缺/都给）→ 400', async () => {
-    const neither = { ...baseAdd(), new_system: undefined }
-    expect((await postJson(neither)).status).toBe(400)
-    const both = { ...baseAdd(), system_id: 1 }
-    expect((await postJson(both)).status).toBe(400)
+  test('缺 system_id → 400（即便带 new_system 也不再随单建档）', async () => {
+    const deps = getDeps()
+    const r = await postJson({
+      request_type: 'add',
+      applicant_name: '张',
+      applicant_empno: 'E1',
+      scenario: 's',
+      remark: '',
+      new_system: { system_code: 'NEWORDER', name: 'n', owner_name: 'o', owner_empno: 'e' },
+      items: [{ model_id: turboId, requested_expires_at: '2027-12-31' }],
+    })
+    expect(r.status).toBe(400)
+    expect(deps.systems.getByCode('NEWORDER')).toBeUndefined()
   })
 
   test('空 items → 400', async () => {
-    expect((await postJson({ ...baseAdd(), items: [] })).status).toBe(400)
+    const sid = seedSystem()
+    expect((await postJson({ ...baseAdd(sid), items: [] })).status).toBe(400)
   })
 
   test('非法 JSON body → 400', async () => {
@@ -125,18 +144,21 @@ describe('POST /api/applications', () => {
   })
 
   test('requested_expires_at 为过去 → 400（C2 死权限防护）', async () => {
-    const r = await postJson({ ...baseAdd(), items: [{ model_id: turboId, requested_expires_at: '2020-01-02' }] })
+    const sid = seedSystem()
+    const r = await postJson({ ...baseAdd(sid), items: [{ model_id: turboId, requested_expires_at: '2020-01-02' }] })
     expect(r.status).toBe(400)
   })
 
   test('畸形/伪日期 → 400', async () => {
-    expect((await postJson({ ...baseAdd(), items: [{ model_id: turboId, requested_expires_at: 'not-a-date' }] })).status).toBe(400)
-    expect((await postJson({ ...baseAdd(), items: [{ model_id: turboId, requested_expires_at: '2027-02-30' }] })).status).toBe(400)
+    const sid = seedSystem()
+    expect((await postJson({ ...baseAdd(sid), items: [{ model_id: turboId, requested_expires_at: 'not-a-date' }] })).status).toBe(400)
+    expect((await postJson({ ...baseAdd(sid), items: [{ model_id: turboId, requested_expires_at: '2027-02-30' }] })).status).toBe(400)
   })
 
   test('字符串字段超长 → 400', async () => {
-    expect((await postJson({ ...baseAdd(), scenario: 'x'.repeat(2001) })).status).toBe(400)
-    expect((await postJson({ ...baseAdd(), applicant_name: 'n'.repeat(101) })).status).toBe(400)
+    const sid = seedSystem()
+    expect((await postJson({ ...baseAdd(sid), scenario: 'x'.repeat(2001) })).status).toBe(400)
+    expect((await postJson({ ...baseAdd(sid), applicant_name: 'n'.repeat(101) })).status).toBe(400)
   })
 })
 
@@ -145,13 +167,9 @@ describe('GET /api/applications（公开看板，剔除密钥/内部字段）', 
   const list = (qs = '') => listApplications(new Request(`http://x/api/applications${qs}`) as any)
 
   test('免登可访问；倒序；含系统名与明细摘要；不含 credential/owner/审批内部字段', async () => {
-    const first = await postJson({ ...baseAdd(), applicant_name: 'A' })
-    await postJson({
-      ...baseAdd(),
-      applicant_name: 'B',
-      new_system: undefined,
-      system_id: first.json.systemId,
-    })
+    const sid = seedSystem()
+    await postJson({ ...baseAdd(sid), applicant_name: 'A' })
+    await postJson({ ...baseAdd(sid), applicant_name: 'B' })
     const res = await list()
     expect(res.status).toBe(200)
     const body = await res.json()
@@ -173,7 +191,8 @@ describe('GET /api/applications（公开看板，剔除密钥/内部字段）', 
   })
 
   test('status 过滤：仅返回匹配状态', async () => {
-    await postJson(baseAdd())
+    const sid = seedSystem()
+    await postJson(baseAdd(sid))
     const pending = await (await list('?status=pending')).json()
     expect(pending.total).toBe(1)
     const approved = await (await list('?status=approved')).json()
@@ -182,9 +201,10 @@ describe('GET /api/applications（公开看板，剔除密钥/内部字段）', 
   })
 
   test('分页：pageSize/page 生效并给出 total', async () => {
-    const first = await postJson({ ...baseAdd(), applicant_name: 'A' })
+    const sid = seedSystem()
+    await postJson({ ...baseAdd(sid), applicant_name: 'A' })
     for (const name of ['B', 'C']) {
-      await postJson({ ...baseAdd(), applicant_name: name, new_system: undefined, system_id: first.json.systemId })
+      await postJson({ ...baseAdd(sid), applicant_name: name })
     }
     const p1 = await (await list('?pageSize=2&page=1')).json()
     expect(p1.applications).toHaveLength(2)
@@ -198,7 +218,8 @@ describe('GET /api/applications（公开看板，剔除密钥/内部字段）', 
   })
 
   test('pageSize 越界被钳制到 [1,100]', async () => {
-    await postJson(baseAdd())
+    const sid = seedSystem()
+    await postJson(baseAdd(sid))
     expect((await (await list('?pageSize=9999')).json()).pageSize).toBe(100)
     expect((await (await list('?pageSize=0')).json()).pageSize).toBe(1)
   })
@@ -220,7 +241,7 @@ describe('GET /api/models（公开只读, Ruling#17）', () => {
 
 describe('GET /api/systems（公开系统选择器, 方案§7）', () => {
   test('返回可选系统 {id, system_code, name, status}; 排除 disabled; 不含负责人', async () => {
-    await postJson(baseAdd()) // 建一个 pending 系统 ORDER
+    const sid = seedSystem() // 管理端建一个 active 系统 ORDER
     const deps = getDeps()
     deps.systems.insert(
       { system_code: 'DISABLED', name: '停用系统', owner_name: 'x', owner_empno: 'y', status: 'disabled' },
@@ -229,7 +250,7 @@ describe('GET /api/systems（公开系统选择器, 方案§7）', () => {
     const res = await listPublicSystems()
     expect(res.status).toBe(200)
     const { systems } = await res.json()
-    expect(systems).toEqual([{ id: expect.any(Number), system_code: 'ORDER', name: '订单助手', status: 'pending' }])
+    expect(systems).toEqual([{ id: sid, system_code: 'ORDER', name: '订单助手', status: 'active' }])
     const raw = JSON.stringify(systems)
     expect(raw).not.toContain('DISABLED')
     expect(raw).not.toContain('owner_name')

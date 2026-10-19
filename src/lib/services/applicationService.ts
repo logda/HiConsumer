@@ -81,9 +81,8 @@ export interface NewSystemInput {
 }
 
 export interface SubmitInput {
-  /** 已有系统二选一：system_id 或 new_system。 */
-  system_id?: number
-  new_system?: NewSystemInput
+  /** 归属的已有系统（必填；新系统建档已收归管理端）。 */
+  system_id: number
   request_type: RequestType
   applicant_name: string
   applicant_empno: string
@@ -95,7 +94,6 @@ export interface SubmitInput {
 export interface SubmitResult {
   id: number
   systemId: number
-  newSystem: boolean
   systemStatus: SystemStatus
 }
 
@@ -120,8 +118,9 @@ export class ApplicationService {
   constructor(private deps: ApplicationServiceDeps) {}
 
   /**
-   * 提交申请（单事务）：解析或新建系统（新系统 status=pending）→ 预留系统级消费者身份 →
-   * 落申请单 + 明细 + 审计。所有校验（模型可用/唯一、系统未停用、到期日合法）在事务前或事务内完成，
+   * 提交申请（单事务）：解析已有系统 → 预留系统级消费者身份 →
+   * 落申请单 + 明细 + 审计。新系统建档已收归管理端（adminCreateSystem），本方法不再建档。
+   * 所有校验（模型可用/唯一、系统未停用、到期日合法）在事务前或事务内完成，
    * 任一失败整体回滚，不产生部分数据。
    */
   submit(input: SubmitInput): SubmitResult {
@@ -149,31 +148,9 @@ export class ApplicationService {
     }))
 
     const run = db.transaction((): SubmitResult => {
-      let systemId: number
-      let newSystem = false
-      if (input.system_id != null) {
-        const s = systems.getById(input.system_id)
-        if (!s) throw new BusinessRuleError(`系统不存在: ${input.system_id}`)
-        systemId = s.id
-      } else if (input.new_system) {
-        const code = normalizeSystemCode(input.new_system.system_code)
-        if (systems.getByCode(code)) {
-          throw new BusinessRuleError(`系统编码已存在，请选择已有系统: ${code}`)
-        }
-        systemId = systems.insert(
-          {
-            system_code: code,
-            name: input.new_system.name.trim(),
-            owner_name: input.new_system.owner_name,
-            owner_empno: input.new_system.owner_empno,
-            status: 'pending',
-          },
-          now,
-        )
-        newSystem = true
-      } else {
-        throw new BusinessRuleError('必须指定 system_id 或新系统资料')
-      }
+      const s = systems.getById(input.system_id)
+      if (!s) throw new BusinessRuleError(`系统不存在: ${input.system_id}`)
+      const systemId = s.id
 
       const system = systems.getById(systemId)!
       if (input.request_type !== 'revoke' && system.status === 'disabled') {
@@ -223,11 +200,10 @@ export class ApplicationService {
           systemId,
           requestType: input.request_type,
           models: normalized.map((n) => n.model_id),
-          newSystem,
         },
         created_at: now,
       })
-      return { id: appId, systemId, newSystem, systemStatus: system.status }
+      return { id: appId, systemId, systemStatus: system.status }
     })
     return run()
   }

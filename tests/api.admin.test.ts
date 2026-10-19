@@ -60,11 +60,15 @@ const authed = (url: string, method: string, tk: string, body?: unknown) =>
   asReq(new Request(url, { method, headers: { Authorization: `Bearer ${tk}` }, body: body === undefined ? undefined : JSON.stringify(body) }))
 
 let codeSeq = 0
-/** 提交一张新系统 add 申请（唯一 system_code），返回 SubmitResult。 */
+/** 管理端建档（唯一 system_code）后提交一张 add 申请，返回 SubmitResult。 */
 function seedApplication(deps: Deps, expiresIn = '2099-12-10') {
   const modelId = deps.modelCatalog.getByKey('qwen-turbo')!.id
+  const { id: systemId } = deps.applicationService.adminCreateSystem(
+    { system_code: `SYS${++codeSeq}`, name: '客服助手', owner_name: '张', owner_empno: 'E1' },
+    'admin',
+  )
   return deps.applicationService.submit({
-    new_system: { system_code: `SYS${++codeSeq}`, name: '客服助手', owner_name: '张', owner_empno: 'E1' },
+    system_id: systemId,
     request_type: 'add',
     applicant_name: '李',
     applicant_empno: 'E2',
@@ -129,7 +133,7 @@ describe('审批', () => {
     const tk = await token()
     const r = await listApplications(authed('http://x/api/admin/applications?status=pending', 'GET', tk))
     const app = (await r.json()).applications[0]
-    expect(app.system_status).toBe('pending') // 新系统尚未确认
+    expect(app.system_status).toBe('active') // 系统由管理端建档，提交时即 active
     expect(app.items[0].model_key).toBe('qwen-turbo')
     expect(app.items[0].display_name).toBe('Qwen Turbo')
     expect(String(app.items[0].requested_expires_at)).toContain('2099-12-10')

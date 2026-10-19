@@ -76,10 +76,12 @@ function mk(syncImpl: (actor: string) => Promise<void> = async () => {}): Ctx {
   }
 }
 
-const newSys = { system_code: 'ORDER-HELPER', name: '订单助手', owner_name: '张三', owner_empno: 'E1' }
-function submitInput(over: Partial<SubmitInput> = {}): SubmitInput {
+function seedSystem(c: Ctx, code = 'ORDER-HELPER'): number {
+  return c.svc.adminCreateSystem({ system_code: code, name: '订单助手', owner_name: '张三', owner_empno: 'E1' }, 'root').id
+}
+function submitInput(system_id: number, over: Partial<SubmitInput> = {}): SubmitInput {
   return {
-    new_system: newSys,
+    system_id,
     request_type: 'add',
     applicant_name: '张三',
     applicant_empno: 'E1',
@@ -91,13 +93,13 @@ function submitInput(over: Partial<SubmitInput> = {}): SubmitInput {
 }
 
 describe('ApplicationService.submit', () => {
-  test('新系统首次提交: 原子建 pending 系统 + reserved 消费者 + 申请 + 明细', () => {
+  test('已有系统提交: 懒预留 reserved 消费者 + 申请 + 明细', () => {
     const c = mk()
-    const r = c.svc.submit(submitInput({ items: [{ model_id: c.turbo, requested_expires_at: '2026-12-31' }] }))
-    expect(r.newSystem).toBe(true)
-    expect(r.systemStatus).toBe('pending')
+    const sid = seedSystem(c)
+    const r = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo, requested_expires_at: '2026-12-31' }] }))
+    expect(r.systemStatus).toBe('active')
     const sys = c.systems.getById(r.systemId)!
-    expect(sys.status).toBe('pending')
+    expect(sys.status).toBe('active')
     expect(sys.system_code).toBe('ORDER-HELPER')
     const consumer = c.consumers.getBySystemId(r.systemId)!
     expect(consumer.status).toBe('reserved')
@@ -114,56 +116,55 @@ describe('ApplicationService.submit', () => {
 
   test('已有系统再次提交: 复用同一消费者, 不新建', () => {
     const c = mk()
-    const first = c.svc.submit(submitInput())
-    const second = c.svc.submit(submitInput({ system_id: first.systemId, new_system: undefined, items: [{ model_id: c.max }] }))
-    expect(second.newSystem).toBe(false)
+    const sid = seedSystem(c)
+    const first = c.svc.submit(submitInput(sid))
+    const second = c.svc.submit(submitInput(sid, { items: [{ model_id: c.max }] }))
     expect(second.systemId).toBe(first.systemId)
     expect(c.consumers.listAll()).toHaveLength(1) // 仍只有一个消费者
   })
 
-  test('重复系统编码 → BusinessRuleError, 提示选择已有系统', () => {
-    const c = mk()
-    c.svc.submit(submitInput())
-    expect(() => c.svc.submit(submitInput())).toThrow(BusinessRuleError)
-  })
-
   test('同一申请重复模型 → BusinessRuleError', () => {
     const c = mk()
+    const sid = seedSystem(c)
     expect(() =>
-      c.svc.submit(submitInput({ items: [{ model_id: c.turbo }, { model_id: c.turbo }] })),
+      c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }, { model_id: c.turbo }] })),
     ).toThrow(BusinessRuleError)
   })
 
   test('空明细 → BusinessRuleError', () => {
     const c = mk()
-    expect(() => c.svc.submit(submitInput({ items: [] }))).toThrow(BusinessRuleError)
+    const sid = seedSystem(c)
+    expect(() => c.svc.submit(submitInput(sid, { items: [] }))).toThrow(BusinessRuleError)
   })
 
   test('新增/续期: 模型未绑定路由被拒; 撤销: 不要求路由', () => {
     const c = mk()
-    expect(() => c.svc.submit(submitInput({ items: [{ model_id: c.noroute }] }))).toThrow(BusinessRuleError)
-    // 先建一个合法系统，再验证撤销同一未绑定路由模型不报错（模型存在即可）
-    const r = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const sid = seedSystem(c)
+    expect(() => c.svc.submit(submitInput(sid, { items: [{ model_id: c.noroute }] }))).toThrow(BusinessRuleError)
+    // 先提交一个合法申请，再验证撤销同一未绑定路由模型不报错（模型存在即可）
+    c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
     expect(() =>
-      c.svc.submit(submitInput({ system_id: r.systemId, new_system: undefined, request_type: 'revoke', items: [{ model_id: c.noroute }] })),
+      c.svc.submit(submitInput(sid, { request_type: 'revoke', items: [{ model_id: c.noroute }] })),
     ).not.toThrow()
   })
 
   test('停用系统禁止提交新增; 允许撤销', () => {
     const c = mk()
-    const r = c.svc.submit(submitInput())
+    const sid = seedSystem(c)
+    const r = c.svc.submit(submitInput(sid))
     c.systems.setStatus(r.systemId, 'disabled', NOW, '整改')
-    expect(() => c.svc.submit(submitInput({ system_id: r.systemId, new_system: undefined, items: [{ model_id: c.max }] }))).toThrow(BusinessRuleError)
+    expect(() => c.svc.submit(submitInput(sid, { items: [{ model_id: c.max }] }))).toThrow(BusinessRuleError)
     expect(() =>
-      c.svc.submit(submitInput({ system_id: r.systemId, new_system: undefined, request_type: 'revoke', items: [{ model_id: c.turbo }] })),
+      c.svc.submit(submitInput(sid, { request_type: 'revoke', items: [{ model_id: c.turbo }] })),
     ).not.toThrow()
   })
 })
 
 describe('ApplicationService.approve', () => {
-  test('首次批准新增: 系统转 active, 消费者开通生成 Key, 权限 active, 明细写前后快照, 触发同步', async () => {
+  test('首次批准新增: 消费者开通生成 Key, 权限 active, 明细写前后快照, 触发同步', async () => {
     const c = mk()
-    const r = c.svc.submit(submitInput({ items: [{ model_id: c.turbo, requested_expires_at: '2026-12-31' }] }))
+    const sid = seedSystem(c)
+    const r = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo, requested_expires_at: '2026-12-31' }] }))
     const res = await c.svc.approve(r.id, 'admin')
     expect(res.firstActivated).toBe(true)
     expect(res.syncPending).toBe(true)
@@ -187,17 +188,19 @@ describe('ApplicationService.approve', () => {
 
   test('approve 响应不含明文 Key', async () => {
     const c = mk()
-    const r = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const sid = seedSystem(c)
+    const r = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
     const res = await c.svc.approve(r.id, 'admin')
     expect(JSON.stringify(res)).not.toContain('sk-DETERMINISTIC-KEY-0001')
   })
 
   test('第二次申请(续期)批准: 不重新开通, Key 不变, 权限 version+1', async () => {
     const c = mk()
-    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo, requested_expires_at: '2026-12-31' }] }))
+    const sid = seedSystem(c)
+    const r1 = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo, requested_expires_at: '2026-12-31' }] }))
     await c.svc.approve(r1.id, 'admin')
     const consumer = c.consumers.getBySystemId(r1.systemId)!
-    const r2 = c.svc.submit(submitInput({ system_id: r1.systemId, new_system: undefined, request_type: 'renew', items: [{ model_id: c.turbo, requested_expires_at: '2027-06-30' }] }))
+    const r2 = c.svc.submit(submitInput(r1.systemId, { request_type: 'renew', items: [{ model_id: c.turbo, requested_expires_at: '2027-06-30' }] }))
     const res2 = await c.svc.approve(r2.id, 'admin')
     expect(res2.firstActivated).toBe(false)
     expect(c.consumers.getBySystemId(r1.systemId)!.credential).toBe('sk-DETERMINISTIC-KEY-0001')
@@ -208,20 +211,22 @@ describe('ApplicationService.approve', () => {
 
   test('新增遇已存在有效权限 → BusinessRuleError 且整单回滚(申请仍 pending, 无新权限)', async () => {
     const c = mk()
-    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const sid = seedSystem(c)
+    const r1 = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
     await c.svc.approve(r1.id, 'admin')
-    const r2 = c.svc.submit(submitInput({ system_id: r1.systemId, new_system: undefined, request_type: 'add', items: [{ model_id: c.turbo }] }))
+    const r2 = c.svc.submit(submitInput(r1.systemId, { request_type: 'add', items: [{ model_id: c.turbo }] }))
     await expect(c.svc.approve(r2.id, 'admin')).rejects.toThrow(BusinessRuleError)
     expect(c.applications.getById(r2.id)!.status).toBe('pending')
   })
 
   test('多模型整单冲突: 一项非法 → 全部回滚, 不产生部分权限', async () => {
     const c = mk()
+    const sid = seedSystem(c)
     // turbo 先建有效权限
-    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const r1 = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
     await c.svc.approve(r1.id, 'admin')
     // 新单同时申请 max(可新增) 与 turbo(已有效 → 冲突)
-    const r2 = c.svc.submit(submitInput({ system_id: r1.systemId, new_system: undefined, request_type: 'add', items: [{ model_id: c.max }, { model_id: c.turbo }] }))
+    const r2 = c.svc.submit(submitInput(r1.systemId, { request_type: 'add', items: [{ model_id: c.max }, { model_id: c.turbo }] }))
     await expect(c.svc.approve(r2.id, 'admin')).rejects.toThrow(BusinessRuleError)
     const consumer = c.consumers.getBySystemId(r1.systemId)!
     expect(c.grants.getByConsumerAndModel(consumer.id, c.max)).toBeUndefined() // max 未残留
@@ -230,27 +235,29 @@ describe('ApplicationService.approve', () => {
 
   test('续期: 缩短到期被拒; 长期权限续期被拒; 转长期允许', async () => {
     const c = mk()
-    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo, requested_expires_at: '2026-12-31' }] }))
+    const sid = seedSystem(c)
+    const r1 = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo, requested_expires_at: '2026-12-31' }] }))
     await c.svc.approve(r1.id, 'admin')
     const sysId = r1.systemId
     // 缩短
-    const shorter = c.svc.submit(submitInput({ system_id: sysId, new_system: undefined, request_type: 'renew', items: [{ model_id: c.turbo, requested_expires_at: '2026-11-01' }] }))
+    const shorter = c.svc.submit(submitInput(sysId, { request_type: 'renew', items: [{ model_id: c.turbo, requested_expires_at: '2026-11-01' }] }))
     await expect(c.svc.approve(shorter.id, 'admin')).rejects.toThrow(BusinessRuleError)
     // 转长期(null)允许
-    const toLong = c.svc.submit(submitInput({ system_id: sysId, new_system: undefined, request_type: 'renew', items: [{ model_id: c.turbo, requested_expires_at: null }] }))
+    const toLong = c.svc.submit(submitInput(sysId, { request_type: 'renew', items: [{ model_id: c.turbo, requested_expires_at: null }] }))
     await expect(c.svc.approve(toLong.id, 'admin')).resolves.toBeDefined()
     const consumer = c.consumers.getBySystemId(sysId)!
     expect(c.grants.getByConsumerAndModel(consumer.id, c.turbo)!.expires_at).toBeNull()
     // 长期再续期被拒
-    const renewLong = c.svc.submit(submitInput({ system_id: sysId, new_system: undefined, request_type: 'renew', items: [{ model_id: c.turbo, requested_expires_at: '2028-01-01' }] }))
+    const renewLong = c.svc.submit(submitInput(sysId, { request_type: 'renew', items: [{ model_id: c.turbo, requested_expires_at: '2028-01-01' }] }))
     await expect(c.svc.approve(renewLong.id, 'admin')).rejects.toThrow(BusinessRuleError)
   })
 
   test('撤销: active → revoked, 明细写快照, 触发同步', async () => {
     const c = mk()
-    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const sid = seedSystem(c)
+    const r1 = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
     await c.svc.approve(r1.id, 'admin')
-    const r2 = c.svc.submit(submitInput({ system_id: r1.systemId, new_system: undefined, request_type: 'revoke', items: [{ model_id: c.turbo }] }))
+    const r2 = c.svc.submit(submitInput(r1.systemId, { request_type: 'revoke', items: [{ model_id: c.turbo }] }))
     await c.svc.approve(r2.id, 'admin')
     const consumer = c.consumers.getBySystemId(r1.systemId)!
     const g = c.grants.getByConsumerAndModel(consumer.id, c.turbo)!
@@ -262,16 +269,18 @@ describe('ApplicationService.approve', () => {
 
   test('非 pending 再 approve → InvalidStateError', async () => {
     const c = mk()
-    const r = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const sid = seedSystem(c)
+    const r = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
     await c.svc.approve(r.id, 'admin')
     await expect(c.svc.approve(r.id, 'admin')).rejects.toBeInstanceOf(InvalidStateError)
   })
 
-  test('approve 后 sync.trigger 抛错不阻塞(仍 approved + 审计 sync_failed)', async () => {
+  test('approve 后 sync.trigger 报错不阻塞(仍 approved + 审计 sync_failed)', async () => {
     const c = mk(async () => {
       throw new Error('sync boom')
     })
-    const r = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const sid = seedSystem(c)
+    const r = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
     await expect(c.svc.approve(r.id, 'admin')).resolves.toBeDefined()
     expect(c.applications.getById(r.id)!.status).toBe('approved')
     const consumer = c.consumers.getBySystemId(r.systemId)!
@@ -283,7 +292,8 @@ describe('ApplicationService.approve', () => {
 describe('ApplicationService.reject', () => {
   test('pending → rejected 记录原因; 非 pending 再 reject 抛 InvalidStateError', () => {
     const c = mk()
-    const r = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const sid = seedSystem(c)
+    const r = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
     c.svc.reject(r.id, 'admin', '信息不全')
     expect(c.applications.getById(r.id)!.status).toBe('rejected')
     expect(c.applications.getById(r.id)!.reject_reason).toBe('信息不全')
@@ -294,7 +304,8 @@ describe('ApplicationService.reject', () => {
 describe('ApplicationService.adminRevoke', () => {
   test('紧急撤销: 生成 admin 发起已通过撤销单 + 撤销权限 + 触发同步', async () => {
     const c = mk()
-    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const sid = seedSystem(c)
+    const r1 = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
     await c.svc.approve(r1.id, 'admin')
     const before = c.syncCalls.length
     const res = await c.svc.adminRevoke({ systemId: r1.systemId, model_id: c.turbo, reason: '疑似滥用', admin: 'root' })
@@ -310,7 +321,8 @@ describe('ApplicationService.adminRevoke', () => {
 
   test('对无有效权限的模型紧急撤销 → BusinessRuleError', async () => {
     const c = mk()
-    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const sid = seedSystem(c)
+    const r1 = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
     await c.svc.approve(r1.id, 'admin')
     await expect(c.svc.adminRevoke({ systemId: r1.systemId, model_id: c.max, reason: 'x', admin: 'root' })).rejects.toThrow(BusinessRuleError)
   })
@@ -319,7 +331,8 @@ describe('ApplicationService.adminRevoke', () => {
 describe('ApplicationService.disableSystem / restoreSystem', () => {
   test('停用: 系统 disabled + 消费者 revoked + 触发同步; 权限行保留', async () => {
     const c = mk()
-    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const sid = seedSystem(c)
+    const r1 = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
     await c.svc.approve(r1.id, 'admin')
     await c.svc.disableSystem(r1.systemId, 'admin', '合规整改')
     expect(c.systems.getById(r1.systemId)!.status).toBe('disabled')
@@ -331,14 +344,16 @@ describe('ApplicationService.disableSystem / restoreSystem', () => {
 
   test('停用必须填原因', async () => {
     const c = mk()
-    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const sid = seedSystem(c)
+    const r1 = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
     await c.svc.approve(r1.id, 'admin')
     await expect(c.svc.disableSystem(r1.systemId, 'admin', '  ')).rejects.toThrow(BusinessRuleError)
   })
 
   test('恢复: 系统 active + 消费者复用原身份 reactivate(原 Key 不变)', async () => {
     const c = mk()
-    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const sid = seedSystem(c)
+    const r1 = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
     await c.svc.approve(r1.id, 'admin')
     await c.svc.disableSystem(r1.systemId, 'admin', 'x')
     await c.svc.restoreSystem(r1.systemId, 'admin')
@@ -350,7 +365,8 @@ describe('ApplicationService.disableSystem / restoreSystem', () => {
 
   test('恢复非停用系统 → InvalidStateError', async () => {
     const c = mk()
-    const r1 = c.svc.submit(submitInput({ items: [{ model_id: c.turbo }] }))
+    const sid = seedSystem(c)
+    const r1 = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
     await c.svc.approve(r1.id, 'admin')
     await expect(c.svc.restoreSystem(r1.systemId, 'admin')).rejects.toThrow(InvalidStateError)
   })
