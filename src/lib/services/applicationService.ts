@@ -447,6 +447,10 @@ export class ApplicationService {
       if (system.status === 'disabled') {
         throw new BusinessRuleError('系统已停用，不能新增或改期权限')
       }
+      // 与 approve 对齐：pending 系统经管理员手动授权即视为确认启用，提升为 active。
+      // 否则 grantPresence 会因 system.status!=='active' 判 absent → 同步把该消费者移出路由名单，
+      // 形成「界面显示已同步、网关实际拒绝」的死授权（且已交付无效 Key）。
+      if (system.status === 'pending') systems.setStatus(system.id, 'active', now)
       const model = modelCatalog.getById(opts.model_id)
       if (!model) throw new BusinessRuleError(`模型不存在: ${opts.model_id}`)
       if (!model.enabled) throw new BusinessRuleError(`模型已停用申请: ${model.model_key}`)

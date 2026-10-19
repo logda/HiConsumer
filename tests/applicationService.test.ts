@@ -16,6 +16,7 @@ import {
   normalizeSystemCode,
   type SubmitInput,
 } from '../src/lib/services/applicationService'
+import { grantPresence } from '../src/lib/services/routeGrantService'
 
 const TZ = 'Asia/Shanghai'
 const NOW = '2026-10-10T00:00:00.000Z'
@@ -483,5 +484,21 @@ describe('ApplicationService.adminUpsertGrant', () => {
     const c = mk()
     const sid = c.svc.adminCreateSystem({ system_code: 'S5', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'root')
     await expect(c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.noroute, admin: 'root' })).rejects.toThrow(BusinessRuleError)
+  })
+  test('pending 系统手动授权: 提升为 active(对齐 approve, 避免 grantPresence 判 absent 的死授权)', async () => {
+    const c = mk()
+    // systems.insert 默认 status='pending'(systems.repo: s.status ?? 'pending')
+    const sid = c.systems.insert({ system_code: 'PEND', name: 'n', owner_name: 'o', owner_empno: 'e' }, NOW)
+    expect(c.systems.getById(sid)!.status).toBe('pending')
+    const res = await c.svc.adminUpsertGrant({ systemId: sid, model_id: c.turbo, requested_expires_at: '2026-12-31', admin: 'root' })
+    expect(res.firstActivated).toBe(true)
+    // 系统被提升为 active：否则 grantPresence 会因 system.status!=='active' 判 absent → 网关拒绝的死授权
+    expect(c.systems.getById(sid)!.status).toBe('active')
+    const consumer = c.consumers.getBySystemId(sid)!
+    const g = c.grants.getByConsumerAndModel(consumer.id, c.turbo)!
+    // 端到端断言: 身份同步后该行期望态为 present(系统 active + 消费者 active/synced + 未到期)
+    expect(
+      grantPresence(g, { status: consumer.status, sync_state: 'synced' }, { status: c.systems.getById(sid)!.status }, NOW),
+    ).toBe('present')
   })
 })

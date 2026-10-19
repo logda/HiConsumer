@@ -197,7 +197,9 @@ export default function SystemDetailPage() {
       return
     }
     try {
-      const end = Math.floor(Date.now() / 1000)
+      // end 对齐到整分钟：timeseries 走 query_range，缓存键含 start|end|step；若按秒取 now
+      // 则每次请求键都不同、CachingPromClient 永不命中。对齐后 TTL(默认60s)内可复用。
+      const end = Math.floor(Date.now() / 60_000) * 60
       const start = end - RANGE_SEC[granularity]
       const monthStart = end - RANGE_SEC.month
       const base = `/api/admin/consumers/${consumerId}/metrics?window=${encodeURIComponent(statsWindow)}`
@@ -293,6 +295,11 @@ export default function SystemDetailPage() {
     )
     if (input === null) return
     const date = input.trim()
+    // 客户端即时校验格式（后端 adminGrantSchema 亦严格校验）：避免近似格式(如 '2026-1-5')往返报错。
+    if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      setError('到期日须为 YYYY-MM-DD 格式（留空=长期）')
+      return
+    }
     setBusy(true)
     setError(null)
     try {

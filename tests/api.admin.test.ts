@@ -522,4 +522,23 @@ describe('POST /api/admin/systems/[id]/grants', () => {
     const r = await upsertGrant(asReq(new Request('http://x/api/admin/systems/1/grants', { method: 'POST', body: JSON.stringify({ model_id: 1 }) })), ctxId(1))
     expect(r.status).toBe(401)
   })
+  test('畸形到期日(非严格 YYYY-MM-DD) → 400(不再 500 或静默错误语义)', async () => {
+    const tk = await token()
+    const deps = getDeps()
+    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT4', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    const modelId = deps.modelCatalog.getByKey('qwen-turbo')!.id
+    // 'abc' 不可解析; '2026-1-5' 非零填充(旧路径会静默当本地午夜); '2027-02-30' 伪日期
+    for (const bad of ['abc', '2026-1-5', '2027-02-30']) {
+      const r = await upsertGrant(authed(`http://x/api/admin/systems/${sid}/grants`, 'POST', tk, { model_id: modelId, requested_expires_at: bad }), ctxId(sid))
+      expect(r.status).toBe(400)
+    }
+  })
+  test('reason 超长(>2000) → 400', async () => {
+    const tk = await token()
+    const deps = getDeps()
+    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT5', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    const modelId = deps.modelCatalog.getByKey('qwen-turbo')!.id
+    const r = await upsertGrant(authed(`http://x/api/admin/systems/${sid}/grants`, 'POST', tk, { model_id: modelId, reason: 'x'.repeat(2001) }), ctxId(sid))
+    expect(r.status).toBe(400)
+  })
 })

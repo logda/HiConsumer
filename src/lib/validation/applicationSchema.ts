@@ -49,3 +49,18 @@ export const submitApplicationSchema = z.object({
 
 /** 解析后的提交输入类型（结构对齐 ApplicationService.SubmitInput）。 */
 export type SubmitApplicationInput = z.infer<typeof submitApplicationSchema>
+
+/**
+ * 管理员手动新增/改期单模型权限的入参（POST /api/admin/systems/[id]/grants）。
+ * 复用申请侧同一 dateOnly 规则（严格 YYYY-MM-DD + 回环校验拒绝 2027-02-30 这类伪日期），
+ * 保证管理端写路径与申请写路径对到期日的校验口径一致；reason 有界（对齐 remark ≤2000）。
+ * requested_expires_at：null/缺省=长期；否则严格日期字符串。未来性校验仍在服务端做。
+ */
+export const adminGrantSchema = z.object({
+  model_id: z.number().int().positive('model_id 必须是正整数'),
+  requested_expires_at: dateOnly.optional(),
+  reason: z.string().max(2000, 'reason 过长').optional(),
+})
+
+/** 解析后的管理员授权入参类型。 */
+export type AdminGrantInput = z.infer<typeof adminGrantSchema>
