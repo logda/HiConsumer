@@ -76,7 +76,10 @@ export default function SystemsPage() {
       await adminApi('/api/admin/systems', { method: 'POST', body: { ...newSys } })
       setShowForm(false)
       setNewSys({ system_code: '', name: '', owner_name: '', owner_empno: '' })
-      await load()
+      // 新系统恒为 active：若当前筛选非 all 会看不到它，切回 all（触发 useEffect 以 all 重载）；
+      // 已是 all 时 setStatusFilter 同值不触发重载，故显式 load()。
+      if (statusFilter !== 'all') setStatusFilter('all')
+      else await load()
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         clearToken()
@@ -97,6 +100,7 @@ export default function SystemsPage() {
           <button
             type="button"
             className="btn btn-sm"
+            disabled={submitting}
             onClick={() => {
               setShowForm((v) => !v)
               setFormError(null)
@@ -122,26 +126,26 @@ export default function SystemsPage() {
         <div className="card">
           <h2>新建系统</h2>
           <div className="field-hint" style={{ marginBottom: 8 }}>
-            建档后系统即为「已启用」，可立即在其详情页授予模型权限；系统编码唯一、创建后不可变。
+            建档后系统即为「已启用」，可立即在其详情页授予模型权限；系统编码唯一、创建后不可变，仅限字母/数字/ . _ -（将统一转大写）。
           </div>
           {formError && <div className="alert alert-error">{formError}</div>}
           <form onSubmit={onCreate}>
             <div className="grid-2" style={{ gap: 12 }}>
               <div>
                 <label>系统编码</label>
-                <input type="text" value={newSys.system_code} onChange={setField('system_code')} placeholder="唯一，创建后不可变" />
+                <input type="text" value={newSys.system_code} onChange={setField('system_code')} placeholder="唯一，创建后不可变" required />
               </div>
               <div>
                 <label>系统名称</label>
-                <input type="text" value={newSys.name} onChange={setField('name')} />
+                <input type="text" value={newSys.name} onChange={setField('name')} required />
               </div>
               <div>
                 <label>负责人姓名</label>
-                <input type="text" value={newSys.owner_name} onChange={setField('owner_name')} />
+                <input type="text" value={newSys.owner_name} onChange={setField('owner_name')} required />
               </div>
               <div>
                 <label>负责人工号</label>
-                <input type="text" value={newSys.owner_empno} onChange={setField('owner_empno')} />
+                <input type="text" value={newSys.owner_empno} onChange={setField('owner_empno')} required />
               </div>
             </div>
             <div className="actions">
