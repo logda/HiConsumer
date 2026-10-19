@@ -394,3 +394,24 @@ describe('错误类型守卫（跨模块身份稳健）', () => {
     expect(isBusinessRuleError('BusinessRuleError')).toBe(false)
   })
 })
+
+describe('ApplicationService.adminCreateSystem', () => {
+  test('建 active 系统 + 审计, 不预建消费者, 编码归一化', () => {
+    const c = mk()
+    const r = c.svc.adminCreateSystem({ system_code: ' order-helper ', name: '订单助手', owner_name: '张三', owner_empno: 'E1' }, 'root')
+    const sys = c.systems.getById(r.id)!
+    expect(sys.status).toBe('active')
+    expect(sys.system_code).toBe('ORDER-HELPER')
+    expect(c.consumers.getBySystemId(r.id)).toBeUndefined()
+    expect(c.audit.listFor('system', r.id).some((a) => a.action === 'create_system')).toBe(true)
+  })
+  test('重复编码(大小写归一后) → BusinessRuleError', () => {
+    const c = mk()
+    c.svc.adminCreateSystem({ system_code: 'DUP', name: 'x', owner_name: 'y', owner_empno: 'z' }, 'root')
+    expect(() => c.svc.adminCreateSystem({ system_code: 'dup', name: 'x2', owner_name: 'y', owner_empno: 'z' }, 'root')).toThrow(BusinessRuleError)
+  })
+  test('非法编码 → BusinessRuleError', () => {
+    const c = mk()
+    expect(() => c.svc.adminCreateSystem({ system_code: '订单', name: 'x', owner_name: 'y', owner_empno: 'z' }, 'root')).toThrow(BusinessRuleError)
+  })
+})

@@ -233,6 +233,42 @@ export class ApplicationService {
   }
 
   /**
+   * 管理员建档（单事务）：归一化系统编码 → 重复校验 → 插入 active 系统 → 审计。
+   * 建档即 active（区别于申请随单建档的 pending）；不预建消费者身份，
+   * 消费者在首次授权/申请时懒预留。
+   */
+  adminCreateSystem(input: NewSystemInput, admin: string): { id: number } {
+    const { db, systems, audit, clock } = this.deps
+    const now = clock()
+    const id = db.transaction((): number => {
+      const code = normalizeSystemCode(input.system_code)
+      if (systems.getByCode(code)) {
+        throw new BusinessRuleError(`系统编码已存在: ${code}`)
+      }
+      const newId = systems.insert(
+        {
+          system_code: code,
+          name: input.name.trim(),
+          owner_name: input.owner_name,
+          owner_empno: input.owner_empno,
+          status: 'active',
+        },
+        now,
+      )
+      audit.log({
+        actor: admin,
+        action: 'create_system',
+        target_type: 'system',
+        target_id: newId,
+        detail: { system_code: code, name: input.name.trim() },
+        created_at: now,
+      })
+      return newId
+    })()
+    return { id }
+  }
+
+  /**
    * 审批通过（单事务）：以最新权限为准逐条校验全部明细（并发安全），任一不符 → 整体冲突回滚，
    * 不产生部分变更。通过后：确认系统(pending→active) → 首次批准生成并持久化唯一 Key(reserved→active)
    * → 逐条 upsert/revoke 当前权限并回写前后快照与权限版本 → 置申请 approved + 审计。
