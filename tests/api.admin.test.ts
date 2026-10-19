@@ -11,7 +11,7 @@ import { POST as revokeGrant } from '@/app/api/admin/consumers/[id]/grants/[gran
 import { GET as listModels, POST as createModel } from '@/app/api/admin/models/route'
 import { PATCH as patchModel } from '@/app/api/admin/models/[id]/route'
 import { GET as overview } from '@/app/api/admin/overview/route'
-import { GET as listSystems } from '@/app/api/admin/systems/route'
+import { GET as listSystems, POST as createSystem } from '@/app/api/admin/systems/route'
 import { GET as systemDetail } from '@/app/api/admin/systems/[id]/route'
 import { POST as systemStatus } from '@/app/api/admin/systems/[id]/status/route'
 import { GET as failedGrants } from '@/app/api/admin/grants/failed/route'
@@ -451,5 +451,30 @@ describe('总览', () => {
     expect(body.expiringSoon.length).toBe(1)
     expect(body.expiringSoon[0].system).toBe('客服助手')
     expect(body.expiringSoon[0].system_id).toBe(systemId)
+  })
+})
+
+describe('POST /api/admin/systems', () => {
+  test('建档成功 → 201 {id}, 系统 active', async () => {
+    const tk = await token()
+    const r = await createSystem(authed('http://x/api/admin/systems', 'POST', tk, { system_code: 'NEWSYS', name: '新系统', owner_name: '王', owner_empno: 'W1' }))
+    expect(r.status).toBe(201)
+    const { id } = await r.json()
+    expect(getDeps().systems.getById(id)!.status).toBe('active')
+  })
+  test('重复编码 → 400', async () => {
+    const tk = await token()
+    await createSystem(authed('http://x/api/admin/systems', 'POST', tk, { system_code: 'DUP', name: 'a', owner_name: 'b', owner_empno: 'c' }))
+    const r = await createSystem(authed('http://x/api/admin/systems', 'POST', tk, { system_code: 'dup', name: 'a2', owner_name: 'b', owner_empno: 'c' }))
+    expect(r.status).toBe(400)
+  })
+  test('缺字段 → 400', async () => {
+    const tk = await token()
+    const r = await createSystem(authed('http://x/api/admin/systems', 'POST', tk, { system_code: 'X' }))
+    expect(r.status).toBe(400)
+  })
+  test('未授权 → 401', async () => {
+    const r = await createSystem(asReq(new Request('http://x/api/admin/systems', { method: 'POST', body: JSON.stringify({ system_code: 'Y', name: 'y', owner_name: 'o', owner_empno: 'e' }) })))
+    expect(r.status).toBe(401)
   })
 })
