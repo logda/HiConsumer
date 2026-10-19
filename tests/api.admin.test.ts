@@ -439,6 +439,14 @@ describe('总览', () => {
     expect(Array.isArray(body.expiringSoon)).toBe(true)
   })
 
+  test('overview 含 topNByRequests', async () => {
+    const tk = await token()
+    const r = await overview(authed('http://x/api/admin/overview?window=30d', 'GET', tk))
+    expect(r.status).toBe(200)
+    const b = await r.json()
+    expect(Array.isArray(b.topNByRequests)).toBe(true)
+  })
+
   test('expiringSoon 基于当前权限到期日派生（含系统名）', async () => {
     const deps = getDeps()
     const tk = await token()

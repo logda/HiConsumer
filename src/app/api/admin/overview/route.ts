@@ -1,7 +1,7 @@
 /**
  * GET /api/admin/overview?window=&topN=&soonDays=
- * 管理端总览：{topN, byBusinessSystem, expiringSoon}。
- * - topN / byBusinessSystem 来自 Prometheus（失败 → 502）；
+ * 管理端总览：{topN, byBusinessSystem, topNByRequests, expiringSoon}。
+ * - topN / byBusinessSystem / topNByRequests 来自 Prometheus（失败 → 502）；
  * - expiringSoon 来自 DB：当前 active 权限中将在 soonDays(默认7) 内到期者，附所属系统名（方案§7 按系统归属）。
  */
 import { NextResponse } from 'next/server'
@@ -45,11 +45,12 @@ export async function GET(request: Request): Promise<Response> {
     .sort((a, b) => String(a.expires_at).localeCompare(String(b.expires_at)))
 
   try {
-    const [topConsumers, byBusinessSystem] = await Promise.all([
+    const [topConsumers, byBusinessSystem, topNByRequests] = await Promise.all([
       deps.metricsService.overviewTopN(window, n),
       deps.metricsService.overviewByBusinessSystem(window),
+      deps.metricsService.overviewTopNByRequests(window, n),
     ])
-    return NextResponse.json({ topN: topConsumers, byBusinessSystem, expiringSoon })
+    return NextResponse.json({ topN: topConsumers, byBusinessSystem, topNByRequests, expiringSoon })
   } catch (err) {
     if (err instanceof Error && /invalid promql window/.test(err.message)) {
       return NextResponse.json({ error: `window 非法: ${window}` }, { status: 400 })
