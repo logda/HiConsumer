@@ -87,6 +87,7 @@
 | `EXPIRY_SCAN_INTERVAL_MIN` | 否 | `5` | Reaper 到期扫描间隔（分钟）。**必须是 [1,59] 的整数**，越界启动即 fail-fast（cron `*/N` 约束）。 |
 | `TIMEZONE` | 否 | `Asia/Shanghai` | 短期有效期「到期日 23:59:59」按此时区换算为 UTC 存储 |
 | `NOTIFY_WEBHOOK_URL` | 否 | 空 | 审批/到期通知 webhook（默认关，可选） |
+| `METRICS_CACHE_TTL_SEC` | 否 | `60` | 用量查询（Prometheus）进程内缓存 TTL（秒）。**必须是非负整数**，`0` 禁用缓存（每次直查）；非法值启动即 fail-fast。单副本进程内缓存，降低看板重复查询对 Prometheus 的压力。 |
 
 > 敏感项（Console 凭证、管理员账密、JWT 密钥）通过 K8s Secret 注入；非敏感项通过 ConfigMap。
 
@@ -110,10 +111,10 @@ export JWT_SECRET="dev-secret-change-me"
 npm run dev      # http://localhost:3000（申请门户）；/admin/login（管理端）
 ```
 
-- 申请门户：`/`（免登填表 + 「所有申请记录」公开看板；**看不到明文 Key**）。归属系统二选一（已有系统 / 新系统随单建档），申请类型三选一（新增 / 续期 / 撤销），逐模型可设不同到期日（留空=长期）。
+- 申请门户：`/`（免登填表 + 「所有申请记录」公开看板；**看不到明文 Key**）。归属系统仅可选**已有系统**（新系统建档已收归管理端，申请门户不再随单建档），申请类型三选一（新增 / 续期 / 撤销），逐模型可设不同到期日（留空=长期）。
 - 管理端：`/admin/login` 登录（JWT 存 localStorage）→
-  - `/admin`：审批队列（展示「系统当前权限 → 本次变更」+ 新系统待确认提示）+ 总览 + 同步异常卡。
-  - `/admin/systems`：系统列表（状态过滤）；`/admin/systems/[id]`：系统详情（基本资料 + 网关身份/Key 按需揭示 + 当前模型权限含逐模型撤销 + 申请历史含前后快照 + 同步异常 + 用量图表 + 停用/恢复）。
+  - `/admin`：审批队列（展示「系统当前权限 → 本次变更」+ 新系统待确认提示）+ 总览（Token 与**调用量** TopN 消费者、按业务系统用量、即将到期）+ 同步异常卡。
+  - `/admin/systems`：系统列表（状态过滤 + **新建系统**）；`/admin/systems/[id]`：系统详情（基本资料 + 网关身份/Key 按需揭示 + 当前模型权限含**管理员手动新增/改期**与逐模型撤销 + 申请历史含前后快照 + 同步异常 + 用量图表（Token 与**调用量**：趋势/自然月/按模型）+ 停用/恢复）。
   - `/admin/models`：模型目录（每模型绑定唯一路由）。
   - `/admin/consumers`、`/admin/consumers/[id]`：**已重定向**到所属系统详情（消费者不再独立管理）。
 - **APIKEY 交付**：审批响应**不返回明文 Key**；管理员在系统详情页按需揭示，走受保护接口 `GET /api/admin/consumers/[id]/credential` 取回。数据库仅存掩码。
@@ -183,7 +184,8 @@ kubectl logs -l app=higress-consumer-portal | grep consistency   # 应见 "[cons
 - **一致性巡检**：`ConsistencyScheduler` 每 10 分钟以 DB 中有效授权为期望态，比对各受管模型路由（**含当前授权数为零的路由**）的 `authConfig` 名单：本地有而网关无→自动补写（自愈，失败降级告警）；网关有而本地无的**未知身份仅告警不删除**（不按名称前缀批量删，可能是运维手工添加）。结果落 `audit_logs` `action='consistency_check'`，有漂移时日志级别 `warn`。
 - **审批与同步解耦**：审批结果、权限更新、待办标记、审计在同一 SQLite 事务提交，网络请求不在事务内。批准后触发统一同步服务；同步开通失败不退回待审批、不删已批记录，界面提供重试入口（`/api/admin/grants/retry`）。
 - **schema 版本守卫**：`openDb` 读 `PRAGMA user_version`。全新库→执行 `schema.sql` 建表并写 `user_version=1`；已建表但版本≠要求值→**抛「schema 版本不兼容」，不自动清空或破坏性升级**。本次为破坏性重构，开发环境须切换到新的 SQLite 文件，旧文件保留备份。
-- **用量统计**：实时查 Prometheus，不落库，按**系统 ID** 聚合、用系统名展示（更名不改主体、同名不合并）。月维度支持滚动 30 天与自然月分组，自然月归属按桶起点回标。不做申请单级归因，避免多张申请重复计算同一份用量。
+- **用量统计**：实时查 Prometheus（进程内短 TTL 缓存 `METRICS_CACHE_TTL_SEC`，默认 60s，`0` 关闭），不落库，按**系统 ID** 聚合、用系统名展示（更名不改主体、同名不合并）。除 Token 外同时统计**调用量（请求数）**：趋势、按模型与全局 TopN。月维度支持滚动 30 天与自然月分组，自然月归属按桶起点回标。不做申请单级归因，避免多张申请重复计算同一份用量。
+- **系统建档与手动授权**：新系统建档已收归管理端（`POST /api/admin/systems`），申请门户只能基于**已有系统**提交、不再随单建档。管理员可在系统详情页手动**新增/改期/撤销**模型权限，每次变更同样生成 `admin` 发起的申请单 + 前后快照留痕，并在首次授权时懒开通该系统唯一消费者与 Key。管理员改期不受「不得缩短」限制（可缩短、可转长期），但仍拒绝**已过期**的到期日。
 - **数据备份**：SQLite 位于 PVC，按集群常规 PVC/快照策略备份即可。
 
 ---
@@ -191,7 +193,7 @@ kubectl logs -l app=higress-consumer-portal | grep consistency   # 应见 "[cons
 ## 8. API 概览
 
 **申请人（免登）**
-- `POST /api/applications` — 提交申请，返回 `{id, systemId, newSystem, systemStatus}`（**不含 Key**）。body 经共享 `submitApplicationSchema` 校验：归属二选一（`system_id` 或 `new_system`）、`request_type`（add/renew/revoke）、逐模型 `items[{model_id, requested_expires_at|null}]`。
+- `POST /api/applications` — 提交申请，返回 `{id, systemId, systemStatus}`（**不含 Key**）。body 经共享 `submitApplicationSchema` 校验：归属系统 `system_id` **必填**（正整数；不再接受 `new_system`，建档收归管理端）、`request_type`（add/renew/revoke）、逐模型 `items[{model_id, requested_expires_at|null}]`。
 - `GET /api/applications?status=&page=&pageSize=` — 公开「所有申请记录」看板（created_at 倒序 + 状态过滤 + 分页）；**剔除密钥与内部快照**，含系统摘要与明细摘要。
 - `GET /api/systems` — 公开系统选择器（排除已停用，仅 id/system_code/name/status）。
 - `GET /api/models?enabled=1` — 公开只读模型目录（`id`/`model_key`/`display_name`），供申请表单多选。
@@ -202,15 +204,17 @@ kubectl logs -l app=higress-consumer-portal | grep consistency   # 应见 "[cons
 - `POST /api/admin/applications/[id]/approve` — 通过，返回 `{applicationId, systemId, consumerName, firstActivated, syncPending}`（**不含 credential**）；非 pending 或明细与当前权限冲突→409。
 - `POST /api/admin/applications/[id]/reject` — 驳回 `{reason}`；非 pending→409。
 - `GET /api/admin/systems?status=` — 系统列表。
+- `POST /api/admin/systems` — 管理端建档 `{system_code, name, owner_name, owner_empno}` → 201 `{id}`；字段非法或编码重复→400。新系统建档即为 `active`（申请门户不再随单建档）。
 - `GET /api/admin/systems/[id]` — 系统详情（system + consumer 掩码不含明文 + grants 含 model_key/route_name + applications 含 items 快照）。
 - `POST /api/admin/systems/[id]/status` — `{action:'disable'|'restore', reason?}`；disable 缺原因→400、不存在→404、非法跃迁→409。停用撤销网关身份并清理受管路由准入（保留历史与本地身份）；恢复复用原身份与 Key、仅恢复仍有效权限。
+- `POST /api/admin/systems/[id]/grants` — 管理员手动**新增/改期**单模型权限 `{model_id, requested_expires_at|null, reason?}` → 200 `{ok, applicationId, firstActivated}`；生成 `admin` 发起的申请单 + 前后快照，首次授权触发懒开通消费者/Key。业务规则冲突（系统停用、模型不存在、模型停用或未绑路由、到期日已过期）→409；`id`/`model_id` 非法→400；系统不存在→404。
 - `GET /api/admin/consumers` — 消费者列表（仅掩码）。
 - `GET /api/admin/consumers/[id]/credential` — 受保护取回明文 Key。
 - `GET /api/admin/consumers/[id]/grants` — 该消费者当前模型权限列表（含 status/expires_at/sync_state）。
 - `POST /api/admin/consumers/[id]/grants/[grantId]/revoke` — 管理员紧急撤销单模型权限 `{reason?}`，走同一授权变更服务生成撤销单+前后快照；无有效权限→409。
-- `GET /api/admin/consumers/[id]/metrics` — 用量聚合 `{summary, byModel[, timeseries]}`。
+- `GET /api/admin/consumers/[id]/metrics` — 用量聚合 `{summary, byModel[, timeseries]}`（`byModel`/`timeseries` 各含 Token 与调用量 `requests`）。
 - `GET /api/admin/grants/failed` — 待补偿/失败的同步项（含 consumer_name/model_key/route_name/system）。
 - `POST /api/admin/grants/retry` — 触发统一同步服务处理全部待办，返回 SyncResult。
 - `GET|POST /api/admin/models`、`PATCH /api/admin/models/[id]` — 模型目录读写（每模型绑定唯一路由）。
 - `GET /api/admin/routes` — 代理 Console 列出全部 AI 路由（供模型目录绑定 `route_name` 下拉）；网关异常→502。
-- `GET /api/admin/overview` — `{topN, byBusinessSystem, expiringSoon}`（按系统聚合）。
+- `GET /api/admin/overview` — `{topN, topNByRequests, byBusinessSystem, expiringSoon}`（`topN`=Token 用量、`topNByRequests`=调用量，均按消费者排名；其余按系统聚合）。
