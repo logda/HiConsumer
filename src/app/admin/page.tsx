@@ -35,6 +35,7 @@ interface PendingApplication {
 }
 interface Overview {
   topN: { consumerName: string; total: number }[]
+  topNByRequests: { consumerName: string; requests: number }[]
   byBusinessSystem: { businessSystem: string; total: number }[]
   expiringSoon: { grant_id: number; consumer_id: number; model_id: number; expires_at: string | null; system_id: number | null; system: string | null }[]
 }
@@ -340,6 +341,23 @@ export default function AdminHome() {
                       <tr key={t.consumerName}>
                         <td>{t.consumerName}</td>
                         <td style={{ textAlign: 'right' }}>{t.total.toLocaleString()}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+            <div className="card">
+              <h2>调用量 TopN 消费者</h2>
+              {overview.topNByRequests.length === 0 ? (
+                <div className="muted">窗口内无数据。</div>
+              ) : (
+                <table>
+                  <tbody>
+                    {overview.topNByRequests.map((t) => (
+                      <tr key={t.consumerName}>
+                        <td>{t.consumerName}</td>
+                        <td style={{ textAlign: 'right' }}>{t.requests.toLocaleString()}</td>
                       </tr>
                     ))}
                   </tbody>
