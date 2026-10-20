@@ -8,6 +8,7 @@ import { clearToken, getToken } from '../components/api'
 // 而是系统详情中的技术身份。/admin 为申请审批 + 总览。
 const NAV = [
   { href: '/admin/systems', label: '系统管理' },
+  { href: '/admin/dashboard', label: '数据看板' },
   { href: '/admin', label: '申请审批' },
   { href: '/admin/models', label: '模型目录' },
 ]
