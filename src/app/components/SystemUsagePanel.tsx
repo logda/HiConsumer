@@ -45,16 +45,19 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
   const [metrics, setMetrics] = useState<MetricsResp | null>(null)
   const [monthSeries, setMonthSeries] = useState<TsPoint[]>([])
   const [granularity, setGranularity] = useState<Granularity>('day')
+  // error：解析网关身份失败的致命错误（整块拦截）；metricsError：拉取用量的瞬时错误
+  // （仅在概览卡内提示，保留粒度选择器与图表骨架，可点重试清除，避免一次 502 后死局）。
   const [error, setError] = useState<string | null>(null)
+  const [metricsError, setMetricsError] = useState<string | null>(null)
 
   const handleErr = useCallback(
-    (err: unknown) => {
+    (err: unknown, set: (m: string | null) => void) => {
       if (err instanceof ApiError && err.status === 401) {
         clearToken()
         router.replace('/admin/login')
         return
       }
-      setError(err instanceof ApiError ? err.message : '加载失败')
+      set(err instanceof ApiError ? err.message : '加载失败')
     },
     [router],
   )
@@ -68,7 +71,7 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
       setConsumerId(d.consumer?.id ?? null)
     } catch (err) {
       setConsumerId(null)
-      handleErr(err)
+      handleErr(err, setError)
     } finally {
       setResolved(true)
     }
@@ -85,6 +88,7 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
       setMonthSeries([])
       return
     }
+    setMetricsError(null)
     try {
       const end = Math.floor(Date.now() / 60_000) * 60
       const start = end - RANGE_SEC[granularity]
@@ -97,7 +101,7 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
       setMetrics(m)
       setMonthSeries(mm.timeseries ?? [])
     } catch (err) {
-      handleErr(err)
+      handleErr(err, setMetricsError)
     }
   }, [consumerId, window, granularity, handleErr])
 
@@ -114,6 +118,8 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
   const hasTs = !!(metrics?.timeseries && metrics.timeseries.length > 0)
   const hasMonth = monthSeries.length > 0
   const hasByModel = !!(metrics && metrics.byModel.length > 0)
+  // 拉取失败时不再让图表骨架无限「加载中」，改由概览卡内的错误提示 + 重试承载。
+  const chartLoading = !metrics && !metricsError
 
   return (
     <>
@@ -130,30 +136,38 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
             </select>
           </label>
         </div>
+        {metricsError && (
+          <div className="alert alert-error" style={{ marginTop: 12 }}>
+            {metricsError}{' '}
+            <button className="btn-ghost btn-sm" onClick={() => void loadMetrics()}>
+              重试
+            </button>
+          </div>
+        )}
         <div style={{ marginTop: 12 }}>
-          {metrics ? <SummaryStats s={metrics.summary} /> : <div className="muted">加载中…</div>}
+          {metrics ? <SummaryStats s={metrics.summary} /> : <div className="muted">{chartLoading ? '加载中…' : '暂无数据'}</div>}
         </div>
       </div>
 
-      <ChartCard title={`Token 趋势（${granularity}）`} loading={!metrics} empty={!hasTs}>
+      <ChartCard title={`Token 趋势（${granularity}）`} loading={chartLoading} empty={!hasTs}>
         {metrics?.timeseries && <TrendChart data={metrics.timeseries} />}
       </ChartCard>
-      <ChartCard title={`调用量趋势（${granularity}）`} loading={!metrics} empty={!hasTs}>
+      <ChartCard title={`调用量趋势（${granularity}）`} loading={chartLoading} empty={!hasTs}>
         {metrics?.timeseries && <RequestsTrendChart data={metrics.timeseries} />}
       </ChartCard>
       <div className="grid-2">
-        <ChartCard title="Token 自然月视图" loading={!metrics} empty={!hasMonth}>
+        <ChartCard title="Token 自然月视图" loading={chartLoading} empty={!hasMonth}>
           <MonthChart data={monthSeries} />
         </ChartCard>
-        <ChartCard title="调用量自然月视图" loading={!metrics} empty={!hasMonth}>
+        <ChartCard title="调用量自然月视图" loading={chartLoading} empty={!hasMonth}>
           <RequestsMonthChart data={monthSeries} />
         </ChartCard>
       </div>
       <div className="grid-2">
-        <ChartCard title="Token 按模型分布" loading={!metrics} empty={!hasByModel}>
+        <ChartCard title="Token 按模型分布" loading={chartLoading} empty={!hasByModel}>
           {metrics && <ByModelChart data={metrics.byModel} />}
         </ChartCard>
-        <ChartCard title="调用量按模型分布" loading={!metrics} empty={!hasByModel}>
+        <ChartCard title="调用量按模型分布" loading={chartLoading} empty={!hasByModel}>
           {metrics && <RequestsByModelChart data={metrics.byModel} />}
         </ChartCard>
       </div>

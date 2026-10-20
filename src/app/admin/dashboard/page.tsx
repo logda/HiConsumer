@@ -65,18 +65,17 @@ function DashboardInner() {
   const load = useCallback(async () => {
     setLoading(true)
     setError(null)
-    try {
-      const [o, s] = await Promise.all([
-        adminApi<Overview>(`/api/admin/overview?window=${encodeURIComponent(statsWindow)}`),
-        adminApi<{ systems: SystemOption[] }>('/api/admin/systems'),
-      ])
-      setOverview(o)
-      setSystems(s.systems)
-    } catch (err) {
-      handleErr(err)
-    } finally {
-      setLoading(false)
-    }
+    // allSettled：总览（可能 502）与系统列表相互独立，一侧失败不连带清空另一侧。
+    // 尤其保障：overview 故障时系统下拉仍可用，不阻断下钻入口。
+    const [oRes, sRes] = await Promise.allSettled([
+      adminApi<Overview>(`/api/admin/overview?window=${encodeURIComponent(statsWindow)}`),
+      adminApi<{ systems: SystemOption[] }>('/api/admin/systems'),
+    ])
+    if (sRes.status === 'fulfilled') setSystems(sRes.value.systems)
+    else handleErr(sRes.reason)
+    if (oRes.status === 'fulfilled') setOverview(oRes.value)
+    else handleErr(oRes.reason)
+    setLoading(false)
   }, [statsWindow, handleErr])
 
   useEffect(() => {
@@ -230,9 +229,9 @@ function DashboardInner() {
         </>
       ) : null}
 
-      {/* 下钻区：选中系统后展示其完整用量看板。 */}
+      {/* 下钻区：选中系统后展示其完整用量看板。key={selected} 确保切换系统时组件重建，避免 A 系统数据张冠李戴到 B。 */}
       {selected != null ? (
-        <SystemUsagePanel systemId={selected} window={statsWindow} />
+        <SystemUsagePanel key={selected} systemId={selected} window={statsWindow} />
       ) : (
         <div className="card muted">从上方选择或点击系统查看明细。</div>
       )}
