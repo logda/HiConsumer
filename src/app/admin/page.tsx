@@ -33,12 +33,6 @@ interface PendingApplication {
   items: ItemView[]
   current_grants: CurrentGrant[]
 }
-interface Overview {
-  topN: { consumerName: string; total: number }[]
-  topNByRequests: { consumerName: string; requests: number }[]
-  byBusinessSystem: { businessSystem: string; total: number }[]
-  expiringSoon: { grant_id: number; consumer_id: number; model_id: number; expires_at: string | null; system_id: number | null; system: string | null }[]
-}
 interface ApproveResult {
   applicationId: number
   systemId: number
@@ -65,8 +59,6 @@ function fmtTime(iso: string | null): string {
 export default function AdminHome() {
   const router = useRouter()
   const [apps, setApps] = useState<PendingApplication[]>([])
-  const [overview, setOverview] = useState<Overview | null>(null)
-  const [statsWindow, setStatsWindow] = useState('30d')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<number | null>(null)
@@ -94,18 +86,14 @@ export default function AdminHome() {
     setLoading(true)
     setError(null)
     try {
-      const [a, o] = await Promise.all([
-        adminApi<{ applications: PendingApplication[] }>('/api/admin/applications?status=pending'),
-        adminApi<Overview>(`/api/admin/overview?window=${encodeURIComponent(statsWindow)}`),
-      ])
+      const a = await adminApi<{ applications: PendingApplication[] }>('/api/admin/applications?status=pending')
       setApps(a.applications)
-      setOverview(o)
     } catch (err) {
       handleErr(err)
     } finally {
       setLoading(false)
     }
-  }, [statsWindow, handleErr])
+  }, [handleErr])
 
   useEffect(() => {
     void load()
@@ -176,15 +164,7 @@ export default function AdminHome() {
   return (
     <div>
       <div className="row-between">
-        <h1>申请审批 / 总览</h1>
-        <label style={{ margin: 0 }}>
-          统计窗口{' '}
-          <select value={statsWindow} onChange={(e) => setStatsWindow(e.target.value)}>
-            <option value="1d">近 1 天</option>
-            <option value="7d">近 7 天</option>
-            <option value="30d">近 30 天</option>
-          </select>
-        </label>
+        <h1>申请审批</h1>
       </div>
 
       {error && <div className="alert alert-error">{error}</div>}
@@ -326,96 +306,6 @@ export default function AdminHome() {
           ))
         )}
       </div>
-
-      {overview && (
-        <>
-          <div className="grid-2">
-            <div className="card">
-              <h2>用量 TopN 消费者</h2>
-              {overview.topN.length === 0 ? (
-                <div className="muted">窗口内无数据。</div>
-              ) : (
-                <table>
-                  <tbody>
-                    {overview.topN.map((t) => (
-                      <tr key={t.consumerName}>
-                        <td>{t.consumerName}</td>
-                        <td style={{ textAlign: 'right' }}>{t.total.toLocaleString()}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-            <div className="card">
-              <h2>调用量 TopN 消费者</h2>
-              {overview.topNByRequests.length === 0 ? (
-                <div className="muted">窗口内无数据。</div>
-              ) : (
-                <table>
-                  <tbody>
-                    {overview.topNByRequests.map((t) => (
-                      <tr key={t.consumerName}>
-                        <td>{t.consumerName}</td>
-                        <td style={{ textAlign: 'right' }}>{t.requests.toLocaleString()}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-            <div className="card">
-              <h2>按业务系统用量</h2>
-              {overview.byBusinessSystem.length === 0 ? (
-                <div className="muted">窗口内无数据。</div>
-              ) : (
-                <table>
-                  <tbody>
-                    {overview.byBusinessSystem.map((b) => (
-                      <tr key={b.businessSystem}>
-                        <td>{b.businessSystem}</td>
-                        <td style={{ textAlign: 'right' }}>{b.total.toLocaleString()}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          </div>
-
-          <div className="card">
-            <h2>即将到期（7 天内）</h2>
-            {overview.expiringSoon.length === 0 ? (
-              <div className="muted">近期无到期权限。</div>
-            ) : (
-              <table>
-                <thead>
-                  <tr>
-                    <th>系统</th>
-                    <th>到期时刻</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {overview.expiringSoon.map((c) => (
-                    <tr key={c.grant_id}>
-                      <td>{c.system ?? '—'}</td>
-                      <td>{c.expires_at ? c.expires_at.replace('T', ' ').slice(0, 16) : '—'}</td>
-                      <td>
-                        {c.system_id != null && (
-                          <a className="btn btn-ghost btn-sm" href={`/admin/systems/${c.system_id}`}>
-                            查看 / 续期
-                          </a>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        </>
-      )}
 
       {approved && (
         <div className="modal-backdrop">
