@@ -448,12 +448,51 @@ describe('总览', () => {
   })
 
   test('overview byBusinessSystem 每行携带 system_id（供看板下钻）', async () => {
+    // PrometheusClient 在 getDeps() 构造时即捕获当时的全局 fetch，故必须先覆写 fetch 再重建 deps，
+    // 否则空向量 mock 下 byBusinessSystem 恒为空、断言空转。consumerName 用可变闭包在 seed 后回填。
+    resetDeps()
+    let consumerName = ''
+    globalThis.fetch = (async (url: string) => {
+      const u = typeof url === 'string' ? url : String(url)
+      if (u.includes('/api/v1/query')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 'success',
+            data: {
+              resultType: 'vector',
+              result: consumerName ? [{ metric: { ai_consumer: consumerName }, value: [0, '100'] }] : [],
+            },
+          }),
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, message: '', data: {} }) }
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    }) as any
+    const deps = getDeps()
+    deps.modelCatalog.upsert(
+      { model_key: 'qwen-turbo', display_name: 'Qwen Turbo', route_name: 'ai-route-qwen-turbo', enabled: 1, sort_order: 1 },
+      deps.clock(),
+    )
+
     const tk = await token()
+    // seed 一个系统并审批出 consumer，拿到其网关身份名供 Prometheus 向量对齐。
+    const { id, systemId } = seedApplication(deps)
+    await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctxId(id))
+    consumerName = deps.consumers.getBySystemId(systemId)?.consumer_name ?? ''
+    expect(consumerName).toBeTruthy()
+
     const r = await overview(authed('http://x/api/admin/overview?window=30d', 'GET', tk))
     expect(r.status).toBe(200)
     const b = await r.json()
+    expect(b.byBusinessSystem.length).toBeGreaterThan(0)
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     expect(b.byBusinessSystem.every((row: any) => 'system_id' in row)).toBe(true)
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const row = b.byBusinessSystem.find((x: any) => x.system_id === systemId)
+    expect(row).toBeTruthy()
+    expect(row.businessSystem).toBe('客服助手')
   })
 
   test('expiringSoon 基于当前权限到期日派生（含系统名）', async () => {
