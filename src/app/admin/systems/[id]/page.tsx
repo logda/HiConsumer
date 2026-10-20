@@ -4,19 +4,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import { adminApi, ApiError, clearToken } from '../../../components/api'
 import { StatusBadge, SystemStatusBadge, requestTypeLabel } from '../../../components/StatusBadge'
-import {
-  SummaryStats,
-  TrendChart,
-  MonthChart,
-  ByModelChart,
-  RequestsTrendChart,
-  RequestsMonthChart,
-  RequestsByModelChart,
-  type UsageSummary,
-  type ByModel,
-  type TsPoint,
-} from '../../../components/UsageCharts'
-import { ChartCard } from '../../../components/ChartCard'
+import { SummaryStats, type UsageSummary } from '../../../components/UsageCharts'
 
 interface SystemRow {
   id: number
@@ -90,8 +78,6 @@ interface DetailResp {
 }
 interface MetricsResp {
   summary: UsageSummary
-  byModel: ByModel[]
-  timeseries?: TsPoint[]
 }
 /** 模型目录行（GET /api/admin/models）；授权面板下拉仅列 enabled && route_name 项。 */
 interface ModelRow {
@@ -101,9 +87,6 @@ interface ModelRow {
   route_name: string | null
   enabled: number
 }
-
-type Granularity = 'hour' | 'day' | 'week' | 'month'
-const RANGE_SEC: Record<Granularity, number> = { hour: 2 * 86400, day: 30 * 86400, week: 84 * 86400, month: 365 * 86400 }
 
 function fmtTime(iso: string | null): string {
   return iso ? iso.replace('T', ' ').slice(0, 16) : '—'
@@ -133,9 +116,7 @@ export default function SystemDetailPage() {
   const [copyMsg, setCopyMsg] = useState<string | null>(null)
   // 用量
   const [metrics, setMetrics] = useState<MetricsResp | null>(null)
-  const [monthSeries, setMonthSeries] = useState<TsPoint[]>([])
   const [statsWindow, setStatsWindow] = useState('30d')
-  const [granularity, setGranularity] = useState<Granularity>('day')
   // 管理员授权面板（手动增/改期）
   const [models, setModels] = useState<ModelRow[]>([])
   const [grantModelId, setGrantModelId] = useState('')
@@ -193,26 +174,18 @@ export default function SystemDetailPage() {
   const loadMetrics = useCallback(async () => {
     if (consumerId == null) {
       setMetrics(null)
-      setMonthSeries([])
       return
     }
     try {
-      // end 对齐到整分钟：timeseries 走 query_range，缓存键含 start|end|step；若按秒取 now
-      // 则每次请求键都不同、CachingPromClient 永不命中。对齐后 TTL(默认60s)内可复用。
-      const end = Math.floor(Date.now() / 60_000) * 60
-      const start = end - RANGE_SEC[granularity]
-      const monthStart = end - RANGE_SEC.month
-      const base = `/api/admin/consumers/${consumerId}/metrics?window=${encodeURIComponent(statsWindow)}`
-      const [m, mm] = await Promise.all([
-        adminApi<MetricsResp>(`${base}&granularity=${granularity}&start=${start}&end=${end}`),
-        adminApi<MetricsResp>(`${base}&granularity=day&start=${monthStart}&end=${end}`),
-      ])
+      // 详情页仅保留用量概览摘要；完整趋势/分布图移入数据看板（SystemUsagePanel）。
+      const m = await adminApi<MetricsResp>(
+        `/api/admin/consumers/${consumerId}/metrics?window=${encodeURIComponent(statsWindow)}`,
+      )
       setMetrics(m)
-      setMonthSeries(mm.timeseries ?? [])
     } catch (err) {
       handleErr(err)
     }
-  }, [consumerId, statsWindow, granularity, handleErr])
+  }, [consumerId, statsWindow, handleErr])
 
   useEffect(() => {
     void loadMetrics()
@@ -349,10 +322,6 @@ export default function SystemDetailPage() {
   const failedSync = grants.filter((g) => g.sync_state === 'failed')
   // 可授权模型：仅 enabled 且已绑定路由（与后端 adminUpsertGrant 校验一致）。
   const grantable = models.filter((m) => m.enabled && m.route_name)
-  // 图表数据可用性（交由 ChartCard 承载 loading/empty）。
-  const hasTs = !!(metrics?.timeseries && metrics.timeseries.length > 0)
-  const hasMonth = monthSeries.length > 0
-  const hasByModel = !!(metrics && metrics.byModel.length > 0)
 
   return (
     <div>
@@ -626,7 +595,7 @@ export default function SystemDetailPage() {
         )}
       </div>
 
-      {/* 用量 */}
+      {/* 用量概览摘要；完整趋势/分布图见数据看板 */}
       <div className="card">
         <div className="row-between">
           <h2>用量概览</h2>
@@ -639,15 +608,9 @@ export default function SystemDetailPage() {
                 <option value="30d">近 30 天</option>
               </select>
             </label>
-            <label style={{ margin: 0 }}>
-              趋势粒度{' '}
-              <select value={granularity} onChange={(e) => setGranularity(e.target.value as Granularity)}>
-                <option value="hour">小时</option>
-                <option value="day">天</option>
-                <option value="week">周</option>
-                <option value="month">月</option>
-              </select>
-            </label>
+            <a className="btn btn-ghost btn-sm" href={`/admin/dashboard?system=${id}`}>
+              查看完整看板
+            </a>
           </div>
         </div>
         {consumerId == null ? (
@@ -658,34 +621,6 @@ export default function SystemDetailPage() {
           <div className="muted">加载中…</div>
         )}
       </div>
-
-      {/* 用量图表：Token 与调用量并列，统一用 ChartCard 承载 loading/empty。 */}
-      {consumerId != null && (
-        <>
-          <ChartCard title={`Token 趋势（${granularity}）`} loading={!metrics} empty={!hasTs}>
-            {metrics?.timeseries && <TrendChart data={metrics.timeseries} />}
-          </ChartCard>
-          <ChartCard title={`调用量趋势（${granularity}）`} loading={!metrics} empty={!hasTs}>
-            {metrics?.timeseries && <RequestsTrendChart data={metrics.timeseries} />}
-          </ChartCard>
-          <div className="grid-2">
-            <ChartCard title="Token 自然月视图" loading={!metrics} empty={!hasMonth}>
-              <MonthChart data={monthSeries} />
-            </ChartCard>
-            <ChartCard title="调用量自然月视图" loading={!metrics} empty={!hasMonth}>
-              <RequestsMonthChart data={monthSeries} />
-            </ChartCard>
-          </div>
-          <div className="grid-2">
-            <ChartCard title="Token 按模型分布" loading={!metrics} empty={!hasByModel}>
-              {metrics && <ByModelChart data={metrics.byModel} />}
-            </ChartCard>
-            <ChartCard title="调用量按模型分布" loading={!metrics} empty={!hasByModel}>
-              {metrics && <RequestsByModelChart data={metrics.byModel} />}
-            </ChartCard>
-          </div>
-        </>
-      )}
     </div>
   )
 }
