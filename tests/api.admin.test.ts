@@ -447,6 +447,15 @@ describe('总览', () => {
     expect(Array.isArray(b.topNByRequests)).toBe(true)
   })
 
+  test('overview byBusinessSystem 每行携带 system_id（供看板下钻）', async () => {
+    const tk = await token()
+    const r = await overview(authed('http://x/api/admin/overview?window=30d', 'GET', tk))
+    expect(r.status).toBe(200)
+    const b = await r.json()
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect(b.byBusinessSystem.every((row: any) => 'system_id' in row)).toBe(true)
+  })
+
   test('expiringSoon 基于当前权限到期日派生（含系统名）', async () => {
     const deps = getDeps()
     const tk = await token()

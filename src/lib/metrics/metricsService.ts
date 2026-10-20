@@ -235,21 +235,22 @@ export class MetricsService {
   /**
    * 按系统聚合 Token 总量：ai_consumer → consumers.system_id → systems.name。
    * 以**系统 ID** 为聚合键（系统更名不改变统计主体、同名不同系统不合并），仅用系统名称展示；
-   * 无法关联到系统的消费者归入单一 '未知' 桶。
+   * 无法关联到系统的消费者归入单一 '未知' 桶（system_id 为 null）。
+   * 返回行携带 system_id，供看板「按业务系统用量」行点击下钻。
    */
-  async overviewByBusinessSystem(window: string): Promise<{ businessSystem: string; total: number }[]> {
+  async overviewByBusinessSystem(window: string): Promise<{ businessSystem: string; total: number; system_id: number | null }[]> {
     const totals = await this.totalsByConsumer(window)
-    const bySystem = new Map<number | 'unknown', { name: string; total: number }>()
+    const bySystem = new Map<number | 'unknown', { id: number | null; name: string; total: number }>()
     for (const [consumerName, total] of totals) {
       const consumer = this.deps.consumers.getByConsumerName(consumerName)
       const system = consumer ? this.deps.systems.getById(consumer.system_id) : undefined
       const key = system ? system.id : 'unknown'
-      const entry = bySystem.get(key) ?? { name: system?.name ?? '未知', total: 0 }
+      const entry = bySystem.get(key) ?? { id: system ? system.id : null, name: system?.name ?? '未知', total: 0 }
       entry.total += total
       bySystem.set(key, entry)
     }
     return [...bySystem.values()]
-      .map(({ name, total }) => ({ businessSystem: name, total }))
+      .map(({ id, name, total }) => ({ businessSystem: name, total, system_id: id }))
       .sort((a, b) => b.total - a.total)
   }
 

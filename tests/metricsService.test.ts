@@ -192,8 +192,8 @@ describe('MetricsService', () => {
     const rows = await svc.overviewByBusinessSystem('30d')
     // agent-a(sys1 CRM)=100, agent-b(sys2 ERP)=50 → 按总量降序
     expect(rows).toEqual([
-      { businessSystem: 'CRM', total: 100 },
-      { businessSystem: 'ERP', total: 50 },
+      { businessSystem: 'CRM', total: 100, system_id: 1 },
+      { businessSystem: 'ERP', total: 50, system_id: 2 },
     ])
   })
 
@@ -215,8 +215,8 @@ describe('MetricsService', () => {
     const rows = await svc.overviewByBusinessSystem('30d')
     // 两个不同系统都叫 CRM → 按 ID 各自成行，不合并为 150
     expect(rows).toEqual([
-      { businessSystem: 'CRM', total: 100 },
-      { businessSystem: 'CRM', total: 50 },
+      { businessSystem: 'CRM', total: 100, system_id: 1 },
+      { businessSystem: 'CRM', total: 50, system_id: 2 },
     ])
   })
 
@@ -225,6 +225,6 @@ describe('MetricsService', () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const svc = new MetricsService({ prom: prom as any, consumers: { getByConsumerName: () => undefined } as any, systems: {} as any })
     const rows = await svc.overviewByBusinessSystem('30d')
-    expect(rows).toEqual([{ businessSystem: '未知', total: 150 }])
+    expect(rows).toEqual([{ businessSystem: '未知', total: 150, system_id: null }])
   })
 })
