@@ -1,8 +1,10 @@
 /**
- * GET /api/admin/overview?window=&topN=&soonDays=
- * 管理端总览：{topN, byBusinessSystem, topNByRequests, expiringSoon}。
- * - topN / byBusinessSystem / topNByRequests 来自 Prometheus（失败 → 502）；
+ * GET /api/admin/overview?window=&soonDays=
+ * 管理端总览：{byBusinessSystem, byBusinessSystemRequests, expiringSoon}。
+ * - byBusinessSystem / byBusinessSystemRequests 来自 Prometheus（失败 → 502）；
  * - expiringSoon 来自 DB：当前 active 权限中将在 soonDays(默认7) 内到期者，附所属系统名（方案§7 按系统归属）。
+ * 只提供按业务系统聚合，不再提供消费者级 TopN：消费者只是系统的网关身份，
+ * 未建档消费者（如探针）会污染消费者视图，看板统一按系统归属展示。
  */
 import { NextResponse } from 'next/server'
 import { getDeps } from '@/lib/deps'
@@ -18,10 +20,8 @@ export async function GET(request: Request): Promise<Response> {
 
   const url = new URL(request.url)
   const window = url.searchParams.get('window') ?? '30d'
-  const topN = Number(url.searchParams.get('topN') ?? '10')
   const soonDays = Number(url.searchParams.get('soonDays') ?? '7')
-  // 设上界，避免极大值使 horizon 过远 / 查询过重
-  const n = Number.isFinite(topN) && topN > 0 ? Math.min(Math.floor(topN), 100) : 10
+  // 设上界，避免极大值使 horizon 过远
   const days = Number.isFinite(soonDays) && soonDays > 0 ? Math.min(Math.floor(soonDays), 365) : 7
 
   // expiringSoon：DB 派生（基于当前权限到期日），独立于 Prometheus
@@ -45,12 +45,11 @@ export async function GET(request: Request): Promise<Response> {
     .sort((a, b) => String(a.expires_at).localeCompare(String(b.expires_at)))
 
   try {
-    const [topConsumers, byBusinessSystem, topNByRequests] = await Promise.all([
-      deps.metricsService.overviewTopN(window, n),
+    const [byBusinessSystem, byBusinessSystemRequests] = await Promise.all([
       deps.metricsService.overviewByBusinessSystem(window),
-      deps.metricsService.overviewTopNByRequests(window, n),
+      deps.metricsService.overviewByBusinessSystemRequests(window),
     ])
-    return NextResponse.json({ topN: topConsumers, byBusinessSystem, topNByRequests, expiringSoon })
+    return NextResponse.json({ byBusinessSystem, byBusinessSystemRequests, expiringSoon })
   } catch (err) {
     if (err instanceof Error && /invalid promql window/.test(err.message)) {
       return NextResponse.json({ error: `window 非法: ${window}` }, { status: 400 })

@@ -3,28 +3,14 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { adminApi, ApiError, clearToken } from './api'
-import {
-  SummaryStats,
-  TrendChart,
-  MonthChart,
-  ByModelChart,
-  RequestsTrendChart,
-  RequestsMonthChart,
-  RequestsByModelChart,
-  type UsageSummary,
-  type ByModel,
-  type TsPoint,
-} from './UsageCharts'
-import { ChartCard } from './ChartCard'
+import { UsageChartsPanel, RANGE_SEC, type Granularity } from './UsageChartsPanel'
+import type { UsageSummary, ByModel, TsPoint } from './UsageCharts'
 
 /**
- * 单系统用量看板（自包含）：解析系统的网关身份 → 拉取用量 → 渲染概览与图表。
- * 由数据看板下钻区复用；系统详情页不再内联图表（仅保留摘要 + 跳转）。
+ * 单系统用量看板（自包含）：解析系统的网关身份 → 拉取用量 → 渲染 UsageChartsPanel。
+ * 由数据看板「单系统」视图复用；系统详情页不再内联图表（仅保留摘要 + 跳转）。
  * consumer 为 null（未开通网关身份）时展示空态，不请求 metrics。
  */
-
-type Granularity = 'hour' | 'day' | 'week' | 'month'
-const RANGE_SEC: Record<Granularity, number> = { hour: 2 * 86400, day: 30 * 86400, week: 84 * 86400, month: 365 * 86400 }
 
 interface MetricsResp {
   summary: UsageSummary
@@ -115,62 +101,20 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
     return <div className="card muted">该系统尚未开通网关身份，无用量数据。</div>
   }
 
-  const hasTs = !!(metrics?.timeseries && metrics.timeseries.length > 0)
-  const hasMonth = monthSeries.length > 0
-  const hasByModel = !!(metrics && metrics.byModel.length > 0)
   // 拉取失败时不再让图表骨架无限「加载中」，改由概览卡内的错误提示 + 重试承载。
-  const chartLoading = !metrics && !metricsError
+  const loading = !metrics && !metricsError
 
   return (
-    <>
-      <div className="card">
-        <div className="row-between">
-          <h2 style={{ margin: 0 }}>用量概览</h2>
-          <label style={{ margin: 0 }}>
-            趋势粒度{' '}
-            <select value={granularity} onChange={(e) => setGranularity(e.target.value as Granularity)}>
-              <option value="hour">小时</option>
-              <option value="day">天</option>
-              <option value="week">周</option>
-              <option value="month">月</option>
-            </select>
-          </label>
-        </div>
-        {metricsError && (
-          <div className="alert alert-error" style={{ marginTop: 12 }}>
-            {metricsError}{' '}
-            <button className="btn-ghost btn-sm" onClick={() => void loadMetrics()}>
-              重试
-            </button>
-          </div>
-        )}
-        <div style={{ marginTop: 12 }}>
-          {metrics ? <SummaryStats s={metrics.summary} /> : <div className="muted">{chartLoading ? '加载中…' : '暂无数据'}</div>}
-        </div>
-      </div>
-
-      <ChartCard title={`Token 趋势（${granularity}）`} loading={chartLoading} empty={!hasTs}>
-        {metrics?.timeseries && <TrendChart data={metrics.timeseries} />}
-      </ChartCard>
-      <ChartCard title={`调用量趋势（${granularity}）`} loading={chartLoading} empty={!hasTs}>
-        {metrics?.timeseries && <RequestsTrendChart data={metrics.timeseries} />}
-      </ChartCard>
-      <div className="grid-2">
-        <ChartCard title="Token 自然月视图" loading={chartLoading} empty={!hasMonth}>
-          <MonthChart data={monthSeries} />
-        </ChartCard>
-        <ChartCard title="调用量自然月视图" loading={chartLoading} empty={!hasMonth}>
-          <RequestsMonthChart data={monthSeries} />
-        </ChartCard>
-      </div>
-      <div className="grid-2">
-        <ChartCard title="Token 按模型分布" loading={chartLoading} empty={!hasByModel}>
-          {metrics && <ByModelChart data={metrics.byModel} />}
-        </ChartCard>
-        <ChartCard title="调用量按模型分布" loading={chartLoading} empty={!hasByModel}>
-          {metrics && <RequestsByModelChart data={metrics.byModel} />}
-        </ChartCard>
-      </div>
-    </>
+    <UsageChartsPanel
+      summary={metrics?.summary ?? null}
+      byModel={metrics?.byModel ?? []}
+      timeseries={metrics?.timeseries ?? []}
+      monthSeries={monthSeries}
+      granularity={granularity}
+      onGranularityChange={setGranularity}
+      metricsError={metricsError}
+      onRetry={() => void loadMetrics()}
+      loading={loading}
+    />
   )
 }

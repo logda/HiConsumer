@@ -6,6 +6,7 @@ import { POST as approve } from '@/app/api/admin/applications/[id]/approve/route
 import { POST as reject } from '@/app/api/admin/applications/[id]/reject/route'
 import { GET as listConsumers } from '@/app/api/admin/consumers/route'
 import { GET as consumerMetrics } from '@/app/api/admin/consumers/[id]/metrics/route'
+import { GET as globalMetrics } from '@/app/api/admin/metrics/global/route'
 import { GET as getCredential } from '@/app/api/admin/consumers/[id]/credential/route'
 import { POST as revokeGrant } from '@/app/api/admin/consumers/[id]/grants/[grantId]/revoke/route'
 import { GET as listModels, POST as createModel } from '@/app/api/admin/models/route'
@@ -397,6 +398,36 @@ describe('消费者', () => {
   })
 })
 
+describe('全局用量（整体看板）', () => {
+  test('GET metrics/global→200 {summary, byModel}；带 granularity+start+end→附 timeseries', async () => {
+    const tk = await token()
+    const r = await globalMetrics(authed('http://x/api/admin/metrics/global?window=30d', 'GET', tk))
+    expect(r.status).toBe(200)
+    const body = await r.json()
+    expect(body.summary).toHaveProperty('inputToken')
+    expect(Array.isArray(body.byModel)).toBe(true)
+    expect('timeseries' in body).toBe(false) // 未带 granularity/start/end 不附序列
+
+    const r2 = await globalMetrics(
+      authed('http://x/api/admin/metrics/global?granularity=day&start=1790726400&end=1790812800', 'GET', tk),
+    )
+    expect(r2.status).toBe(200)
+    const b2 = await r2.json()
+    expect(Array.isArray(b2.timeseries)).toBe(true)
+  })
+
+  test('metrics/global 非法 granularity→400; 非法 start/end→400; 未授权→401', async () => {
+    const tk = await token()
+    expect((await globalMetrics(authed('http://x/api/admin/metrics/global?granularity=bogus', 'GET', tk))).status).toBe(400)
+    expect(
+      (await globalMetrics(authed('http://x/api/admin/metrics/global?granularity=day&start=abc&end=def', 'GET', tk))).status,
+    ).toBe(400)
+    expect(
+      (await globalMetrics(asReq(new Request('http://x/api/admin/metrics/global', { method: 'GET' })))).status,
+    ).toBe(401)
+  })
+})
+
 describe('模型目录', () => {
   test('POST 新增→201; GET 含新项; PATCH 禁用→200 且 enabled=0', async () => {
     const tk = await token()
@@ -429,22 +460,23 @@ describe('模型目录', () => {
 })
 
 describe('总览', () => {
-  test('GET overview→200 {topN, byBusinessSystem, expiringSoon}', async () => {
+  test('GET overview→200 {byBusinessSystem, byBusinessSystemRequests, expiringSoon}', async () => {
     const tk = await token()
     const r = await overview(authed('http://x/api/admin/overview?window=30d', 'GET', tk))
     expect(r.status).toBe(200)
     const body = await r.json()
-    expect(Array.isArray(body.topN)).toBe(true)
     expect(Array.isArray(body.byBusinessSystem)).toBe(true)
+    expect(Array.isArray(body.byBusinessSystemRequests)).toBe(true)
     expect(Array.isArray(body.expiringSoon)).toBe(true)
   })
 
-  test('overview 含 topNByRequests', async () => {
+  test('overview 不再返回消费者级 topN/topNByRequests（看板只按系统聚合）', async () => {
     const tk = await token()
     const r = await overview(authed('http://x/api/admin/overview?window=30d', 'GET', tk))
     expect(r.status).toBe(200)
     const b = await r.json()
-    expect(Array.isArray(b.topNByRequests)).toBe(true)
+    expect('topN' in b).toBe(false)
+    expect('topNByRequests' in b).toBe(false)
   })
 
   test('overview byBusinessSystem 每行携带 system_id（供看板下钻）', async () => {

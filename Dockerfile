@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # 多阶段构建：deps(装依赖/编译原生模块) → builder(next build) → runner(standalone 最小运行时)
 
 ##### 1) deps：安装依赖。better-sqlite3 为原生模块，alpine(musl) 下需从源码编译 #####
@@ -25,7 +24,7 @@ ENV NODE_ENV=production \
     PORT=3000 \
     HOSTNAME=0.0.0.0
 
-# 非 root 运行
+# 保留 nextjs(1001) 账户仅用于 COPY --chown 的文件归属；运行时用户见文末 USER。
 RUN addgroup -S nodejs -g 1001 && adduser -S nextjs -u 1001 -G nodejs
 
 # standalone 产物（含 server.js 与精简 node_modules）+ 前端静态资源
@@ -45,7 +44,10 @@ COPY --from=deps --chown=nextjs:nodejs /app/node_modules/better-sqlite3 ./node_m
 # Dockerfile VOLUME 会创建匿名卷、干扰编排且有误删数据风险（M7）。
 RUN mkdir -p /data && chown -R nextjs:nodejs /data
 
-USER nextjs
+# 生产 deployment 未注入 securityContext（无 runAsUser / fsGroup），PVC 卷以 root 属主
+# 挂载，非 root 进程写不了 /data/app.sqlite（SQLITE_CANTOPEN）。故以 root 运行直接写卷。
+# 若后续 deployment 补上 fsGroup: 1001 + runAsUser: 1001，可回退为 USER nextjs。
+USER root
 EXPOSE 3000
 # 启动 server.js 会触发 instrumentation.register()，进而拉起内嵌 Reaper（到期自动失效）。
 CMD ["node", "server.js"]

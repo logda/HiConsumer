@@ -1,0 +1,7 @@
+# 运行时/构建产物，勿提交
+# dist: build.sh 导出的离线镜像包（体积大）
+dist/
+# data: 网关配置即文件（含 secrets）
+data/
+# prometheus-data: Prometheus TSDB
+prometheus-data/
