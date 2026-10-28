@@ -243,6 +243,26 @@ describe('MetricsService', () => {
     const rows = await svc.overviewByBusinessSystem('30d')
     expect(rows).toEqual([{ businessSystem: '未知', total: 150, system_id: null }])
   })
+
+  test('overviewByBusinessSystem 外部接入消费者用量按 system_id 归入系统行（读路径零改动即生效）', async () => {
+    // 回归钉桩：外部消费者与平台消费者共用同一读路径（ai_consumer → system_id → name），
+    // 只要 consumers 表有该名字，用量即自动从「未知」桶归入系统行，无需任何看板代码改动。
+    const prom = fakeProm({ [M_INPUT]: { resultType: 'vector', result: [
+      { metric: { ai_consumer: 'ext-agent' }, value: [1790812800, '120'] },
+    ] } })
+    const consumers = {
+      getByConsumerName: (name: string) => (name === 'ext-agent' ? { system_id: 9 } : undefined),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any
+    const systems = {
+      getById: (id: number) => (id === 9 ? { id: 9, name: '外部系统' } : undefined),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any
+    const svc = new MetricsService({ prom: prom as any, consumers, systems })
+    expect(await svc.overviewByBusinessSystem('30d')).toEqual([
+      { businessSystem: '外部系统', total: 120, system_id: 9 },
+    ])
+  })
 })
 
 describe('MetricsService 全局聚合（整体看板）', () => {

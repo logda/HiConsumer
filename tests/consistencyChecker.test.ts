@@ -178,4 +178,16 @@ describe('ConsistencyChecker.check', () => {
     expect(c.stub.added).toEqual([])
     expect(c.stub.removed).toEqual([])
   })
+
+  test('外部接入消费者出现在受管路由名单中 → 既不补写也绝不移除（只读，不动网关）', async () => {
+    // ext-agent 是已认领的外部消费者（无 grants），Higress 侧把它挂在受管路由 r-turbo 上。
+    // 巡检绝不能因为「本地已知但无 present 权限」就把它当 stale 从网关删除（spec §5：外部系统绝不动网关）。
+    const c = mk({ 'r-turbo': ['ext-agent'] })
+    const systemId = c.systems.insert({ system_code: 'EXT', name: '外部', owner_name: 'o', owner_empno: 'e', status: 'active', origin: 'external' }, NOW)
+    c.consumers.reserve({ system_id: systemId, consumer_name: 'ext-agent', status: 'active', origin: 'external', created_at: NOW })
+    const r = await c.checker.check()
+    expect(c.stub.added).toEqual([])
+    expect(c.stub.removed).toEqual([]) // 关键：外部消费者不被当作 stale 移除
+    expect(r.drifts).toEqual([]) // 合法存在于网关，不产生漂移告警
+  })
 })

@@ -260,3 +260,25 @@ describe('RouteGrantService.trigger', () => {
     expect(c.calls.add).toEqual([[c.rTurbo, 'agent-order']])
   })
 })
+
+describe('RouteGrantService — 外部消费者同步兜底短路（spec §5）', () => {
+  test('origin=external 即使被人为置于会触发网关调用的待同步态，processAll 也零调用且不改写同步态', async () => {
+    const c = mk()
+    const systemId = c.systems.insert({ system_code: 'EXT', name: '外部', owner_name: 'o', owner_empno: 'e', status: 'active', origin: 'external' }, NOW)
+    const cid = c.consumers.reserve({ system_id: systemId, consumer_name: 'ext-agent', status: 'active', origin: 'external', created_at: NOW })
+    // 兜底防御验证：人为把外部消费者置成「若按平台逻辑会触发 createConsumer」的待同步态
+    // （active + 有 credential + failed + desired>synced）。正常流程绝不会产生此态。
+    c.db.prepare("UPDATE consumers SET credential='sk-ext-never-used', sync_state='failed', desired_version=1 WHERE id=?").run(cid)
+    const r = await c.svc.processAll('admin')
+    // 外部消费者绝不触发任何网关调用（createConsumer/deleteConsumer/addToRouteAllow/removeFromRouteAllow 均未发生）。
+    expect(c.calls.create).toEqual([])
+    expect(c.calls.delete).toEqual([])
+    expect(c.calls.add).toEqual([])
+    expect(c.calls.remove).toEqual([])
+    // 同步态未被改写（既未 markSynced 追平，也未 markSyncFailed）。
+    const after = c.consumers.getById(cid)!
+    expect(after.sync_state).toBe('failed')
+    expect(after.desired_version).toBe(1)
+    expect(r).toEqual(EMPTY)
+  })
+})

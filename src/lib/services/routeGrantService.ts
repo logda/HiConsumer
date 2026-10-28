@@ -128,6 +128,9 @@ export class RouteGrantService {
   private async syncConsumers(actor: string, now: string, result: SyncResult): Promise<void> {
     const { consumers, console, audit } = this.deps
     for (const c of consumers.listPendingSync()) {
+      // 外部接入消费者只读：永不产生同步待办，此处为兜底防御（spec §5）——即使被人为置于
+      // pending/failed 待同步态，也绝不为它开通/撤销网关身份或增删路由准入。
+      if (c.origin === 'external') continue
       const desiredVersion = c.desired_version
       try {
         if (c.status === 'revoked') {

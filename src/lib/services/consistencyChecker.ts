@@ -141,6 +141,9 @@ export class ConsistencyChecker {
         if (present.has(name) || defer.has(name) || seen.has(name)) continue
         seen.add(name)
         const known = consumers.getByConsumerName(name)
+        // 外部接入消费者只读：其身份合法存在于网关、由 Higress 侧管理；虽已录入本地 consumers 表（故 known），
+        // 但本地无 present 权限也绝不当作 stale 移除，否则会从共享路由删除外部身份、打断其业务（spec §5/§7）。
+        if (known?.origin === 'external') continue
         if (known) {
           // 明确归属本系统消费者、但本地已非 present（撤销/到期/停用）→ 移除
           try {
