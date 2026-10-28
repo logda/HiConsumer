@@ -23,13 +23,13 @@ describe('parseRetentionDays — Prometheus storageRetention 时长串 → 天',
     expect(parseRetentionDays(' 45d ')).toBe(45) // 前后空白容错
   })
 
-  test('复合 model.Duration 逐段累加（runtimeinfo 可返回 8w4d/1y2w 等，M-3）', () => {
-    expect(parseRetentionDays('8w4d')).toBe(60) // Prometheus 60d 的复合写法
+  test('复合时长逐段累加（model.Duration 可产出日以下残差，解析器须兼容任意合法段序列）', () => {
+    expect(parseRetentionDays('1d12h')).toBe(1) // 1.5d → 1（日以下残差的典型形态）
+    expect(parseRetentionDays('15d12h')).toBe(15) // 15.5d 向下取整
+    expect(parseRetentionDays('8w4d')).toBe(60) // 多段累加：8*7+4=60d
     expect(parseRetentionDays('2w')).toBe(14)
     expect(parseRetentionDays('1w2d')).toBe(9)
     expect(parseRetentionDays('1y2w')).toBe(379) // 365 + 14
-    expect(parseRetentionDays('15d12h')).toBe(15) // 15.5d 向下取整
-    expect(parseRetentionDays('1d12h')).toBe(1) // 1.5d → 1
   })
 
   test('不足 1 天 / 非法 / 空 / 段间杂字符 → null（best-effort，交回退到 configured）', () => {

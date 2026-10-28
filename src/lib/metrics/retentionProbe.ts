@@ -34,10 +34,11 @@ const SEGMENT_RE = /(\d+(?:\.\d+)?)(ms|s|m|h|d|w|y)/g
 
 /**
  * 解析 Prometheus `storageRetention` 时长串 → 天（向下取整）。
- * runtimeinfo 的 storageRetention 由 model.Duration 序列化，可能是单一单位（'15d'/'5184000000ms'）
- * 或复合形态（'8w4d'=60d、'1y2w'），故按「相邻多段累加」解析：逐段换算为整数毫秒求和，再一次性
- * 除以 86400000 取整天——以 ms 为公分母避免倒数乘法的浮点漂移（5184000000ms 精确得 60，非 59）。
- * 段间有空隙 / 前后有杂字符 / 无任何段 / 不足 1 天，一律返回 null，交回退到配置值（best-effort）。
+ * runtimeinfo 的 storageRetention 由 model.Duration 序列化，通常是单一单位（'15d'/'60d'/'5184000000ms'），
+ * 但也可能带日以下残差而呈复合形态（如 '1d12h'）；序列化细节随版本而变、不应假定，故按「相邻多段累加」
+ * 稳健解析：逐段换算为整数毫秒求和，再一次性除以 86400000 取整天——以 ms 为公分母避免倒数乘法的浮点漂移
+ * （5184000000ms 精确得 60，非 59）。段间有空隙 / 前后有杂字符 / 无任何段 / 不足 1 天，一律返回 null，
+ * 交回退到配置值（best-effort）。
  */
 export function parseRetentionDays(raw: string): number | null {
   const text = raw.trim()

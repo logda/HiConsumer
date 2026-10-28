@@ -53,7 +53,7 @@ export interface Deps {
   dailyUsage: DailyUsageRepo
   /** 日汇总采集器：把 Prometheus 已闭合日 increase() 物化写入 dailyUsage（仅装配，由调度器驱动）。 */
   usageRollupCollector: UsageRollupCollector
-  /** 日汇总调度器（仅构造，不启动）；由 instrumentation.register() start 并 fire-and-forget runBootstrap。 */
+  /** 日汇总调度器（仅构造，不启动）；由 instrumentation.register() start，并按 bootstrap_status 分流追赶入口（complete→runReconcile，否则→runBootstrap）。 */
   usageRollupScheduler: UsageRollupScheduler
   /** 看板读取服务：稳态读日汇总，bootstrap 未 complete 时回退实时 metricsService。 */
   usageQueryService: UsageQueryService
