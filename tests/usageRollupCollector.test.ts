@@ -348,11 +348,11 @@ describe('UsageRollupCollector — 影子校验', () => {
     const { repo, collector } = makeCollector(prom)
     seedDay(repo, { input: 0, output: 0, requests: 0, service: 0, first: 0 })
     const live = liveOf({ inputToken: 0, outputToken: 0, requests: 0, avgServiceMs: null, avgFirstTokenMs: null })
-    await expect(collector.validateAgainstLive(live, 'bogus')).rejects.toThrow(/unsupported validation window/)
+    await expect(collector.validateAgainstLive(live, 'bogus')).rejects.toThrow(/unsupported window/)
     // 原型链键（如 'constructor'）不得被当作窗口词命中
-    await expect(collector.validateAgainstLive(live, 'constructor')).rejects.toThrow(/unsupported validation window/)
+    await expect(collector.validateAgainstLive(live, 'constructor')).rejects.toThrow(/unsupported window/)
     // 0d 非法
-    await expect(collector.validateAgainstLive(live, '0d')).rejects.toThrow(/unsupported validation window/)
+    await expect(collector.validateAgainstLive(live, '0d')).rejects.toThrow(/unsupported window/)
   })
 
   test('请求数为 0 时均值两侧均 null → 视为一致 pass=true', async () => {

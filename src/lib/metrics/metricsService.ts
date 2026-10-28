@@ -220,6 +220,31 @@ function mergeTimeseries(
     .map((ts) => ({ ts, input: inMap.get(ts) ?? 0, output: outMap.get(ts) ?? 0, requests: reqMap.get(ts) ?? 0 }))
 }
 
+/**
+ * 把 consumer→值 映射按系统 ID 聚合为展示行并降序（纯函数，MetricsService 与 UsageQueryService 共用）：
+ * ai_consumer → consumers.system_id → systems.name。以**系统 ID** 为聚合键（系统更名不改变统计主体、
+ * 同名不同系统不合并），仅用系统名称展示；无法关联到系统的消费者归入单一 '未知' 桶（system_id 为 null）。
+ * 抽出为导出纯函数以避免查询服务逐字重写同构映射（R1），保持单一聚合口径。
+ */
+export function aggregateBySystem(
+  byConsumer: Map<string, number>,
+  consumers: ConsumersPort,
+  systems: SystemsPort,
+): SystemUsageRow[] {
+  const bySystem = new Map<number | 'unknown', { id: number | null; name: string; total: number }>()
+  for (const [consumerName, total] of byConsumer) {
+    const consumer = consumers.getByConsumerName(consumerName)
+    const system = consumer ? systems.getById(consumer.system_id) : undefined
+    const key = system ? system.id : 'unknown'
+    const entry = bySystem.get(key) ?? { id: system ? system.id : null, name: system?.name ?? '未知', total: 0 }
+    entry.total += total
+    bySystem.set(key, entry)
+  }
+  return [...bySystem.values()]
+    .map(({ id, name, total }) => ({ businessSystem: name, total, system_id: id }))
+    .sort((a, b) => b.total - a.total)
+}
+
 export class MetricsService {
   constructor(private deps: MetricsServiceDeps) {}
 
@@ -326,20 +351,9 @@ export class MetricsService {
     return this.rowsBySystem(byConsumer)
   }
 
-  /** consumer→值 映射按系统 ID 聚合为展示行并降序（两种按系统聚合共用；消费者级 TopN 已随看板改版移除）。 */
+  /** consumer→值 映射按系统 ID 聚合为展示行并降序（委托导出纯函数 aggregateBySystem，保持单一口径）。 */
   private rowsBySystem(byConsumer: Map<string, number>): SystemUsageRow[] {
-    const bySystem = new Map<number | 'unknown', { id: number | null; name: string; total: number }>()
-    for (const [consumerName, total] of byConsumer) {
-      const consumer = this.deps.consumers.getByConsumerName(consumerName)
-      const system = consumer ? this.deps.systems.getById(consumer.system_id) : undefined
-      const key = system ? system.id : 'unknown'
-      const entry = bySystem.get(key) ?? { id: system ? system.id : null, name: system?.name ?? '未知', total: 0 }
-      entry.total += total
-      bySystem.set(key, entry)
-    }
-    return [...bySystem.values()]
-      .map(({ id, name, total }) => ({ businessSystem: name, total, system_id: id }))
-      .sort((a, b) => b.total - a.total)
+    return aggregateBySystem(byConsumer, this.deps.consumers, this.deps.systems)
   }
 
   private async scalar(metric: string, name: string, window: string): Promise<number> {

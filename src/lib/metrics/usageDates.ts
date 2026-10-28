@@ -99,3 +99,16 @@ export function contiguousRuns(dates: string[]): { from: string; to: string }[] 
   if (from !== null) runs.push({ from, to: prev! })
   return runs
 }
+
+/**
+ * UI 窗口词/裸时长 → 天数：day/week/month → 1/7/30，'Nd' → N。
+ * 采集器（影子校验闭合日区间）与查询服务（统计窗口天数）共用，保持单一口径。
+ * 用 Object.hasOwn 避免原型链键（如 'constructor'）误命中；裸时长拒绝 0d；非法值抛错（fail-fast）。
+ */
+export function windowDays(window: string): number {
+  const words: Record<string, number> = { day: 1, week: 7, month: 30 }
+  if (Object.hasOwn(words, window)) return words[window]
+  const m = /^([1-9]\d*)d$/.exec(window)
+  if (m) return Number(m[1])
+  throw new Error(`unsupported window: ${window}`)
+}

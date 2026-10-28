@@ -8,7 +8,7 @@
 import type { PromData } from './prometheusClient'
 import { M_INPUT, M_OUTPUT, M_COUNT, M_SERVICE, M_FIRST, type PromPort } from './metricsService'
 import type { DailyUsageFact, DailyUsageRepo } from '../db/dailyUsage.repo'
-import { DAY_MS, zonedMidnightIso, zonedDateOf, addDays, dateSeq } from './usageDates'
+import { DAY_MS, zonedMidnightIso, zonedDateOf, addDays, dateSeq, windowDays } from './usageDates'
 
 /** 上游保留期探测器：返回可恢复天数；不可探测（版本不支持/失败）→ null。 */
 export interface RetentionProbe {
@@ -104,15 +104,7 @@ function zeroFact(usageDate: string, consumer: string, model: string): DailyUsag
   }
 }
 
-/** UI 窗口词/裸时长 → 天数（仅用于影子校验的闭合日区间换算）。
- * 用 Object.hasOwn 避免原型链键（如 'constructor'）误命中；裸时长拒绝 0d。 */
-function windowDays(window: string): number {
-  const words: Record<string, number> = { day: 1, week: 7, month: 30 }
-  if (Object.hasOwn(words, window)) return words[window]
-  const m = /^([1-9]\d*)d$/.exec(window)
-  if (m) return Number(m[1])
-  throw new Error(`unsupported validation window: ${window}`)
-}
+/** UI 窗口词/裸时长 → 天数（仅用于影子校验的闭合日区间换算）已抽至 usageDates.windowDays 共享。 */
 
 export class UsageRollupCollector {
   constructor(private deps: CollectorDeps) {}
