@@ -1,20 +1,18 @@
 /**
- * GET /api/admin/metrics/global?window=&granularity=&start=&end=
- * 整体看板：全体消费者用量聚合（不按 ai_consumer 过滤）：{summary, byModel}；
- * 带 granularity+start+end 时附 {timeseries}。window 默认 30d；granularity 须为 hour|day|week|month。
- * 校验/错误处理与 consumers/[id]/metrics 一致：非法参数 → 400，Prometheus 异常 → 502。
+ * GET /api/admin/metrics/global?window=&granularity=
+ * 整体看板：全体消费者用量聚合，由 UsageQueryService 供数（bootstrap complete 后只读 SQLite 日汇总，
+ * 未 complete 回退实时 Prometheus，spec §12.1）。响应 {summary, byModel, timeseries, monthSeries, freshness}。
+ * window 默认 30d；granularity 须为 day|week|month（默认 day，不再接受 hour）；start/end 已废弃、忽略不解析。
+ * 参数非法 → 400；仅 live 回退期的 Prometheus 上游异常 → 502；其余（SQLite 等）→ 500。
  */
 import { NextResponse } from 'next/server'
 import { getDeps } from '@/lib/deps'
 import { admin } from '@/lib/auth/adminRoute'
-import type { Granularity } from '@/lib/metrics/metricsService'
+import type { Granularity } from '@/lib/services/usageQueryService'
+import { windowDays } from '@/lib/metrics/usageDates'
+import { PrometheusError } from '@/lib/metrics/prometheusClient'
 
-const GRANULARITIES = new Set<Granularity>(['hour', 'day', 'week', 'month'])
-
-/** start/end 接受纯数字 unix 秒，或可被 Date.parse 解析的 RFC3339 字符串。 */
-function isTimeParam(v: string): boolean {
-  return /^\d+$/.test(v) || !Number.isNaN(Date.parse(v))
-}
+const GRANULARITIES = new Set<Granularity>(['day', 'week', 'month'])
 
 // 依赖运行时 DB/config，禁止构建期静态预渲染（与其他运行时 GET 路由一致）。
 export const dynamic = 'force-dynamic'
@@ -26,31 +24,25 @@ export async function GET(request: Request): Promise<Response> {
 
   const url = new URL(request.url)
   const window = url.searchParams.get('window') ?? '30d'
-  const granularity = url.searchParams.get('granularity')
-  const start = url.searchParams.get('start')
-  const end = url.searchParams.get('end')
-  if (granularity !== null && !GRANULARITIES.has(granularity as Granularity)) {
-    return NextResponse.json({ error: 'granularity 须为 hour|day|week|month' }, { status: 400 })
+  const granularity = url.searchParams.get('granularity') ?? 'day'
+  if (!GRANULARITIES.has(granularity as Granularity)) {
+    return NextResponse.json({ error: 'granularity 须为 day|week|month' }, { status: 400 })
+  }
+  // 前置窗口校验：repo/live 两路径的错误词不同（unsupported window / invalid promql window），统一在此 400
+  try {
+    windowDays(window)
+  } catch {
+    return NextResponse.json({ error: `window 非法: ${window}` }, { status: 400 })
   }
 
   try {
-    const result: Record<string, unknown> = {
-      summary: await deps.metricsService.globalSummary(window),
-      byModel: await deps.metricsService.globalByModel(window),
-    }
-    if (granularity && start && end) {
-      // start/end 为 unix 秒或 RFC3339；非法直接 400，避免误报为上游故障
-      if (!isTimeParam(start) || !isTimeParam(end)) {
-        return NextResponse.json({ error: 'start/end 非法（须为 unix 秒或 RFC3339）' }, { status: 400 })
-      }
-      result.timeseries = await deps.metricsService.globalTimeseries(granularity as Granularity, start, end)
-    }
-    return NextResponse.json(result)
+    return NextResponse.json(await deps.usageQueryService.globalView(window, granularity as Granularity))
   } catch (err) {
-    if (err instanceof Error && /invalid promql window/.test(err.message)) {
-      return NextResponse.json({ error: `window 非法: ${window}` }, { status: 400 })
+    if (err instanceof PrometheusError) {
+      console.error('[api] global metrics live fallback failed', err)
+      return NextResponse.json({ error: '用量查询失败（Prometheus 异常）' }, { status: 502 })
     }
     console.error('[api] global metrics failed', err)
-    return NextResponse.json({ error: '用量查询失败（Prometheus 异常）' }, { status: 502 })
+    return NextResponse.json({ error: '用量查询失败' }, { status: 500 })
   }
 }

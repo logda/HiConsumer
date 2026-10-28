@@ -21,6 +21,7 @@ import { POST as retryGrants } from '@/app/api/admin/grants/retry/route'
 import { GET as listExternalConsumers } from '@/app/api/admin/external-consumers/route'
 import { POST as importExternalConsumer } from '@/app/api/admin/external-consumers/import/route'
 import { GET as publicSystems } from '@/app/api/systems/route'
+import type { DailyUsageFact } from '@/lib/db/dailyUsage.repo'
 
 // route 惰性调 getDeps()→loadConfig()；备齐 env + 内存库隔离。
 process.env.SQLITE_PATH = ':memory:'
@@ -381,52 +382,113 @@ describe('消费者', () => {
     expect(await r.json()).toEqual({ credential: null })
   })
 
-  test('metrics→200 {summary, byModel}; 非法 start/end→400', async () => {
+  test('metrics→200 新契约 {summary,byModel,timeseries,monthSeries,freshness}；start/end 被忽略', async () => {
     const deps = getDeps()
     const { id, systemId } = seedApplication(deps)
     const tk = await token()
     await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctxId(id))
     const consumerId = deps.consumers.getBySystemId(systemId)!.id
-    const r = await consumerMetrics(authed(`http://x/api/admin/consumers/${consumerId}/metrics?window=30d`, 'GET', tk), ctxId(consumerId))
+    const r = await consumerMetrics(
+      authed(`http://x/api/admin/consumers/${consumerId}/metrics?window=30d&start=abc&end=def`, 'GET', tk),
+      ctxId(consumerId),
+    )
     expect(r.status).toBe(200)
     const body = await r.json()
     expect(body.summary).toHaveProperty('inputToken')
     expect(Array.isArray(body.byModel)).toBe(true)
+    expect(Array.isArray(body.timeseries)).toBe(true)
+    expect(Array.isArray(body.monthSeries)).toBe(true)
+    expect(body.freshness).toMatchObject({ status: 'live-bootstrap' }) // 未回填 → live 回退（spec §12.1.2）
+  })
 
-    const bad = await consumerMetrics(
-      authed(`http://x/api/admin/consumers/${consumerId}/metrics?granularity=day&start=abc&end=def`, 'GET', tk),
-      ctxId(consumerId),
-    )
-    expect(bad.status).toBe(400)
+  test('metrics bootstrap complete→数值来自 SQLite 日汇总（按 consumer_name 过滤）', async () => {
+    const deps = getDeps()
+    const { id, systemId } = seedApplication(deps)
+    const tk = await token()
+    await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctxId(id))
+    const consumerId = deps.consumers.getBySystemId(systemId)!.id
+    const name = deps.consumers.getById(consumerId)!.consumer_name
+    const fact = (consumer_name: string, input_tokens: number): DailyUsageFact => ({
+      usage_date: '2026-10-27',
+      consumer_name,
+      model: 'qwen-turbo',
+      input_tokens,
+      output_tokens: 50,
+      request_count: 10,
+      service_duration_ms: 2000,
+      first_token_duration_ms: 500,
+    })
+    deps.dailyUsage.replaceDaily('2026-10-27', [fact(name, 100), fact('other-consumer', 999)], '2026-10-27T23:00:00.000Z')
+    deps.dailyUsage.setState({ bootstrap_status: 'complete', last_success_at: '2026-10-28T02:10:00.000Z', last_error: null }, '2026-10-28T02:10:00.000Z')
+
+    const r = await consumerMetrics(authed(`http://x/api/admin/consumers/${consumerId}/metrics?window=30d`, 'GET', tk), ctxId(consumerId))
+    expect(r.status).toBe(200)
+    const body = await r.json()
+    expect(body.summary).toMatchObject({ inputToken: 100, outputToken: 50, requests: 10 }) // other-consumer 的 999 不计入
+    expect(body.freshness).toMatchObject({ dataThrough: '2026-10-27', availableFrom: '2026-10-27' })
+    expect(body.byModel).toEqual([{ model: 'qwen-turbo', input: 100, output: 50, requests: 10 }])
+  })
+
+  test('metrics granularity=hour→400；非法 granularity→400；非法 window→400；未授权→401', async () => {
+    const deps = getDeps()
+    const { id, systemId } = seedApplication(deps)
+    const tk = await token()
+    await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctxId(id))
+    const consumerId = deps.consumers.getBySystemId(systemId)!.id
+    const base = `http://x/api/admin/consumers/${consumerId}/metrics`
+    expect((await consumerMetrics(authed(`${base}?granularity=hour`, 'GET', tk), ctxId(consumerId))).status).toBe(400)
+    expect((await consumerMetrics(authed(`${base}?granularity=bogus`, 'GET', tk), ctxId(consumerId))).status).toBe(400)
+    expect((await consumerMetrics(authed(`${base}?window=99999d`, 'GET', tk), ctxId(consumerId))).status).toBe(400)
+    expect((await consumerMetrics(authed(`${base}?window=abc`, 'GET', tk), ctxId(consumerId))).status).toBe(400)
+    expect(
+      (await consumerMetrics(asReq(new Request(base, { method: 'GET' })), ctxId(consumerId))).status,
+    ).toBe(401)
   })
 })
 
 describe('全局用量（整体看板）', () => {
-  test('GET metrics/global→200 {summary, byModel}；带 granularity+start+end→附 timeseries', async () => {
+  test('GET metrics/global→200 新契约 {summary,byModel,timeseries,monthSeries,freshness}；start/end 被忽略', async () => {
     const tk = await token()
-    const r = await globalMetrics(authed('http://x/api/admin/metrics/global?window=30d', 'GET', tk))
+    const r = await globalMetrics(authed('http://x/api/admin/metrics/global?window=30d&start=abc&end=def', 'GET', tk))
     expect(r.status).toBe(200)
     const body = await r.json()
     expect(body.summary).toHaveProperty('inputToken')
     expect(Array.isArray(body.byModel)).toBe(true)
-    expect('timeseries' in body).toBe(false) // 未带 granularity/start/end 不附序列
+    expect(Array.isArray(body.timeseries)).toBe(true)
+    expect(Array.isArray(body.monthSeries)).toBe(true)
+    expect(body.freshness).toMatchObject({ status: 'live-bootstrap' }) // 未回填 → live 回退（spec §12.1.2）
 
-    const r2 = await globalMetrics(
-      authed('http://x/api/admin/metrics/global?granularity=day&start=1790726400&end=1790812800', 'GET', tk),
-    )
+    const r2 = await globalMetrics(authed('http://x/api/admin/metrics/global?granularity=week', 'GET', tk))
     expect(r2.status).toBe(200)
-    const b2 = await r2.json()
-    expect(Array.isArray(b2.timeseries)).toBe(true)
+    expect(Array.isArray((await r2.json()).timeseries)).toBe(true)
   })
 
-  test('metrics/global 非法 granularity→400; 非法 start/end→400; 未授权→401', async () => {
+  test('metrics/global bootstrap complete→数值来自 SQLite 日汇总', async () => {
+    const deps = getDeps()
     const tk = await token()
-    expect((await globalMetrics(authed('http://x/api/admin/metrics/global?granularity=bogus', 'GET', tk))).status).toBe(400)
+    deps.dailyUsage.replaceDaily(
+      '2026-10-27',
+      [{ usage_date: '2026-10-27', consumer_name: 'c1', model: 'qwen-turbo', input_tokens: 100, output_tokens: 50, request_count: 10, service_duration_ms: 2000, first_token_duration_ms: 500 }],
+      '2026-10-27T23:00:00.000Z',
+    )
+    deps.dailyUsage.setState({ bootstrap_status: 'complete', last_success_at: '2026-10-28T02:10:00.000Z', last_error: null }, '2026-10-28T02:10:00.000Z')
+    const r = await globalMetrics(authed('http://x/api/admin/metrics/global?window=30d', 'GET', tk))
+    expect(r.status).toBe(200)
+    const body = await r.json()
+    expect(body.summary).toMatchObject({ inputToken: 100, outputToken: 50, requests: 10, avgServiceMs: 200, avgFirstTokenMs: 50 })
+    expect(body.freshness).toMatchObject({ dataThrough: '2026-10-27', availableFrom: '2026-10-27' })
+    expect(body.monthSeries.at(-1)).toMatchObject({ ts: '2026-10-01T00:00:00.000Z', input: 100 })
+  })
+
+  test('metrics/global granularity=hour→400; 非法 granularity→400; 非法 window→400; 未授权→401', async () => {
+    const tk = await token()
+    const base = 'http://x/api/admin/metrics/global'
+    expect((await globalMetrics(authed(`${base}?granularity=hour`, 'GET', tk))).status).toBe(400)
+    expect((await globalMetrics(authed(`${base}?granularity=bogus`, 'GET', tk))).status).toBe(400)
+    expect((await globalMetrics(authed(`${base}?window=abc`, 'GET', tk))).status).toBe(400)
+    expect((await globalMetrics(authed(`${base}?window=99999d`, 'GET', tk))).status).toBe(400)
     expect(
-      (await globalMetrics(authed('http://x/api/admin/metrics/global?granularity=day&start=abc&end=def', 'GET', tk))).status,
-    ).toBe(400)
-    expect(
-      (await globalMetrics(asReq(new Request('http://x/api/admin/metrics/global', { method: 'GET' })))).status,
+      (await globalMetrics(asReq(new Request(base, { method: 'GET' })))).status,
     ).toBe(401)
   })
 })
