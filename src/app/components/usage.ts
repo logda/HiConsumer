@@ -24,6 +24,47 @@ export interface TsPoint {
 }
 
 /**
+ * 数据新鲜度（与后端 usageQueryService.Freshness 同形）：驱动看板「数据截至 / 回填中 / 已阻断」状态条。
+ * status：fresh（已归档且追上昨日）/ stale（采集落后，仍展示归档事实）/
+ * live-bootstrap（历史回填中，暂展示实时数据）/ blocked（回填受阻、禁止自动切换，展示实时数据）。
+ */
+export interface Freshness {
+  status: 'fresh' | 'stale' | 'live-bootstrap' | 'blocked'
+  dataThrough: string | null
+  expectedThrough: string
+  availableFrom: string | null
+  lastSuccessAt: string | null
+  lastError?: string | null
+}
+
+/** 提示条视觉级别：none=浅色说明行、warn=黄色、error=红色。 */
+export type FreshnessLevel = 'none' | 'warn' | 'error'
+
+/**
+ * 将新鲜度映射为看板提示（纯逻辑，便于单测）。
+ * repo 路径（fresh/stale）若有 availableFrom，附「可归档起始」以诚实标注左端截断——
+ * 早于该日的数据已过上游保留期、不可恢复，而非「当期无用量」（spec §8.4/§12.3）。
+ */
+export function describeFreshness(f: Freshness): { level: FreshnessLevel; text: string } {
+  const through = f.dataThrough ?? '—'
+  const archivedTail = f.availableFrom ? `，可归档起始 ${f.availableFrom}（更早日期已过上游保留期、不可恢复）` : ''
+  switch (f.status) {
+    case 'blocked':
+      return {
+        level: 'error',
+        text: `历史日汇总回填受阻，当前展示实时数据。${f.lastError ? `原因：${f.lastError}` : ''}`.trim(),
+      }
+    case 'live-bootstrap':
+      return { level: 'warn', text: `历史日汇总回填中，当前展示实时数据（预期截至 ${f.expectedThrough}）。` }
+    case 'stale':
+      return { level: 'warn', text: `数据截至 ${through}，落后于预期 ${f.expectedThrough}（采集延迟，展示已归档事实）${archivedTail}。` }
+    case 'fresh':
+    default:
+      return { level: 'none', text: `数据截至 ${through}（已归档，读日汇总）${archivedTail}。` }
+  }
+}
+
+/**
  * 按自然月（ts 的 YYYY-MM 前缀）聚合每桶用量，用于「月视图」。
  * ts 为服务端返回的桶起点 ISO 串；升序输出。
  */

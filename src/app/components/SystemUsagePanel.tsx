@@ -3,19 +3,21 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { adminApi, ApiError, clearToken } from './api'
-import { UsageChartsPanel, RANGE_SEC, type Granularity } from './UsageChartsPanel'
-import type { UsageSummary, ByModel, TsPoint } from './UsageCharts'
+import { UsageChartsPanel, type Granularity } from './UsageChartsPanel'
+import type { UsageSummary, ByModel, TsPoint, Freshness } from './UsageCharts'
 
 /**
  * 单系统用量看板（自包含）：解析系统的网关身份 → 拉取用量 → 渲染 UsageChartsPanel。
  * 由数据看板「单系统」视图复用；系统详情页不再内联图表（仅保留摘要 + 跳转）。
- * consumer 为 null（未开通网关身份）时展示空态，不请求 metrics。
+ * consumer 为 null（未开通网关身份）时展示空态，不请求 metrics；单次取数（窗口/粒度交服务端解析）。
  */
 
 interface MetricsResp {
   summary: UsageSummary
   byModel: ByModel[]
   timeseries?: TsPoint[]
+  monthSeries?: TsPoint[]
+  freshness?: Freshness
 }
 interface ConsumerRef {
   id: number
@@ -29,7 +31,6 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
   const [consumerId, setConsumerId] = useState<number | null>(null)
   const [resolved, setResolved] = useState(false)
   const [metrics, setMetrics] = useState<MetricsResp | null>(null)
-  const [monthSeries, setMonthSeries] = useState<TsPoint[]>([])
   const [granularity, setGranularity] = useState<Granularity>('day')
   // error：解析网关身份失败的致命错误（整块拦截）；metricsError：拉取用量的瞬时错误
   // （仅在概览卡内提示，保留粒度选择器与图表骨架，可点重试清除，避免一次 502 后死局）。
@@ -67,25 +68,16 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
     void loadConsumer()
   }, [loadConsumer])
 
-  // 拉取用量：end 对齐整分钟，使 timeseries 的 query_range 缓存键在 TTL 内可复用（命中 CachingPromClient）。
+  // 拉取用量：单次请求，窗口/粒度交服务端按日汇总口径解析（不再拼 start/end，monthSeries 同响应返回）。
   const loadMetrics = useCallback(async () => {
     if (consumerId == null) {
       setMetrics(null)
-      setMonthSeries([])
       return
     }
     setMetricsError(null)
     try {
-      const end = Math.floor(Date.now() / 60_000) * 60
-      const start = end - RANGE_SEC[granularity]
-      const monthStart = end - RANGE_SEC.month
-      const base = `/api/admin/consumers/${consumerId}/metrics?window=${encodeURIComponent(window)}`
-      const [m, mm] = await Promise.all([
-        adminApi<MetricsResp>(`${base}&granularity=${granularity}&start=${start}&end=${end}`),
-        adminApi<MetricsResp>(`${base}&granularity=day&start=${monthStart}&end=${end}`),
-      ])
-      setMetrics(m)
-      setMonthSeries(mm.timeseries ?? [])
+      const base = `/api/admin/consumers/${consumerId}/metrics?window=${encodeURIComponent(window)}&granularity=${granularity}`
+      setMetrics(await adminApi<MetricsResp>(base))
     } catch (err) {
       handleErr(err, setMetricsError)
     }
@@ -109,7 +101,8 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
       summary={metrics?.summary ?? null}
       byModel={metrics?.byModel ?? []}
       timeseries={metrics?.timeseries ?? []}
-      monthSeries={monthSeries}
+      monthSeries={metrics?.monthSeries ?? []}
+      freshness={metrics?.freshness ?? null}
       granularity={granularity}
       onGranularityChange={setGranularity}
       metricsError={metricsError}

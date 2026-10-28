@@ -5,6 +5,7 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { adminApi, ApiError, clearToken } from '../../components/api'
 import { SystemUsagePanel } from '../../components/SystemUsagePanel'
 import { GlobalUsagePanel } from '../../components/GlobalUsagePanel'
+import { RollupStatusCard } from '../../components/RollupStatusCard'
 
 /**
  * 数据看板（方案§5）：单页整合全局总览 + 单系统下钻。
@@ -259,6 +260,9 @@ function DashboardInner() {
               </div>
             </>
           ) : null}
+
+          {/* 统计数据状态卡：独立读 /rollups/status，展示日汇总回填进度/新鲜度并提供手工重建（spec §8.1/§10/§12.2）。 */}
+          <RollupStatusCard />
         </>
       ) : selected != null ? (
         <>

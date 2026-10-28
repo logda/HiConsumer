@@ -12,11 +12,11 @@ import {
   Tooltip,
   Legend,
 } from 'recharts'
-import { bucketByMonth, type UsageSummary, type ByModel, type TsPoint } from './usage'
+import { bucketByMonth, type UsageSummary, type ByModel, type TsPoint, type Freshness } from './usage'
 
 // 纯逻辑与类型集中在 usage.ts（可单测）；此处再导出类型，供页面按原路径引用。
 export { bucketByMonth }
-export type { UsageSummary, ByModel, TsPoint }
+export type { UsageSummary, ByModel, TsPoint, Freshness }
 
 const shortTs = (ts: string) => ts.slice(5, 16).replace('T', ' ')
 

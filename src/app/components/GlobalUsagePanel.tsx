@@ -3,25 +3,26 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { adminApi, ApiError, clearToken } from './api'
-import { UsageChartsPanel, RANGE_SEC, type Granularity } from './UsageChartsPanel'
-import type { UsageSummary, ByModel, TsPoint } from './UsageCharts'
+import { UsageChartsPanel, type Granularity } from './UsageChartsPanel'
+import type { UsageSummary, ByModel, TsPoint, Freshness } from './UsageCharts'
 
 /**
  * 整体用量看板（自包含）：拉取全体消费者聚合用量（/api/admin/metrics/global）→ 渲染 UsageChartsPanel。
  * 由数据看板「整体」视图使用；不解析 consumer、不做系统下钻，仅随统计窗口 + 趋势粒度联动。
- * end 对齐整分钟以命中 CachingPromClient 的 query_range 缓存；401 走 adminApi + clearToken + 跳登录。
+ * 单次取数（窗口/粒度交服务端按日汇总口径解析，不再客户端拼 start/end）；401 走 adminApi + clearToken + 跳登录。
  */
 
 interface MetricsResp {
   summary: UsageSummary
   byModel: ByModel[]
   timeseries?: TsPoint[]
+  monthSeries?: TsPoint[]
+  freshness?: Freshness
 }
 
 export function GlobalUsagePanel({ window }: { window: string }) {
   const router = useRouter()
   const [metrics, setMetrics] = useState<MetricsResp | null>(null)
-  const [monthSeries, setMonthSeries] = useState<TsPoint[]>([])
   const [granularity, setGranularity] = useState<Granularity>('day')
   const [metricsError, setMetricsError] = useState<string | null>(null)
 
@@ -40,16 +41,9 @@ export function GlobalUsagePanel({ window }: { window: string }) {
   const loadMetrics = useCallback(async () => {
     setMetricsError(null)
     try {
-      const end = Math.floor(Date.now() / 60_000) * 60
-      const start = end - RANGE_SEC[granularity]
-      const monthStart = end - RANGE_SEC.month
-      const base = `/api/admin/metrics/global?window=${encodeURIComponent(window)}`
-      const [m, mm] = await Promise.all([
-        adminApi<MetricsResp>(`${base}&granularity=${granularity}&start=${start}&end=${end}`),
-        adminApi<MetricsResp>(`${base}&granularity=day&start=${monthStart}&end=${end}`),
-      ])
-      setMetrics(m)
-      setMonthSeries(mm.timeseries ?? [])
+      // 单次取数：窗口/粒度由服务端按日汇总口径解析（不再拼 start/end，monthSeries 同响应返回）。
+      const base = `/api/admin/metrics/global?window=${encodeURIComponent(window)}&granularity=${granularity}`
+      setMetrics(await adminApi<MetricsResp>(base))
     } catch (err) {
       handleErr(err)
     }
@@ -68,7 +62,8 @@ export function GlobalUsagePanel({ window }: { window: string }) {
       summary={metrics?.summary ?? null}
       byModel={metrics?.byModel ?? []}
       timeseries={metrics?.timeseries ?? []}
-      monthSeries={monthSeries}
+      monthSeries={metrics?.monthSeries ?? []}
+      freshness={metrics?.freshness ?? null}
       granularity={granularity}
       onGranularityChange={setGranularity}
       metricsError={metricsError}

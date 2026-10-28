@@ -261,6 +261,11 @@ tr:last-child td {
   border-color: #bfdbfe;
   color: #1e40af;
 }
+.alert-warn {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #92400e;
+}
 
 /* 一次性凭证展示 */
 .credential-box {

@@ -12,23 +12,17 @@ import {
   type ByModel,
   type TsPoint,
 } from './UsageCharts'
+import { describeFreshness, type Freshness } from './usage'
 import { ChartCard } from './ChartCard'
 
 /**
- * 用量图表展示块（纯展示）：概览卡（含趋势粒度选择器 + 错误重试）+ 6 张 ChartCard
+ * 用量图表展示块（纯展示）：概览卡（含趋势粒度选择器 + 数据新鲜度提示 + 错误重试）+ 6 张 ChartCard
  * （Token/调用量 × 趋势/自然月/按模型）。由 SystemUsagePanel（单系统）与
  * GlobalUsagePanel（整体）复用，二者只负责各自的数据获取，渲染逻辑集中在此避免重复。
  */
 
-export type Granularity = 'hour' | 'day' | 'week' | 'month'
-
-/** 各粒度对应的取数回溯区间（秒）：与趋势/自然月视图的 query_range 窗口一致。 */
-export const RANGE_SEC: Record<Granularity, number> = {
-  hour: 2 * 86400,
-  day: 30 * 86400,
-  week: 84 * 86400,
-  month: 365 * 86400,
-}
+/** 趋势粒度（无 hour）：小时粒度已随日汇总口径移除（spec §11.2）。 */
+export type Granularity = 'day' | 'week' | 'month'
 
 export interface UsageChartsPanelProps {
   /** 概览数据；null 表示尚未就绪（配合 loading 展示"加载中…/暂无数据"）。 */
@@ -36,6 +30,8 @@ export interface UsageChartsPanelProps {
   byModel: ByModel[]
   timeseries: TsPoint[]
   monthSeries: TsPoint[]
+  /** 数据新鲜度（Task 11/12 API 契约）：驱动概览卡内「数据截至/回填中/已阻断」提示条。 */
+  freshness?: Freshness | null
   granularity: Granularity
   onGranularityChange: (g: Granularity) => void
   /** 概览卡标题（默认「用量概览」）。 */
@@ -58,10 +54,12 @@ export function UsageChartsPanel({
   metricsError,
   onRetry,
   loading,
+  freshness = null,
 }: UsageChartsPanelProps) {
   const hasTs = timeseries.length > 0
   const hasMonth = monthSeries.length > 0
   const hasByModel = byModel.length > 0
+  const hint = freshness ? describeFreshness(freshness) : null
 
   return (
     <>
@@ -71,13 +69,22 @@ export function UsageChartsPanel({
           <label style={{ margin: 0 }}>
             趋势粒度{' '}
             <select value={granularity} onChange={(e) => onGranularityChange(e.target.value as Granularity)}>
-              <option value="hour">小时</option>
               <option value="day">天</option>
               <option value="week">周</option>
               <option value="month">月</option>
             </select>
           </label>
         </div>
+        {hint && hint.level !== 'none' && (
+          <div className={`alert ${hint.level === 'error' ? 'alert-error' : 'alert-warn'}`} style={{ marginTop: 12 }}>
+            {hint.text}
+          </div>
+        )}
+        {hint && hint.level === 'none' && (
+          <div className="muted" style={{ marginTop: 8, fontSize: 13 }}>
+            {hint.text}
+          </div>
+        )}
         {metricsError && (
           <div className="alert alert-error" style={{ marginTop: 12 }}>
             {metricsError}{' '}
