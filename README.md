@@ -19,7 +19,7 @@
    ├─ API Route Handlers（薄适配层，共享 Zod schema 前后端一致校验）
    ├─ ApplicationService（审批事务：建档/新增/续期/撤销/停用/恢复 + 前后快照）
    ├─ RouteGrantService（统一授权同步：按最新期望态写 Higress 路由 authConfig 名单）
-   ├─ MetricsService（按系统 ID 聚合实时用量；日汇总采集源 + live 回退）
+   ├─ MetricsService（按系统 ID 聚合实时用量；看板 live 回退 + 日汇总影子校验对比源）
    ├─ UsageQueryService（看板用量读取：bootstrap complete 读 SQLite 日汇总，否则回退实时 MetricsService）
    ├─ HigressConsoleClient（封装 /v1/consumers 与 /v1/ai/routes，Basic Auth）
    ├─ Reaper（node-cron，内嵌进程，扫到期权限→移除网关准入）
@@ -93,9 +93,9 @@
 | `EXPIRY_SCAN_INTERVAL_MIN` | 否 | `5` | Reaper 到期扫描间隔（分钟）。**必须是 [1,59] 的整数**，越界启动即 fail-fast（cron `*/N` 约束）。 |
 | `TIMEZONE` | 否 | `Asia/Shanghai` | 短期有效期「到期日 23:59:59」按此时区换算为 UTC 存储 |
 | `NOTIFY_WEBHOOK_URL` | 否 | 空 | 审批/到期通知 webhook（默认关，可选） |
-| `METRICS_CACHE_TTL_SEC` | 否 | `60` | 用量查询（Prometheus）进程内缓存 TTL（秒）。**必须是非负整数**，`0` 禁用缓存（每次直查）；非法值启动即 fail-fast。单副本进程内缓存，降低 live 回退/采集时重复查询对 Prometheus 的压力。 |
+| `METRICS_CACHE_TTL_SEC` | 否 | `60` | 用量查询（Prometheus）进程内缓存 TTL（秒）。**必须是非负整数**，`0` 禁用缓存（每次直查）；非法值启动即 fail-fast。仅作用于 MetricsService（bootstrap 未 complete 时的看板 live 回退与影子校验对比）；**日汇总采集走裸 PrometheusClient、不经此缓存**（物化需精确 `increase()`，禁缓存避免读到陈旧值）。 |
 | `USAGE_ROLLUP_BACKFILL_DAYS` | 否 | `auto` | 用量日汇总首次回填范围。`auto`=回填上游当前可恢复的全部历史；正整数 `N`=只回填最近 N 个闭合日。**必须是 `auto` 或正整数**，非法值启动即 fail-fast。 |
-| `METRICS_SOURCE_RETENTION_DAYS` | 否 | 空（探测优先） | 上游 Prometheus 指标保留期（天），用于计算可恢复边界（available_from）。未设时由启动探测（RetentionProbe）自动识别、探测失败回退此值；生产 ConfigMap 设 `45`。**设置时必须是正整数**，非法值启动即 fail-fast。 |
+| `METRICS_SOURCE_RETENTION_DAYS` | 否 | 空（探测优先） | 上游 Prometheus 指标保留期（天），用于计算可恢复边界（available_from）。未设时由启动探测（RetentionProbe）自动识别、探测失败回退此值；生产 ConfigMap 设 `45`。**设置时必须是正整数**，非法值启动即 fail-fast。探测与配置均缺失时无法确定保留期，bootstrap 将置 `blocked`（看板回退实时、状态卡显示该错误），故生产务必显式配置。 |
 
 > 敏感项（Console 凭证、管理员账密、JWT 密钥）通过 K8s Secret 注入；非敏感项通过 ConfigMap。
 
@@ -225,7 +225,10 @@ kubectl logs -l app=higress-consumer-portal | grep usage-rollup  # 应见 "[usag
 - `GET /api/admin/consumers/[id]/credential` — 受保护取回明文 Key。
 - `GET /api/admin/consumers/[id]/grants` — 该消费者当前模型权限列表（含 status/expires_at/sync_state）。
 - `POST /api/admin/consumers/[id]/grants/[grantId]/revoke` — 管理员紧急撤销单模型权限 `{reason?}`，走同一授权变更服务生成撤销单+前后快照；无有效权限→409。
-- `GET /api/admin/consumers/[id]/metrics` — 用量聚合 `{summary, byModel[, timeseries]}`（`byModel`/`timeseries` 各含 Token 与调用量 `requests`）。
+- `GET /api/admin/consumers/[id]/metrics?window=&granularity=` — 单系统用量视图 `{summary, byModel, timeseries, monthSeries, freshness}`（各序列含 Token 与调用量 `requests`；`freshness` 标注数据新鲜度与可归档起始）。`window` 默认 `30d`；`granularity` 仅 `day|week|month`（默认 day，**`hour` 返回 400**）；`start/end` 已废弃忽略。bootstrap complete 后读 SQLite 日汇总，否则回退实时 Prometheus；参数非法→400、live 回退期 Prometheus 异常→502、其余→500。
+- `GET /api/admin/metrics/global?window=&granularity=` — 整体看板用量，契约与单系统一致（`{summary, byModel, timeseries, monthSeries, freshness}`、同 window/granularity/错误码口径）。
+- `GET /api/admin/metrics/rollups/status` — 用量日汇总单行状态（看板「统计数据状态」卡数据源）：`bootstrap_status`（pending/running/blocked/complete）、数据截至/可归档起始、来源保留期+模式、回填配置、当前任务进度、最后成功/错误、校验详情、更新时间。
+- `POST /api/admin/metrics/rollups/rebuild` — 手工重建指定区间日汇总 `{from,to}`（`YYYY-MM-DD`）：受理→202（fire-and-forget，附当前状态行）、已有任务运行→409、日历日/跨度≤366/结束≤昨日(tz) 校验失败→400。重建成功后重新影子校验、通过则恢复自动读日汇总（含 blocked→complete 恢复）。
 - `GET /api/admin/grants/failed` — 待补偿/失败的同步项（含 consumer_name/model_key/route_name/system）。
 - `POST /api/admin/grants/retry` — 触发统一同步服务处理全部待办，返回 SyncResult。
 - `GET|POST /api/admin/models`、`PATCH /api/admin/models/[id]` — 模型目录读写（每模型绑定唯一路由）。
