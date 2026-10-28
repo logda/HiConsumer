@@ -27,6 +27,33 @@ export interface CollectorDeps {
 /** 影子校验容差（Task 6 用）：绝对 1 或相对 1% 以内视为一致，吸收 increase() 分段外推差异。 */
 export const ROLLUP_TOLERANCE = { abs: 1, rel: 0.01 }
 
+/** 单项指标校验差量：rollup 与 live 各自值、绝对/相对差及是否通过。 */
+export interface ValidationMetricDelta {
+  metric: 'input' | 'output' | 'requests' | 'serviceMs' | 'firstMs'
+  rollup: number
+  live: number
+  absDiff: number
+  relDiff: number
+  pass: boolean
+}
+
+export interface ValidationResult {
+  ok: boolean
+  window: string
+  deltas: ValidationMetricDelta[]
+}
+
+/** 影子校验的 live 对比端口（MetricsService 结构化满足）。 */
+export interface LiveSummaryPort {
+  globalSummary(window: string): Promise<{
+    inputToken: number
+    outputToken: number
+    requests: number
+    avgServiceMs: number | null
+    avgFirstTokenMs: number | null
+  }>
+}
+
 /** 五项指标 → DailyUsageFact 字段映射；数组顺序即 Promise.all 结果下标。 */
 const METRICS: { metric: string; field: keyof NumericFields }[] = [
   { metric: M_INPUT, field: 'input_tokens' },
@@ -134,6 +161,15 @@ function zeroFact(usageDate: string, consumer: string, model: string): DailyUsag
     service_duration_ms: 0,
     first_token_duration_ms: 0,
   }
+}
+
+/** UI 窗口词/裸时长 → 天数（仅用于影子校验的闭合日区间换算）。 */
+function windowDays(window: string): number {
+  const words: Record<string, number> = { day: 1, week: 7, month: 30 }
+  if (window in words) return words[window]
+  const m = /^(\d+)d$/.exec(window)
+  if (m) return Number(m[1])
+  throw new Error(`unsupported validation window: ${window}`)
 }
 
 export class UsageRollupCollector {
@@ -293,5 +329,44 @@ export class UsageRollupCollector {
     }
 
     return { succeeded, failed, unavailable }
+  }
+
+  /**
+   * 影子校验：把 SQLite 日汇总在「最近 window 对应闭合日区间」的五值，与 live 实时
+   * globalSummary(window) 逐指标对比。均值口径一致（累计÷请求数，分母 0→null）。
+   * pass = absDiff<=ROLLUP_TOLERANCE.abs || (live!=0 && relDiff<=ROLLUP_TOLERANCE.rel)；ok = 全部 pass。
+   * live 分母为 0 时只按 absDiff 判定，避免 relDiff 失真。
+   */
+  async validateAgainstLive(live: LiveSummaryPort, window: string): Promise<ValidationResult> {
+    const days = windowDays(window)
+    const today = zonedDateOf(this.deps.now(), this.deps.tz)
+    const toDate = addDays(today, -1)
+    const fromDate = addDays(toDate, -(days - 1))
+    const t = this.deps.repo.sumWindow(fromDate, toDate)
+    const rollup: Record<ValidationMetricDelta['metric'], number | null> = {
+      input: t.input,
+      output: t.output,
+      requests: t.requests,
+      serviceMs: t.requests > 0 ? t.serviceMs / t.requests : null,
+      firstMs: t.requests > 0 ? t.firstMs / t.requests : null,
+    }
+    const s = await live.globalSummary(window)
+    const liveVals: Record<ValidationMetricDelta['metric'], number | null> = {
+      input: s.inputToken,
+      output: s.outputToken,
+      requests: s.requests,
+      serviceMs: s.avgServiceMs,
+      firstMs: s.avgFirstTokenMs,
+    }
+    const metrics: ValidationMetricDelta['metric'][] = ['input', 'output', 'requests', 'serviceMs', 'firstMs']
+    const deltas = metrics.map((metric) => {
+      const r = rollup[metric] ?? 0
+      const l = liveVals[metric] ?? 0
+      const absDiff = Math.abs(r - l)
+      const relDiff = l !== 0 ? absDiff / Math.abs(l) : 0
+      const pass = absDiff <= ROLLUP_TOLERANCE.abs || (l !== 0 && relDiff <= ROLLUP_TOLERANCE.rel)
+      return { metric, rollup: r, live: l, absDiff, relDiff, pass }
+    })
+    return { ok: deltas.every((d) => d.pass), window, deltas }
   }
 }

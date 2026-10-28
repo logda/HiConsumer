@@ -232,3 +232,106 @@ describe('UsageRollupCollector', () => {
     expect(seen[seen.length - 1]).toEqual([3, 3])
   })
 })
+
+// 影子校验：now=2026-10-28(tz)，window='day' → 最近闭合日区间=[2026-10-27,2026-10-27]。
+function liveOf(v: {
+  inputToken: number
+  outputToken: number
+  requests: number
+  avgServiceMs: number | null
+  avgFirstTokenMs: number | null
+}) {
+  return { globalSummary: async (_w: string) => v }
+}
+
+describe('UsageRollupCollector — 影子校验', () => {
+  // 在 2026-10-27 播一条单日事实（单 consumer/model），总量即各字段值。
+  function seedDay(repo: DailyUsageRepo, f: { input: number; output: number; requests: number; service: number; first: number }) {
+    repo.replaceDaily(
+      '2026-10-27',
+      [
+        {
+          usage_date: '2026-10-27',
+          consumer_name: 'c1',
+          model: 'm1',
+          input_tokens: f.input,
+          output_tokens: f.output,
+          request_count: f.requests,
+          service_duration_ms: f.service,
+          first_token_duration_ms: f.first,
+        },
+      ],
+      '2026-10-28T02:00:00.000Z',
+    )
+  }
+
+  test('完全一致 → ok=true，每项 pass=true', async () => {
+    const prom = fakeProm({})
+    const { repo, collector } = makeCollector(prom)
+    seedDay(repo, { input: 100, output: 50, requests: 10, service: 2000, first: 500 })
+    const res = await collector.validateAgainstLive(
+      liveOf({ inputToken: 100, outputToken: 50, requests: 10, avgServiceMs: 200, avgFirstTokenMs: 50 }),
+      'day',
+    )
+    expect(res.ok).toBe(true)
+    expect(res.window).toBe('day')
+    expect(res.deltas.every((d) => d.pass)).toBe(true)
+    expect(res.deltas.map((d) => d.metric)).toEqual(['input', 'output', 'requests', 'serviceMs', 'firstMs'])
+  })
+
+  test('绝对差 0.5（≤1）→ pass=true', async () => {
+    const prom = fakeProm({})
+    const { repo, collector } = makeCollector(prom)
+    seedDay(repo, { input: 100, output: 50, requests: 10, service: 2000, first: 500 })
+    const res = await collector.validateAgainstLive(
+      liveOf({ inputToken: 100.5, outputToken: 50, requests: 10, avgServiceMs: 200, avgFirstTokenMs: 50 }),
+      'day',
+    )
+    const input = res.deltas.find((d) => d.metric === 'input')!
+    expect(input.absDiff).toBeCloseTo(0.5)
+    expect(input.pass).toBe(true)
+    expect(res.ok).toBe(true)
+  })
+
+  test('相对差 0.5%（≤1%，且绝对差>1）→ pass=true', async () => {
+    const prom = fakeProm({})
+    const { repo, collector } = makeCollector(prom)
+    seedDay(repo, { input: 1000, output: 0, requests: 1000, service: 0, first: 0 })
+    const res = await collector.validateAgainstLive(
+      liveOf({ inputToken: 1000, outputToken: 0, requests: 1005, avgServiceMs: 0, avgFirstTokenMs: 0 }),
+      'day',
+    )
+    const req = res.deltas.find((d) => d.metric === 'requests')!
+    expect(req.absDiff).toBeCloseTo(5) // 绝对差 >1
+    expect(req.relDiff).toBeCloseTo(5 / 1005) // 约 0.4975%
+    expect(req.pass).toBe(true)
+    expect(res.ok).toBe(true)
+  })
+
+  test('绝对差 5 且相对差 3% → 该项 pass=false，ok=false', async () => {
+    const prom = fakeProm({})
+    const { repo, collector } = makeCollector(prom)
+    seedDay(repo, { input: 100, output: 50, requests: 100, service: 0, first: 0 })
+    const res = await collector.validateAgainstLive(
+      liveOf({ inputToken: 100, outputToken: 50, requests: 105, avgServiceMs: 0, avgFirstTokenMs: 0 }),
+      'day',
+    )
+    const req = res.deltas.find((d) => d.metric === 'requests')!
+    expect(req.absDiff).toBeCloseTo(5)
+    expect(req.relDiff).toBeCloseTo(5 / 105) // 约 4.76% >1%
+    expect(req.pass).toBe(false)
+    expect(res.ok).toBe(false)
+  })
+
+  test('请求数为 0 时均值两侧均 null → 视为一致 pass=true', async () => {
+    const prom = fakeProm({})
+    const { repo, collector } = makeCollector(prom)
+    seedDay(repo, { input: 0, output: 0, requests: 0, service: 0, first: 0 })
+    const res = await collector.validateAgainstLive(
+      liveOf({ inputToken: 0, outputToken: 0, requests: 0, avgServiceMs: null, avgFirstTokenMs: null }),
+      'day',
+    )
+    expect(res.ok).toBe(true)
+    expect(res.deltas.find((d) => d.metric === 'serviceMs')!.pass).toBe(true)
+  })
+})
