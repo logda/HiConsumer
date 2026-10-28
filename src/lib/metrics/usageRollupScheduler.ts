@@ -24,6 +24,13 @@ const RECONCILE_RECENT_DAYS = 7
 /** 单次手工重建的最大跨度（天），与 API 层约束一致。 */
 const MAX_REBUILD_DAYS = 366
 
+/** 'YYYY-MM-DD' 合法日历日校验：防非法串被 Date 滚动/溢出而绕过跨度上限。 */
+function isValidDateStr(s: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false
+  const d = new Date(`${s}T00:00:00Z`)
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s
+}
+
 export interface SchedulerDeps {
   collector: UsageRollupCollector
   repo: DailyUsageRepo
@@ -67,7 +74,10 @@ export class UsageRollupScheduler {
       cron.schedule(
         ROLLUP_RETRY_CRON,
         () => {
-          void this.runReconcile().catch((e) => console.error('[usage-rollup] retry callback error', e))
+          // 小时级只补缺口/重试失败日，不重算最近 7 闭合日（spec §9.1）
+          void this.runReconcile({ recomputeRecent: false }).catch((e) =>
+            console.error('[usage-rollup] retry callback error', e),
+          )
         },
         opts,
       ),
@@ -107,12 +117,14 @@ export class UsageRollupScheduler {
   }
 
   /**
-   * 日常结算 + 启动追赶 + 缺口重试：重算最近 7 个闭合日，并补齐目标范围内的缺失日。
+   * 日常结算 + 启动追赶 + 缺口重试：重算最近 7 个闭合日（recomputeRecent），并补齐目标范围内的缺失日。
+   * recomputeRecent=false（小时级 retry cron）时只补缺口/重试失败日，不重算最近 7 日（降噪、省查询）。
    * 全程隔离异常；忙则直接返回（下一轮 cron 再来）。
    */
-  async runReconcile(): Promise<void> {
+  async runReconcile(opts: { recomputeRecent?: boolean } = {}): Promise<void> {
     if (this.inFlight) return
     this.inFlight = true
+    const recomputeRecent = opts.recomputeRecent ?? true
     try {
       const today = this.today()
       const yesterday = addDays(today, -1)
@@ -121,18 +133,22 @@ export class UsageRollupScheduler {
 
       const dates = new Set<string>()
       // 最近 7 个闭合日重算（受目标起点约束，源头过期日不采）
-      for (let i = 1; i <= RECONCILE_RECENT_DAYS; i++) {
-        const d = addDays(today, -i)
-        if (d >= start) dates.add(d)
+      if (recomputeRecent) {
+        for (let i = 1; i <= RECONCILE_RECENT_DAYS; i++) {
+          const d = addDays(today, -i)
+          if (d >= start) dates.add(d)
+        }
       }
-      // 目标范围内缺口补齐（断点续跑）
+      // 目标范围内缺口补齐（断点续跑；含失败日，因其台账非 success）
       if (start <= yesterday) {
         for (const d of this.deps.repo.missingDates(start, yesterday)) dates.add(d)
       }
 
+      let okDays = 0
       for (const d of [...dates].sort()) {
         try {
           await this.deps.collector.collectDay(d)
+          okDays++
         } catch (e) {
           // 单日失败不阻断其余日期；台账已由 collector 记 failed，下轮重试
           console.error('[usage-rollup] reconcile collectDay failed', d, e)
@@ -140,8 +156,22 @@ export class UsageRollupScheduler {
       }
 
       const nowIso = this.deps.now().toISOString()
-      this.deps.repo.setState({ data_through: this.deps.repo.dataThrough(), last_success_at: nowIso }, nowIso)
+      // 只有确有成功日才推进 last_success_at；目标日全失败则落 last_error，避免掩盖上游故障
+      const patch: Partial<RollupState> = {
+        data_through: this.deps.repo.dataThrough(),
+        available_from: this.deps.repo.availableFrom(),
+      }
+      if (okDays > 0) patch.last_success_at = nowIso
+      else if (dates.size > 0) patch.last_error = `结算失败：${dates.size} 个目标日全部采集失败`
+      this.deps.repo.setState(patch, nowIso)
+      console.log(`[usage-rollup] reconcile done recomputeRecent=${recomputeRecent} targets=${dates.size} ok=${okDays}`)
     } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      try {
+        this.deps.repo.setState({ last_error: `结算异常：${msg}` }, this.deps.now().toISOString())
+      } catch {
+        /* 忽略状态落库二次失败 */
+      }
       console.error('[usage-rollup] reconcile failed', e)
     } finally {
       this.inFlight = false
@@ -181,27 +211,42 @@ export class UsageRollupScheduler {
         nowIso(),
       )
 
-      // 断点续跑：只对缺口区间回填，跳过已成功日期，避免重复采集
+      // 断点续跑：只对缺口区间回填，跳过已成功日；进度按整体口径累计（避免 job_completed>job_total）
       const missing = hasRange ? this.deps.repo.missingDates(start, yesterday) : []
+      let succeeded = 0
+      let failed = 0
+      let unavailable = 0
+      let offset = 0
       for (const run of contiguousRuns(missing)) {
-        await this.deps.collector.collectRange(run.from, run.to, (done, total) => {
-          this.deps.repo.setState(
-            { job_from: run.from, job_to: run.to, job_total_days: total, job_completed_days: done },
-            nowIso(),
-          )
+        const base = offset
+        offset += daysInclusive(run.from, run.to)
+        const r = await this.deps.collector.collectRange(run.from, run.to, (done) => {
+          this.deps.repo.setState({ job_completed_days: base + done, job_total_days: actualDays }, nowIso())
         })
+        succeeded += r.succeeded
+        failed += r.failed
+        unavailable += r.unavailable
       }
 
-      // 影子校验：与 live 实时口径逐指标对比，决定能否自动切换读日汇总
+      // 影子校验 + 采集完整性共同门控自动切换（spec §12.1.3：范围全部完成且校验通过）。
+      // 注意不以 missingDates 为空作门槛：source_unavailable 日永不算 success，会导致永远无法 complete。
       const validation = await this.deps.collector.validateAgainstLive(this.deps.live, this.deps.validationWindow)
       const detail = JSON.stringify(validation)
-      if (validation.ok) {
+      const dataThrough = this.deps.repo.dataThrough()
+      const availableFrom = this.deps.repo.availableFrom()
+      console.log(
+        `[usage-rollup] bootstrap done range=${hasRange ? `${start}..${yesterday}` : 'empty'} succeeded=${succeeded} failed=${failed} unavailable=${unavailable} validationOk=${validation.ok}`,
+      )
+      if (failed === 0 && validation.ok) {
         this.deps.repo.setState(
           {
             bootstrap_status: 'complete',
-            data_through: this.deps.repo.dataThrough(),
-            available_from: this.deps.repo.availableFrom(),
+            data_through: dataThrough,
+            available_from: availableFrom,
             validation_detail: detail,
+            job_from: hasRange ? start : null,
+            job_to: hasRange ? yesterday : null,
+            job_total_days: actualDays,
             job_completed_days: actualDays,
             last_success_at: nowIso(),
             last_error: null,
@@ -210,11 +255,14 @@ export class UsageRollupScheduler {
           nowIso(),
         )
       } else {
+        const reason = failed > 0 ? `回填有 ${failed} 日采集失败` : '影子校验未通过'
         this.deps.repo.setState(
           {
             bootstrap_status: 'blocked',
+            data_through: dataThrough,
+            available_from: availableFrom,
             validation_detail: detail,
-            last_error: '影子校验未通过，已禁止自动切换读日汇总',
+            last_error: `${reason}，已禁止自动切换读日汇总`,
             current_job_type: null,
           },
           nowIso(),
@@ -223,7 +271,16 @@ export class UsageRollupScheduler {
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       try {
-        this.deps.repo.setState({ bootstrap_status: 'blocked', last_error: msg, current_job_type: null }, nowIso())
+        this.deps.repo.setState(
+          {
+            bootstrap_status: 'blocked',
+            data_through: this.deps.repo.dataThrough(),
+            available_from: this.deps.repo.availableFrom(),
+            last_error: msg,
+            current_job_type: null,
+          },
+          nowIso(),
+        )
       } catch {
         /* 状态落库失败不应掩盖原始错误 */
       }
@@ -238,6 +295,7 @@ export class UsageRollupScheduler {
    * 超范围/源头过期日由 collector.collectRange 标记 source_unavailable，绝不删除已有事实（spec §10.3）。
    */
   triggerRebuild(fromDate: string, toDate: string): { accepted: boolean; reason?: string } {
+    if (!isValidDateStr(fromDate) || !isValidDateStr(toDate)) return { accepted: false, reason: 'invalid_date' }
     const yesterday = addDays(this.today(), -1)
     if (fromDate > toDate) return { accepted: false, reason: 'invalid_range' }
     if (daysInclusive(fromDate, toDate) > MAX_REBUILD_DAYS) return { accepted: false, reason: 'range_too_large' }
@@ -264,9 +322,12 @@ export class UsageRollupScheduler {
         },
         nowIso(),
       )
-      await this.deps.collector.collectRange(fromDate, toDate, (done, tot) => {
+      const r = await this.deps.collector.collectRange(fromDate, toDate, (done, tot) => {
         this.deps.repo.setState({ job_completed_days: done, job_total_days: tot }, nowIso())
       })
+      console.log(
+        `[usage-rollup] manual rebuild done range=${fromDate}..${toDate} succeeded=${r.succeeded} failed=${r.failed} unavailable=${r.unavailable}`,
+      )
       this.deps.repo.setState(
         {
           current_job_type: null,

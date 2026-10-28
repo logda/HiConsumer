@@ -117,7 +117,6 @@ describe('UsageRollupScheduler — runReconcile', () => {
       '2026-10-26',
       '2026-10-27',
     ])
-    expect(collector.collectDayDates).toContain('2026-10-27') // 昨日
   })
 
   test('补齐目标范围内 missingDates（已成功日不重复采集）', async () => {
@@ -322,5 +321,109 @@ describe('UsageRollupScheduler — status', () => {
     const { scheduler } = makeScheduler(stubCollector())
     expect(scheduler.status().id).toBe(1)
     expect(scheduler.status().bootstrap_status).toBe('pending')
+  })
+})
+
+describe('UsageRollupScheduler — fix round 回归', () => {
+  const flush = () => new Promise((r) => setTimeout(r, 0))
+
+  test('Issue#1：回填有采集失败日 → blocked（不置 complete），available_from 回正为台账值', async () => {
+    const collector = stubCollector({
+      earliestRecoverableDate: async () => '2026-10-25',
+      collectRange: async (_from: string, _to: string, onProgress?: (d: number, t: number) => void) => {
+        onProgress?.(1, 3)
+        return { succeeded: 0, failed: 3, unavailable: 0 }
+      },
+    })
+    const { repo, scheduler } = makeScheduler(collector)
+    await scheduler.runBootstrap()
+    const st = repo.getState()
+    // 校验 stub 返回 ok:true，但因 failed>0 仍必须 blocked
+    expect(st.bootstrap_status).toBe('blocked')
+    expect(st.last_error).toContain('3 日采集失败')
+    expect(st.current_job_type).toBeNull()
+    // 无 success 台账 → available_from 应回正为 null，而非乐观的目标起点
+    expect(st.available_from).toBeNull()
+  })
+
+  test('Issue#2：多段续跑后进度口径一致 job_completed_days ≤ job_total_days = actual_backfill_days', async () => {
+    const collector = stubCollector({ earliestRecoverableDate: async () => '2026-10-20' })
+    const { repo, scheduler } = makeScheduler(collector)
+    seedSuccess(repo, dateSeq('2026-10-22', '2026-10-24'))
+    await scheduler.runBootstrap()
+    const st = repo.getState()
+    expect(st.actual_backfill_days).toBe(8)
+    expect(st.job_total_days).toBe(8)
+    expect(st.job_completed_days).toBe(8)
+    expect(st.job_completed_days!).toBeLessThanOrEqual(st.job_total_days!)
+  })
+
+  test('Issue#3：reconcile 目标日全部采集失败 → 写 last_error，不推进 last_success_at', async () => {
+    const collector = stubCollector({
+      earliestRecoverableDate: async () => '2026-09-01',
+      collectDay: async () => {
+        throw new Error('prom down')
+      },
+    })
+    const { repo, scheduler } = makeScheduler(collector, { configuredBackfillDays: 7 })
+    await scheduler.runReconcile()
+    const st = repo.getState()
+    expect(st.last_success_at).toBeNull()
+    expect(st.last_error).toContain('全部采集失败')
+  })
+
+  test('reconcile 单日失败不阻断其余日期，仍有成功则推进 last_success_at', async () => {
+    const collector = stubCollector({ earliestRecoverableDate: async () => '2026-09-01' })
+    collector.collectDay = async (d: string) => {
+      collector.collectDayDates.push(d)
+      if (d === '2026-10-27') throw new Error('boom')
+      return 0
+    }
+    const { repo, scheduler } = makeScheduler(collector, { configuredBackfillDays: 7 })
+    await scheduler.runReconcile()
+    expect(collector.collectDayDates.length).toBe(7) // 全部尝试，失败不中断
+    expect(repo.getState().last_success_at).not.toBeNull()
+  })
+
+  test('Issue#6：非法日期串 → accepted:false reason=invalid_date', () => {
+    const { scheduler } = makeScheduler(stubCollector())
+    expect(scheduler.triggerRebuild('2026-02-30', '2026-03-05')).toEqual({ accepted: false, reason: 'invalid_date' })
+    expect(scheduler.triggerRebuild('bogus', '2026-10-27')).toEqual({ accepted: false, reason: 'invalid_date' })
+  })
+
+  test('Issue#7 + cron 接线：retry 回调 recomputeRecent=false（无缺口不采），settle 回调仍重算最近7日', async () => {
+    const collector = stubCollector({ earliestRecoverableDate: async () => '2026-09-01' })
+    const { repo, scheduler } = makeScheduler(collector, { configuredBackfillDays: 7 })
+    seedSuccess(repo, dateSeq('2026-10-21', '2026-10-27'))
+    scheduler.start()
+    // 重试回调（calls[1][1]）：全部已成功且无缺口 → 不采集
+    ;(scheduleMock.mock.calls[1][1] as () => void)()
+    await flush()
+    expect(collector.collectDayDates).toEqual([])
+    // 结算回调（calls[0][1]）：recomputeRecent 默认 true → 重算最近 7 闭合日
+    ;(scheduleMock.mock.calls[0][1] as () => void)()
+    await flush()
+    expect(collector.collectDayDates.length).toBe(7)
+    scheduler.stop()
+  })
+
+  test('inFlight 锁：reconcile 飞行中 runBootstrap / 再次 runReconcile 立即返回不排队', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    const collector = stubCollector({
+      earliestRecoverableDate: async () => {
+        await gate
+        return '2026-10-25'
+      },
+    })
+    const { scheduler } = makeScheduler(collector)
+    const running = scheduler.runReconcile() // 同步置锁后挂起
+    await expect(scheduler.runBootstrap()).resolves.toBeUndefined() // 忙 → 立即返回
+    await expect(scheduler.runReconcile()).resolves.toBeUndefined() // 忙 → 立即返回
+    expect(collector.collectRangeCalls).toEqual([]) // bootstrap 未执行
+    release()
+    await running
   })
 })
