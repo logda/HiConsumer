@@ -59,8 +59,10 @@ export function describeFreshness(f: Freshness): { level: FreshnessLevel; text: 
     case 'stale':
       return { level: 'warn', text: `数据截至 ${through}，落后于预期 ${f.expectedThrough}（采集延迟，展示已归档事实）${archivedTail}。` }
     case 'fresh':
-    default:
       return { level: 'none', text: `数据截至 ${through}（已归档，读日汇总）${archivedTail}。` }
+    default:
+      // 失败保守（fail-safe）：未知 status 不得静默当作「一切正常」，否则会误报数据可信。
+      return { level: 'warn', text: `未知数据新鲜度状态：${f.status}（数据截至 ${through}）。` }
   }
 }
 

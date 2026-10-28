@@ -58,8 +58,16 @@ const JOB_LABEL: Record<JobType, string> = {
 /** 重建被拒（400）时的规则提示：服务端 triggerRebuild 的校验口径（日历日/跨度≤366/结束≤昨日/起止顺序）。 */
 const REBUILD_REJECT_HINT = '重建请求被拒绝：日期须为合法日历日、起始不晚于结束、跨度 ≤366 天，且结束日期不晚于昨日。'
 
+/** 重建表单提示级别：ok=受理成功（绿）、warn=客户端/服务端拒绝（黄）、error=请求异常（红）。 */
+type NoticeLevel = 'ok' | 'warn' | 'error'
+interface Notice {
+  level: NoticeLevel
+  text: string
+}
+
 function fmtTime(iso: string | null): string {
-  return iso ? iso.replace('T', ' ').slice(0, 19) : '—'
+  // 后端时间戳均为 UTC ISO 串；显式标注 UTC，避免 +08:00 管理员把 UTC 误读为本地时刻（8h 偏差）。
+  return iso ? `${iso.replace('T', ' ').slice(0, 19)} UTC` : '—'
 }
 function retentionText(days: number | null, mode: 'detected' | 'configured' | null): string {
   if (days == null) return '—'
@@ -74,7 +82,7 @@ export function RollupStatusCard() {
   const [from, setFrom] = useState('')
   const [to, setTo] = useState('')
   const [submitting, setSubmitting] = useState(false)
-  const [notice, setNotice] = useState<string | null>(null)
+  const [notice, setNotice] = useState<Notice | null>(null)
 
   const handleErr = useCallback(
     (err: unknown) => {
@@ -112,11 +120,13 @@ export function RollupStatusCard() {
   const submitRebuild = useCallback(async () => {
     setNotice(null)
     if (!from || !to) {
-      setNotice('请填写重建的起止日期。')
+      setNotice({ level: 'warn', text: '请填写重建的起止日期。' })
       return
     }
+    // 客户端仅做「起止顺序」快速反馈，与服务端 triggerRebuild 的 invalid_range 同口径；
+    // 日历日/跨度≤366/结束≤昨日等完整校验仍以服务端为准（单一口径，不在此重复实现）。
     if (from > to) {
-      setNotice('起始日期不能晚于结束日期。')
+      setNotice({ level: 'warn', text: '起始日期不能晚于结束日期。' })
       return
     }
     setSubmitting(true)
@@ -125,7 +135,7 @@ export function RollupStatusCard() {
         method: 'POST',
         body: { from, to },
       })
-      setNotice('重建任务已受理，正在后台执行…')
+      setNotice({ level: 'ok', text: '重建任务已受理，正在后台执行…' })
       await load()
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -134,12 +144,12 @@ export function RollupStatusCard() {
         return
       }
       if (err instanceof ApiError && err.status === 409) {
-        setNotice('已有任务运行中，请等待其结束后再提交。')
+        setNotice({ level: 'warn', text: '已有任务运行中，请等待其结束后再提交。' })
         await load()
       } else if (err instanceof ApiError && err.status === 400) {
-        setNotice(REBUILD_REJECT_HINT)
+        setNotice({ level: 'warn', text: REBUILD_REJECT_HINT })
       } else {
-        setNotice(err instanceof ApiError ? err.message : '重建请求失败')
+        setNotice({ level: 'error', text: err instanceof ApiError ? err.message : '重建请求失败' })
       }
     } finally {
       setSubmitting(false)
@@ -225,6 +235,18 @@ export function RollupStatusCard() {
             </div>
           )}
 
+          {state.validation_detail && (
+            <details style={{ marginTop: 12 }}>
+              <summary className="muted">校验详情（影子校验/回填逐日差异）</summary>
+              <pre
+                className="muted"
+                style={{ marginTop: 6, whiteSpace: 'pre-wrap', wordBreak: 'break-all', fontSize: 12 }}
+              >
+                {state.validation_detail}
+              </pre>
+            </details>
+          )}
+
           <div style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid #eef0f3' }}>
             <div className="field-hint" style={{ marginBottom: 8 }}>
               手工重建指定日期区间的日汇总（结束日期不晚于昨日，跨度 ≤366 天）。重建成功后将重新影子校验，通过则恢复自动读取日汇总。
@@ -243,8 +265,8 @@ export function RollupStatusCard() {
               </button>
             </div>
             {notice && (
-              <div className="alert alert-info" style={{ marginTop: 12 }}>
-                {notice}
+              <div className={`alert alert-${notice.level}`} style={{ marginTop: 12 }}>
+                {notice.text}
               </div>
             )}
           </div>

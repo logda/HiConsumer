@@ -71,7 +71,7 @@ export interface UsageQueryDeps {
 
 /** 合法趋势粒度白名单：服务边界据此拒绝 'hour' 等运行时非法值（路由 `as Granularity` 强转不可信）。 */
 const GRANULARITIES = new Set<Granularity>(['day', 'week', 'month'])
-/** live 回退路径各粒度回溯天数（与前端 RANGE_SEC 同口径：day=30、week=12×7、month≈365）。 */
+/** live 回退路径各粒度回溯天数（spec §11.2 口径：day=30、week=12×7=84、month≈365）。 */
 const LIVE_RANGE_DAYS: Record<Granularity, number> = { day: 30, week: 84, month: 365 }
 /** 自然月视图固定回溯月数（spec §11.2：最近 12 自然月）。 */
 const MONTH_BUCKETS = 12

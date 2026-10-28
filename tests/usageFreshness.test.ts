@@ -12,23 +12,25 @@ const base: Freshness = {
 }
 
 describe('describeFreshness（看板数据新鲜度提示）', () => {
-  test('fresh → 无需警示（level none），文案含数据截至日', () => {
+  test('fresh → 无需警示（level none），文案含数据截至日与可归档起始', () => {
     const r = describeFreshness(base)
     expect(r.level).toBe('none')
     expect(r.text).toContain('2026-10-27')
+    expect(r.text).toContain('可归档起始')
   })
 
-  test('fresh 且有 availableFrom → 文案标注可归档起始（更早不可恢复，非当期无用量）', () => {
-    const r = describeFreshness({ ...base, status: 'fresh', availableFrom: '2026-09-13' })
+  test('fresh 且 availableFrom 为 null → 文案不出现「可归档起始」（无左端截断，避免误导）', () => {
+    const r = describeFreshness({ ...base, status: 'fresh', availableFrom: null })
     expect(r.level).toBe('none')
-    expect(r.text).toContain('2026-09-13')
+    expect(r.text).not.toContain('可归档起始')
   })
 
-  test('stale → 黄色警示（level warn），含数据截至与预期截至', () => {
+  test('stale → 黄色警示（level warn），含数据截至/预期截至与左端截断标注', () => {
     const r = describeFreshness({ ...base, status: 'stale', dataThrough: '2026-10-25', expectedThrough: '2026-10-27' })
     expect(r.level).toBe('warn')
     expect(r.text).toContain('2026-10-25')
     expect(r.text).toContain('2026-10-27')
+    expect(r.text).toContain('不可恢复')
   })
 
   test('live-bootstrap → 黄色警示，标注回填中/展示实时数据', () => {
@@ -53,5 +55,11 @@ describe('describeFreshness（看板数据新鲜度提示）', () => {
     const r = describeFreshness({ ...base, status: 'stale', dataThrough: null })
     expect(r.level).toBe('warn')
     expect(r.text).toContain('—')
+  })
+
+  test('未知 status → 保守警示（level warn），不失败开放为「正常」', () => {
+    const r = describeFreshness({ ...base, status: 'weird' as Freshness['status'] })
+    expect(r.level).toBe('warn')
+    expect(r.text).toContain('未知')
   })
 })
