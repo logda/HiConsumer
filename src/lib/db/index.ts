@@ -6,11 +6,12 @@ export type DB = Database.Database
 
 /**
  * 当前 schema 版本。写入 PRAGMA user_version；openDb 据此判定兼容性。
- * v1→v2 为仅加列的兼容迁移（business_systems/consumers 各加 origin），自动升级、数据保留；
- * 更早的旧库（user_version=0 且已含旧结构）与未来版本（>2）启动时明确报版本不兼容，
- * 不自动清空或破坏性升级；开发环境应改用新的 SQLite 文件，旧文件保留备份。
+ * v1→v2 为仅加列的兼容迁移（business_systems/consumers 各加 origin）；
+ * v2→v3 为仅加表的兼容迁移（daily_usage_rollups/usage_rollup_runs/usage_rollup_state），
+ * 均自动升级、数据保留；更早的旧库（user_version=0 且已含旧结构）与未来版本（>3）
+ * 启动时明确报版本不兼容，不自动清空或破坏性升级；开发环境应改用新的 SQLite 文件，旧文件保留备份。
  */
-export const REQUIRED_SCHEMA_VERSION = 2
+export const REQUIRED_SCHEMA_VERSION = 3
 
 /**
  * 定位 schema.sql（bundler 安全）：不使用 `import.meta.url` —— Next 的 webpack 打包会注入
@@ -58,8 +59,8 @@ export function openDb(path: string): DB {
   }
 
   if (currentVersion === REQUIRED_SCHEMA_VERSION) return db
-  if (currentVersion === 1) {
-    migrate(db, 1)
+  if (currentVersion === 1 || currentVersion === 2) {
+    migrate(db, currentVersion)
     return db
   }
   throw new Error(
@@ -78,6 +79,7 @@ function columnExists(db: DB, table: string, column: string): boolean {
  * 每列先查存在性再 ALTER，半迁移状态（部分列已加、版本号未写）重开可幂等补齐。
  */
 function migrate(db: DB, from: number): void {
+  // 逐级补齐，绝不改列/删列/重建表；每级幂等，半迁移状态重开可续补。
   if (from === 1) {
     // v1→v2：业务系统与消费者各加来源标记（platform 平台创建 / external 外部接入只读）
     for (const table of ['business_systems', 'consumers']) {
@@ -88,6 +90,13 @@ function migrate(db: DB, from: number): void {
         )
       }
     }
+    db.pragma('user_version = 2')
+    from = 2
+  }
+  if (from === 2) {
+    // v2→v3：仅新增用量日汇总三表/索引。schema.sql 全为 CREATE ... IF NOT EXISTS，
+    // 对已存在表是幂等 no-op，只补齐缺失的 v3 表，绝不触碰或重建既有表与数据。
+    db.exec(readFileSync(resolveSchemaPath(), 'utf8'))
     db.pragma(`user_version = ${REQUIRED_SCHEMA_VERSION}`)
     return
   }

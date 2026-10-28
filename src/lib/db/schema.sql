@@ -115,3 +115,55 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_logs(target_type, target_id);
+
+-- 用量日汇总事实表（v3）：T+1 物化 Higress/Prometheus 用量，看板只读本表，历史永久保留。
+-- 稀疏存储：仅写入当日有用量的 (consumer_name, model) 组合。不存平均值，平均在查询时以累计时延÷请求数计算。
+-- 不对 consumer_name/model 建外键，以容纳未建档消费者与上游未知模型；业务系统归属在查询时经 consumer→system 映射解析。
+CREATE TABLE IF NOT EXISTS daily_usage_rollups (
+  usage_date              TEXT NOT NULL,           -- TIMEZONE 下的自然日 YYYY-MM-DD
+  consumer_name           TEXT NOT NULL,
+  model                   TEXT NOT NULL,
+  input_tokens            REAL NOT NULL,
+  output_tokens           REAL NOT NULL,
+  request_count           REAL NOT NULL,
+  service_duration_ms     REAL NOT NULL,           -- 累计服务耗时(ms)
+  first_token_duration_ms REAL NOT NULL,           -- 累计首 token 耗时(ms)
+  collected_at            TEXT NOT NULL,
+  PRIMARY KEY (usage_date, consumer_name, model)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_rollups_consumer_date ON daily_usage_rollups(consumer_name, usage_date);
+CREATE INDEX IF NOT EXISTS idx_usage_rollups_model_date ON daily_usage_rollups(model, usage_date);
+
+-- 采集运行台账（v3）：每个自然日一行，区分「成功(含合法零数据日)」「失败可重试」「上游已过期」与「尚未采集」。
+CREATE TABLE IF NOT EXISTS usage_rollup_runs (
+  usage_date    TEXT PRIMARY KEY,
+  status        TEXT NOT NULL CHECK (status IN ('running','success','failed','source_unavailable')),
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  row_count     INTEGER,
+  started_at    TEXT,
+  completed_at  TEXT,
+  last_error    TEXT,
+  source_mode   TEXT,
+  updated_at    TEXT NOT NULL
+);
+
+-- 采集全局状态（v3）：单行(id=1)，记录 bootstrap 进度、来源保留期、当前任务与最新可用日期边界。
+CREATE TABLE IF NOT EXISTS usage_rollup_state (
+  id                       INTEGER PRIMARY KEY CHECK (id = 1),
+  bootstrap_status         TEXT NOT NULL CHECK (bootstrap_status IN ('pending','running','blocked','complete')),
+  configured_backfill_days TEXT NOT NULL,
+  source_retention_days    INTEGER,
+  source_retention_mode    TEXT CHECK (source_retention_mode IN ('detected','configured')),
+  actual_backfill_days     INTEGER,
+  available_from           TEXT,
+  data_through             TEXT,
+  current_job_type         TEXT CHECK (current_job_type IN ('bootstrap','scheduled','retry','reconcile','manual')),
+  job_from                 TEXT,
+  job_to                   TEXT,
+  job_total_days           INTEGER,
+  job_completed_days       INTEGER,
+  last_success_at          TEXT,
+  last_error               TEXT,
+  validation_detail        TEXT,                    -- JSON 校验摘要，禁止记录凭据/完整 PromQL
+  updated_at               TEXT NOT NULL
+);

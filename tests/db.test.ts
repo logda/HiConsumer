@@ -13,6 +13,9 @@ const EXPECTED_TABLES = [
   'application_items',
   'consumer_model_grants',
   'audit_logs',
+  'daily_usage_rollups',
+  'usage_rollup_runs',
+  'usage_rollup_state',
 ]
 
 function tableNames(db: Database.Database): string[] {
@@ -27,7 +30,7 @@ function columnNames(db: Database.Database, table: string): string[] {
 }
 
 describe('openDb', () => {
-  test('全新库建出 7 张表并写入 user_version=REQUIRED', () => {
+  test('全新库建出全部表（含用量汇总三表）并写入 user_version=REQUIRED', () => {
     const db = openDb(':memory:')
     expect(tableNames(db)).toEqual(expect.arrayContaining(EXPECTED_TABLES))
     expect(db.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
@@ -100,7 +103,7 @@ describe('openDb', () => {
   })
 })
 
-describe('openDb v1→v2 加列迁移', () => {
+describe('openDb v1→v2→v3 迁移', () => {
   /** 用 v1 schema 快照建旧库（user_version=1）并埋入存量数据，返回库文件路径。 */
   function makeV1Db(file: string, opts?: { preAddSystemsOrigin?: boolean }): void {
     const raw = new Database(file)
@@ -125,15 +128,18 @@ describe('openDb v1→v2 加列迁移', () => {
     raw.close()
   }
 
-  test('v1 库自动升 v2：加 origin 列、存量行保留且默认 platform', () => {
+  test('v1 库自动升 v3：加 origin 列、建用量汇总三表、存量行保留且默认 platform', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'v1.sqlite')
     try {
       makeV1Db(file)
       const db = openDb(file)
-      expect(db.pragma('user_version', { simple: true })).toBe(2)
+      expect(db.pragma('user_version', { simple: true })).toBe(3)
       expect(columnNames(db, 'business_systems')).toContain('origin')
       expect(columnNames(db, 'consumers')).toContain('origin')
+      expect(tableNames(db)).toEqual(
+        expect.arrayContaining(['daily_usage_rollups', 'usage_rollup_runs', 'usage_rollup_state']),
+      )
       expect(db.prepare(`SELECT system_code, origin FROM business_systems`).get()).toEqual({
         system_code: 'S1',
         origin: 'platform',
@@ -148,14 +154,14 @@ describe('openDb v1→v2 加列迁移', () => {
     }
   })
 
-  test('已迁移库幂等重开：版本仍为 2、不报重复列', () => {
+  test('已迁移库幂等重开：版本仍为 3、不报重复列', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'v1.sqlite')
     try {
       makeV1Db(file)
       openDb(file).close()
       const db2 = openDb(file)
-      expect(db2.pragma('user_version', { simple: true })).toBe(2)
+      expect(db2.pragma('user_version', { simple: true })).toBe(3)
       expect(db2.prepare(`SELECT COUNT(*) AS n FROM business_systems`).get()).toEqual({ n: 1 })
       db2.close()
     } finally {
@@ -169,7 +175,7 @@ describe('openDb v1→v2 加列迁移', () => {
     try {
       makeV1Db(file, { preAddSystemsOrigin: true })
       const db = openDb(file)
-      expect(db.pragma('user_version', { simple: true })).toBe(2)
+      expect(db.pragma('user_version', { simple: true })).toBe(3)
       expect(columnNames(db, 'consumers')).toContain('origin')
       expect(db.prepare(`SELECT origin FROM business_systems`).get()).toEqual({ origin: 'platform' })
       db.close()
@@ -178,24 +184,84 @@ describe('openDb v1→v2 加列迁移', () => {
     }
   })
 
-  test('全新库：user_version=2 且两表含 origin 列', () => {
+  test('全新库：user_version=3 且两表含 origin 列', () => {
     const db = openDb(':memory:')
-    expect(db.pragma('user_version', { simple: true })).toBe(2)
-    expect(REQUIRED_SCHEMA_VERSION).toBe(2)
+    expect(db.pragma('user_version', { simple: true })).toBe(3)
+    expect(REQUIRED_SCHEMA_VERSION).toBe(3)
     expect(columnNames(db, 'business_systems')).toContain('origin')
     expect(columnNames(db, 'consumers')).toContain('origin')
     db.close()
   })
 
-  test('fail-fast 保持：user_version=3 未知版本 → 抛版本不兼容', () => {
+  test('fail-fast 保持：user_version=4 未知版本 → 抛版本不兼容', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'future.sqlite')
     try {
       makeV1Db(file)
       const raw = new Database(file)
-      raw.pragma('user_version = 3')
+      raw.pragma('user_version = 4')
       raw.close()
       expect(() => openDb(file)).toThrow(/版本不兼容/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('openDb v2→v3 加表迁移', () => {
+  /** 构造真实 v2 库：含 origin 列、user_version=2、无用量汇总三表，并埋入存量数据。 */
+  function makeV2Db(file: string): void {
+    const raw = new Database(file)
+    raw.exec(readFileSync(join(process.cwd(), 'tests/fixtures/schema-v1.sql'), 'utf8'))
+    for (const table of ['business_systems', 'consumers']) {
+      raw.exec(
+        `ALTER TABLE ${table} ADD COLUMN origin TEXT NOT NULL DEFAULT 'platform'
+         CHECK (origin IN ('platform','external'))`,
+      )
+    }
+    raw.pragma('user_version = 2')
+    raw
+      .prepare(
+        `INSERT INTO business_systems (system_code,name,owner_name,owner_empno,status,origin,created_at,updated_at)
+         VALUES ('S1','系统一','张三','E1','active','platform','t','t')`,
+      )
+      .run()
+    raw.close()
+  }
+
+  test('v2 库升级前无汇总三表，升级后补齐且存量数据保留', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
+    const file = join(dir, 'v2.sqlite')
+    try {
+      makeV2Db(file)
+      // 升级前：确无 v3 三表
+      const before = new Database(file)
+      expect(tableNames(before)).not.toContain('daily_usage_rollups')
+      before.close()
+
+      const db = openDb(file)
+      expect(db.pragma('user_version', { simple: true })).toBe(3)
+      expect(tableNames(db)).toEqual(
+        expect.arrayContaining(['daily_usage_rollups', 'usage_rollup_runs', 'usage_rollup_state']),
+      )
+      // 非破坏性：存量业务数据保留
+      expect(db.prepare(`SELECT COUNT(*) AS n FROM business_systems`).get()).toEqual({ n: 1 })
+      db.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('v2→v3 幂等重开：版本仍为 3、不报重复表', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
+    const file = join(dir, 'v2.sqlite')
+    try {
+      makeV2Db(file)
+      openDb(file).close()
+      const db2 = openDb(file)
+      expect(db2.pragma('user_version', { simple: true })).toBe(3)
+      expect(db2.prepare(`SELECT COUNT(*) AS n FROM business_systems`).get()).toEqual({ n: 1 })
+      db2.close()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
