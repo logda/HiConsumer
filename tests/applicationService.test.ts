@@ -566,6 +566,33 @@ describe('ApplicationService.importExternalConsumer 与外部系统只读守卫'
     ).rejects.toThrow(/外部接入系统/)
   })
 
+  test('外部系统 approve → 拒绝（绕过 submit 直插申请单，兜底守卫仍拦截）', async () => {
+    const c = mk()
+    const { id } = c.svc.importExternalConsumer(EXT, 'admin')
+    // submit 会拒绝外部系统，故直接经 repo 造一张挂到外部系统的 pending 申请单，验证 approve 的兜底守卫。
+    const appId = c.applications.insert(
+      {
+        system_id: id,
+        request_type: 'add',
+        applicant_name: '王',
+        applicant_empno: 'E1',
+        scenario: '直插',
+        remark: '',
+        initiated_by: 'applicant',
+        system_snapshot: { system_code: 'EXT1', name: '外部系统', owner_name: '王', owner_empno: 'E1' },
+      },
+      NOW,
+    )
+    c.items.bulkInsert([{ application_id: appId, model_id: c.turbo, requested_expires_at: null }])
+    await expect(c.svc.approve(appId, 'admin')).rejects.toThrow(/外部接入系统/)
+    // 兜底拦截后：申请仍 pending、无权限产生、消费者保持 external/active/无凭证、不触发同步。
+    expect(c.applications.getById(appId)!.status).toBe('pending')
+    const consumer = c.consumers.getBySystemId(id)!
+    expect(c.grants.getByConsumerAndModel(consumer.id, c.turbo)).toBeUndefined()
+    expect(consumer.credential).toBeNull()
+    expect(c.syncCalls).toHaveLength(0)
+  })
+
   test('停用外部系统: 系统 disabled + 审计, 但消费者不 markRevoked、不触发同步', async () => {
     const c = mk()
     const { id } = c.svc.importExternalConsumer(EXT, 'admin')

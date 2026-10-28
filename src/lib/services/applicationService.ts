@@ -317,6 +317,9 @@ export class ApplicationService {
       const app = this.requirePending(applications.getById(id), `application ${id}`)
       const system = systems.getById(app.system_id)
       if (!system) throw new BusinessRuleError(`系统不存在: ${app.system_id}`)
+      // 外部接入系统只读：正常路径下 submit/adminUpsertGrant/adminRevoke 均已拒绝，外部系统不会有申请单到达此处；
+      // 仍显式兜底，使「外部系统永不产生权限变更」不变量在本地可验证，防未来新增申请创建路径遗漏守卫。
+      if (system.origin === 'external') throw new BusinessRuleError(EXTERNAL_READONLY_MSG)
       const consumer = consumers.getBySystemId(app.system_id)
       if (!consumer) throw new BusinessRuleError('系统缺少预留消费者身份')
       const appItems = items.listByApplication(id)
