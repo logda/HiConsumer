@@ -13,6 +13,7 @@ interface SystemRow {
   owner_name: string
   owner_empno: string
   status: 'pending' | 'active' | 'disabled'
+  origin: 'platform' | 'external'
   disabled_reason: string | null
   created_at: string
   updated_at: string
@@ -290,16 +291,25 @@ export default function SystemDetailPage() {
 
   async function onStatus(action: 'disable' | 'restore') {
     if (!detail) return
+    const isExt = detail.system.origin === 'external'
     let reason = ''
     if (action === 'disable') {
-      const r = globalThis.prompt('停用系统（撤销网关身份、清理其受管路由准入，保留历史）：请输入原因')
+      const promptText = isExt
+        ? '停用仅影响本平台展示，不会改动网关侧消费者。请输入原因'
+        : '停用系统（撤销网关身份、清理其受管路由准入，保留历史）：请输入原因'
+      const r = globalThis.prompt(promptText)
       if (r === null) return
       reason = r.trim()
       if (!reason) {
         setError('停用必须填写原因')
         return
       }
-    } else if (!globalThis.confirm('恢复系统？将复用原身份与 Key，仅恢复仍有效的模型权限。')) return
+    } else if (
+      !globalThis.confirm(
+        isExt ? '恢复该外部接入系统在本平台的展示？' : '恢复系统？将复用原身份与 Key，仅恢复仍有效的模型权限。',
+      )
+    )
+      return
     setBusy(true)
     setError(null)
     try {
@@ -316,6 +326,8 @@ export default function SystemDetailPage() {
   if (!detail) return <div className="container">{error && <div className="alert alert-error">{error}</div>}</div>
 
   const { system, consumer, grants, applications } = detail
+  // 外部接入系统只读：仅归属展示用量，平台不管理其权限与凭证（spec：仅用量归属展示 / 永久只读）。
+  const isExternal = system.origin === 'external'
   // model_id → 当前权限版本，用于标记历史明细“已被后续变更替代”（方案§7）。
   const currentVersion = new Map<number, number>()
   for (const g of grants) currentVersion.set(g.model_id, g.version)
@@ -330,9 +342,17 @@ export default function SystemDetailPage() {
           <a href="/admin/systems" className="muted">
             ← 返回系统列表
           </a>
-          <h1>{system.name}</h1>
+          <h1>
+            {system.name}
+            {isExternal && (
+              <span className="muted" style={{ marginLeft: 8, fontSize: 14, fontWeight: 400 }}>
+                外部
+              </span>
+            )}
+          </h1>
           <div className="muted">
             系统编码 {system.system_code} · 负责人 {system.owner_name}（{system.owner_empno}）· 建档 {fmtTime(system.created_at)}
+            {isExternal && ' · 外部接入（只读）'}
           </div>
         </div>
         <div className="actions" style={{ marginTop: 0 }}>
@@ -363,7 +383,14 @@ export default function SystemDetailPage() {
       {/* 技术身份（消费者 / Key） */}
       <div className="card">
         <h2>网关身份（消费者）</h2>
-        {!consumer ? (
+        {isExternal ? (
+          <>
+            <div style={{ fontWeight: 600 }}>{consumer?.consumer_name ?? '—'}</div>
+            <div className="muted" style={{ marginTop: 4 }}>
+              外部接入：凭证由外部持有，平台不管理。
+            </div>
+          </>
+        ) : !consumer ? (
           <div className="muted">尚未开通：首次申请审批通过后自动开通唯一身份与 Key。</div>
         ) : (
           <>
@@ -436,7 +463,8 @@ export default function SystemDetailPage() {
         )}
       </div>
 
-      {/* 管理员授权面板：手动新增授权（留痕由后端生成 admin 发起的申请单） */}
+      {/* 管理员授权面板：手动新增授权（留痕由后端生成 admin 发起的申请单）；外部接入系统只读，整块隐藏。 */}
+      {!isExternal && (
       <div className="card">
         <h2>新增模型授权</h2>
         {system.status === 'disabled' ? (
@@ -480,12 +508,15 @@ export default function SystemDetailPage() {
           </>
         )}
       </div>
+      )}
 
       {/* 当前模型权限 */}
       <div className="card">
         <h2>当前模型权限</h2>
         {grants.length === 0 ? (
-          <div className="muted">暂无权限记录。</div>
+          <div className="muted">
+            {isExternal ? '外部接入系统的权限由 Higress 侧管理，平台不展示。' : '暂无权限记录。'}
+          </div>
         ) : (
           <table>
             <thead>
@@ -536,7 +567,9 @@ export default function SystemDetailPage() {
       <div className="card">
         <h2>申请历史</h2>
         {applications.length === 0 ? (
-          <div className="muted">暂无申请记录。</div>
+          <div className="muted">
+            {isExternal ? '外部接入系统不产生平台申请记录。' : '暂无申请记录。'}
+          </div>
         ) : (
           applications.map((a) => (
             <div key={a.id} style={{ borderBottom: '1px solid rgba(0,0,0,0.08)', padding: '12px 0' }}>

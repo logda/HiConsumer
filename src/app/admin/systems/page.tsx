@@ -12,6 +12,7 @@ interface SystemRow {
   owner_name: string
   owner_empno: string
   status: 'pending' | 'active' | 'disabled'
+  origin: 'platform' | 'external'
   disabled_reason: string | null
   created_at: string
   updated_at: string
@@ -40,6 +41,14 @@ export default function SystemsPage() {
   const [newSys, setNewSys] = useState({ system_code: '', name: '', owner_name: '', owner_empno: '' })
   const [submitting, setSubmitting] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
+  // 导入外部消费者（只读外部接入）：showImport 控制展开，字段对齐 externalImportSchema。
+  const [showImport, setShowImport] = useState(false)
+  const [extConsumers, setExtConsumers] = useState<{ name: string }[]>([])
+  const [extLoading, setExtLoading] = useState(false)
+  const [extError, setExtError] = useState<string | null>(null)
+  const [importForm, setImportForm] = useState({ consumer_name: '', system_code: '', name: '', owner_name: '', owner_empno: '' })
+  const [importing, setImporting] = useState(false)
+  const [importError, setImportError] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -64,9 +73,32 @@ export default function SystemsPage() {
     void load()
   }, [load])
 
+  // 拉取 Higress 上尚未认领的消费者，供导入卡片下拉选择；401 走登录跳转，其余（含 502）显示为 extError。
+  const loadExternal = useCallback(async () => {
+    setExtLoading(true)
+    setExtError(null)
+    try {
+      const r = await adminApi<{ consumers: { name: string }[] }>('/api/admin/external-consumers')
+      setExtConsumers(r.consumers)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearToken()
+        router.replace('/admin/login')
+        return
+      }
+      setExtError(err instanceof ApiError ? err.message : '拉取外部消费者列表失败')
+    } finally {
+      setExtLoading(false)
+    }
+  }, [router])
+
   const setField =
     (k: keyof typeof newSys) => (e: React.ChangeEvent<HTMLInputElement>) =>
       setNewSys((f) => ({ ...f, [k]: e.target.value }))
+
+  const setImportField =
+    (k: keyof typeof importForm) => (e: React.ChangeEvent<HTMLInputElement>) =>
+      setImportForm((f) => ({ ...f, [k]: e.target.value }))
 
   async function onCreate(e: React.FormEvent) {
     e.preventDefault()
@@ -92,6 +124,29 @@ export default function SystemsPage() {
     }
   }
 
+  async function onImport(e: React.FormEvent) {
+    e.preventDefault()
+    setImportError(null)
+    setImporting(true)
+    try {
+      await adminApi('/api/admin/external-consumers/import', { method: 'POST', body: { ...importForm } })
+      setShowImport(false)
+      setImportForm({ consumer_name: '', system_code: '', name: '', owner_name: '', owner_empno: '' })
+      // 导入的外部系统恒为 active（见 importExternalConsumer）：与 onCreate 相同的筛选回退逻辑，确保新行可见。
+      if (statusFilter !== 'all') setStatusFilter('all')
+      else await load()
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearToken()
+        router.replace('/admin/login')
+        return
+      }
+      setImportError(err instanceof ApiError ? err.message : '导入失败，请稍后重试')
+    } finally {
+      setImporting(false)
+    }
+  }
+
   return (
     <div>
       <div className="row-between">
@@ -103,10 +158,25 @@ export default function SystemsPage() {
             disabled={submitting}
             onClick={() => {
               setShowForm((v) => !v)
+              setShowImport(false)
               setFormError(null)
             }}
           >
             {showForm ? '收起' : '新建系统'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            disabled={importing}
+            onClick={() => {
+              const next = !showImport
+              setShowImport(next)
+              setShowForm(false)
+              setImportError(null)
+              if (next) void loadExternal()
+            }}
+          >
+            {showImport ? '收起' : '导入外部消费者'}
           </button>
           <label style={{ margin: 0 }}>
             状态{' '}
@@ -168,6 +238,75 @@ export default function SystemsPage() {
         </div>
       )}
 
+      {showImport && (
+        <div className="card">
+          <h2>导入外部消费者</h2>
+          <div className="field-hint" style={{ marginBottom: 8 }}>
+            导入后该系统为只读外部接入：仅归属展示用量，平台不管理其权限与凭证。
+          </div>
+          {importError && <div className="alert alert-error">{importError}</div>}
+          {extError ? (
+            <div className="alert alert-error">{extError}</div>
+          ) : extLoading ? (
+            <div className="muted">加载可认领消费者…</div>
+          ) : extConsumers.length === 0 ? (
+            <div className="muted">无可认领的外部消费者。</div>
+          ) : (
+            <form onSubmit={onImport}>
+              <label>网关消费者（Higress 现有身份）</label>
+              <select
+                value={importForm.consumer_name}
+                onChange={(e) => setImportForm((f) => ({ ...f, consumer_name: e.target.value }))}
+                disabled={importing}
+                required
+              >
+                <option value="">请选择消费者</option>
+                {extConsumers.map((c) => (
+                  <option key={c.name} value={c.name}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              <div className="grid-2" style={{ gap: 12, marginTop: 8 }}>
+                <div>
+                  <label>系统编码</label>
+                  <input type="text" value={importForm.system_code} onChange={setImportField('system_code')} placeholder="唯一，创建后不可变" required />
+                </div>
+                <div>
+                  <label>系统名称</label>
+                  <input type="text" value={importForm.name} onChange={setImportField('name')} required />
+                </div>
+                <div>
+                  <label>负责人姓名</label>
+                  <input type="text" value={importForm.owner_name} onChange={setImportField('owner_name')} required />
+                </div>
+                <div>
+                  <label>负责人工号</label>
+                  <input type="text" value={importForm.owner_empno} onChange={setImportField('owner_empno')} required />
+                </div>
+              </div>
+              <div className="actions">
+                <button type="submit" disabled={importing}>
+                  {importing ? '导入中…' : '导入'}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={importing}
+                  onClick={() => {
+                    setShowImport(false)
+                    setImportForm({ consumer_name: '', system_code: '', name: '', owner_name: '', owner_empno: '' })
+                    setImportError(null)
+                  }}
+                >
+                  取消
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+
       {error && <div className="alert alert-error">{error}</div>}
 
       <div className="card">
@@ -192,6 +331,11 @@ export default function SystemsPage() {
                 <tr key={s.id}>
                   <td>
                     <a href={`/admin/systems/${s.id}`}>{s.name}</a>
+                    {s.origin === 'external' && (
+                      <span className="muted" style={{ marginLeft: 6, fontSize: 12 }}>
+                        外部
+                      </span>
+                    )}
                   </td>
                   <td className="muted">{s.system_code}</td>
                   <td>
