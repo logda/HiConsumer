@@ -525,7 +525,7 @@ describe('模型目录', () => {
 })
 
 describe('总览', () => {
-  test('GET overview→200 {byBusinessSystem, byBusinessSystemRequests, expiringSoon}', async () => {
+  test('GET overview→200 {byBusinessSystem, byBusinessSystemRequests, expiringSoon, freshness}', async () => {
     const tk = await token()
     const r = await overview(authed('http://x/api/admin/overview?window=30d', 'GET', tk))
     expect(r.status).toBe(200)
@@ -533,6 +533,46 @@ describe('总览', () => {
     expect(Array.isArray(body.byBusinessSystem)).toBe(true)
     expect(Array.isArray(body.byBusinessSystemRequests)).toBe(true)
     expect(Array.isArray(body.expiringSoon)).toBe(true)
+    expect(body.freshness).toMatchObject({ status: 'live-bootstrap' }) // 未回填 → live 回退（spec §12.1.2）
+  })
+
+  test('overview bootstrap complete→按业务系统数值来自 SQLite 日汇总', async () => {
+    const deps = getDeps()
+    const tk = await token()
+    const { id, systemId } = seedApplication(deps)
+    await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctxId(id))
+    const name = deps.consumers.getBySystemId(systemId)!.consumer_name
+    deps.dailyUsage.replaceDaily(
+      '2026-10-27',
+      [
+        { usage_date: '2026-10-27', consumer_name: name, model: 'qwen-turbo', input_tokens: 100, output_tokens: 50, request_count: 10, service_duration_ms: 0, first_token_duration_ms: 0 },
+        { usage_date: '2026-10-27', consumer_name: 'unknown-probe', model: 'qwen-turbo', input_tokens: 7, output_tokens: 0, request_count: 3, service_duration_ms: 0, first_token_duration_ms: 0 },
+      ],
+      '2026-10-27T23:00:00.000Z',
+    )
+    deps.dailyUsage.setState({ bootstrap_status: 'complete', last_success_at: '2026-10-28T02:10:00.000Z', last_error: null }, '2026-10-28T02:10:00.000Z')
+
+    const r = await overview(authed('http://x/api/admin/overview?window=30d', 'GET', tk))
+    expect(r.status).toBe(200)
+    const body = await r.json()
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const row = body.byBusinessSystem.find((x: any) => x.system_id === systemId)
+    expect(row).toMatchObject({ businessSystem: '客服助手', total: 150 }) // token: 100+50，归并到所属系统
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const reqRow = body.byBusinessSystemRequests.find((x: any) => x.system_id === systemId)
+    expect(reqRow).toMatchObject({ total: 10 })
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect(body.byBusinessSystem.some((x: any) => x.system_id === null && x.businessSystem === '未知')).toBe(true) // 未建档探针归未知桶
+    expect(body.freshness).toMatchObject({ dataThrough: '2026-10-27', availableFrom: '2026-10-27' })
+  })
+
+  test('overview 非法 window→400；未授权→401', async () => {
+    const tk = await token()
+    expect((await overview(authed('http://x/api/admin/overview?window=abc', 'GET', tk))).status).toBe(400)
+    expect((await overview(authed('http://x/api/admin/overview?window=99999d', 'GET', tk))).status).toBe(400)
+    expect(
+      (await overview(asReq(new Request('http://x/api/admin/overview', { method: 'GET' })))).status,
+    ).toBe(401)
   })
 
   test('overview 不再返回消费者级 topN/topNByRequests（看板只按系统聚合）', async () => {
