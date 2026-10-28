@@ -56,7 +56,23 @@ export class UsageRollupScheduler {
   constructor(private deps: SchedulerDeps) {
     // 确保单行状态存在：setState 只 UPDATE id=1，行缺失时会静默 0 行更新；
     // getState() 惰性 INSERT OR IGNORE pending 初值，是所有后续 setState 的初始化入口。
-    this.deps.repo.getState()
+    const state = this.deps.repo.getState()
+    // 启动恢复（OOS-3）：单副本刚构造，内存 inFlight 必为 false，任何非空 current_job_type 都是上个进程
+    // 在任务中途被杀（崩溃/OOM/SIGKILL）的残留。complete 稳态下重启只走 runReconcile（从不触碰 current_job_type），
+    // 残留会永久留存 → 前端状态卡 running 恒真、每 5s 无限轮询并谎报「正在执行」。复位当前任务标记与进度；
+    // 不动 bootstrap_status（running/pending/blocked 由 instrumentation 分流重跑，complete 保持黏住）。
+    if (state.current_job_type != null) {
+      this.deps.repo.setState(
+        {
+          current_job_type: null,
+          job_from: null,
+          job_to: null,
+          job_total_days: null,
+          job_completed_days: null,
+        },
+        this.deps.now().toISOString(),
+      )
+    }
   }
 
   /** 注册结算与重试两个 cron（均按 tz）；重复调用先停旧任务，避免热重载泄漏。 */
@@ -239,10 +255,14 @@ export class UsageRollupScheduler {
       const detail = JSON.stringify(validation)
       const dataThrough = this.deps.repo.dataThrough()
       const availableFrom = this.deps.repo.availableFrom()
+      // 台账级覆盖度门控（OOS-1）：与 runManualRebuild 同款——[availableFrom,dataThrough] 内任何 failed 残留日
+      // 都是真缺口（本轮 start 之前的失败日不在 missing 范围、不会被重试，也不计入本轮 failed），不得置 complete，
+      // 否则击穿 Task 8 载荷不变量（看板切读 SQLite 把缺口日渲染成伪造零桶，违反 spec §8.4）。
+      const failedRuns = this.deps.repo.listRuns().filter((run) => run.status === 'failed')
       console.log(
-        `[usage-rollup] bootstrap done range=${hasRange ? `${start}..${yesterday}` : 'empty'} succeeded=${succeeded} failed=${failed} unavailable=${unavailable} validationOk=${validation.ok}`,
+        `[usage-rollup] bootstrap done range=${hasRange ? `${start}..${yesterday}` : 'empty'} succeeded=${succeeded} failed=${failed} unavailable=${unavailable} ledgerFailed=${failedRuns.length} validationOk=${validation.ok}`,
       )
-      if (failed === 0 && validation.ok) {
+      if (failed === 0 && validation.ok && failedRuns.length === 0) {
         this.deps.repo.setState(
           {
             bootstrap_status: 'complete',
@@ -260,14 +280,23 @@ export class UsageRollupScheduler {
           nowIso(),
         )
       } else {
-        const reason = failed > 0 ? `回填有 ${failed} 日采集失败` : '影子校验未通过'
+        // blocked 三类成因：本轮采集失败 / 影子校验未通过 / 台账残留（含前序运行）采集失败日。
+        // 附全部 failed 台账日，运维可直接定位需补重建的缺口日期（Issue#4/Task12 M1）。
+        const failedDates = failedRuns.map((run) => run.usage_date)
+        const dateHint = failedDates.length > 0 ? `（${failedDates.join('、')}）` : ''
+        const reason =
+          failed > 0
+            ? `回填有 ${failed} 日采集失败`
+            : !validation.ok
+              ? '影子校验未通过'
+              : `台账残留 ${failedDates.length} 个采集失败日`
         this.deps.repo.setState(
           {
             bootstrap_status: 'blocked',
             data_through: dataThrough,
             available_from: availableFrom,
             validation_detail: detail,
-            last_error: `${reason}，已禁止自动切换读日汇总`,
+            last_error: `${reason}${dateHint}，已禁止自动切换读日汇总`,
             current_job_type: null,
           },
           nowIso(),
@@ -364,12 +393,14 @@ export class UsageRollupScheduler {
           if (validation) {
             patch.validation_detail = JSON.stringify(validation)
             // 覆盖度门控：全库台账仍有 failed 日（含区间外残留缺口）则不恢复自动切换
-            const hasFailedRuns = this.deps.repo.listRuns().some((run) => run.status === 'failed')
-            if (validation.ok && !hasFailedRuns) {
+            const failedRuns = this.deps.repo.listRuns().filter((run) => run.status === 'failed')
+            if (validation.ok && failedRuns.length === 0) {
               patch.bootstrap_status = 'complete'
               patch.last_error = null
             } else if (validation.ok) {
-              patch.last_error = '重建区间外仍有采集失败日，暂不恢复自动切换读日汇总'
+              // 附区间外残留 failed 日，运维可定位需补重建的缺口（Issue#4/Task12 M1）
+              const dates = failedRuns.map((run) => run.usage_date)
+              patch.last_error = `重建区间外仍有采集失败日（${dates.join('、')}），暂不恢复自动切换读日汇总`
             } else {
               patch.last_error = '重建后影子校验未通过，仍禁止自动切换读日汇总'
             }

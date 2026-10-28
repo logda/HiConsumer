@@ -549,3 +549,58 @@ describe('UsageRollupScheduler — fix round 回归', () => {
     await running
   })
 })
+
+describe('UsageRollupScheduler — 最终整分支评审回归（OOS-1 / OOS-3）', () => {
+  test('OOS-1：跨重启 bootstrap，[availableFrom,dataThrough] 内存在 start 前 failed 残留日 → 不得置 complete', async () => {
+    // 前序运行已归档 10-20..10-24（其中 10-22 采集失败、台账留 failed）；本轮 retention 前移使 start=10-25，
+    // 10-22 落在 start 之前 → 不在 missingDates 范围、本轮不会重试，也不计入本轮 failed。
+    // 仅看「本轮 failed===0 && validation.ok」会误置 complete，击穿 Task 8 载荷不变量（缺口日被渲染成伪造零桶，spec §8.4）。
+    const collector = stubCollector({ earliestRecoverableDate: async () => '2026-10-25' })
+    const { repo, scheduler } = makeScheduler(collector)
+    seedSuccess(repo, ['2026-10-20', '2026-10-21', '2026-10-23', '2026-10-24'])
+    repo.markRunFailed('2026-10-22', 'failed', 'prom down', '2026-10-28T00:00:00.000Z')
+    await scheduler.runBootstrap()
+    const st = repo.getState()
+    expect(st.bootstrap_status).toBe('blocked') // 台账级覆盖度门控拦住残留缺口
+    expect(st.last_error).toContain('2026-10-22') // 附具体缺口日，运维可定位补重建（Issue#4/Task12 M1）
+    expect(st.current_job_type).toBeNull()
+    expect(st.available_from).toBe('2026-10-20') // 残留缺口日 10-22 ∈ [availableFrom,dataThrough]
+    expect(st.data_through).toBe('2026-10-24')
+  })
+
+  test('OOS-3：构造时 current_job_type 残留（上进程崩溃未复位）→ 复位为 null，前端不再恒真轮询', () => {
+    // complete 稳态下手工重建中途被 SIGKILL：状态行残留 current_job_type='manual' + 进度。
+    // 重启后 instrumentation 按 bootstrap_status='complete' 只走 runReconcile（从不触碰 current_job_type），
+    // 残留会永久留存 → 状态卡 running=（complete!=='running'）||（'manual'!=null）恒真 → 每 5s 无限轮询。
+    const db = openDb(':memory:')
+    const repo = new DailyUsageRepo(db)
+    repo.getState()
+    repo.setState(
+      {
+        bootstrap_status: 'complete',
+        current_job_type: 'manual',
+        job_from: '2026-10-20',
+        job_to: '2026-10-27',
+        job_total_days: 8,
+        job_completed_days: 3,
+      },
+      '2026-10-28T00:00:00.000Z',
+    )
+    // 重启 → 构造调度器（单副本刚启动，内存 inFlight 必为 false，任何非空 current_job_type 都是残留）
+    new UsageRollupScheduler({
+      collector: stubCollector() as unknown as UsageRollupCollector,
+      repo,
+      tz: TZ,
+      now: FIXED_NOW,
+      configuredBackfillDays: 'auto',
+      live: liveStub,
+      validationWindow: 'month',
+    })
+    const st = repo.getState()
+    expect(st.bootstrap_status).toBe('complete') // 不动 bootstrap_status（instrumentation 分流依据）
+    expect(st.current_job_type).toBeNull() // 复位 → 前端 running=false，停止轮询
+    expect(st.job_from).toBeNull()
+    expect(st.job_to).toBeNull()
+    expect(st.job_completed_days).toBeNull()
+  })
+})
