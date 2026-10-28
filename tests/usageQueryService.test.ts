@@ -189,6 +189,16 @@ describe('UsageQueryService — §12.3 不伪造零值（序列起点夹取 avai
     expect(view.timeseries[0]).toEqual({ ts: '2026-10-27T00:00:00.000Z', input: 100, output: 0, requests: 0 })
   })
 
+  test('day：availableFrom=through-10 → 夹取为 11 点（非满 30、非退化 1）', async () => {
+    const { repo, svc } = makeService()
+    seedSuccessRange(repo, '2026-10-17', '2026-10-27') // availableFrom=10-17 = through-10
+    seedComplete(repo, [fact('2026-10-27', 'c1', 'm1', { input: 100, output: 0, requests: 0 })])
+    const view = await svc.globalView('30d', 'day')
+    expect(view.timeseries).toHaveLength(11) // 10-17..10-27
+    expect(view.timeseries[0]).toEqual({ ts: '2026-10-17T00:00:00.000Z', input: 0, output: 0, requests: 0 })
+    expect(view.timeseries[10]).toEqual({ ts: '2026-10-27T00:00:00.000Z', input: 100, output: 0, requests: 0 })
+  })
+
   test('month：availableFrom=当月 → 只输出 1 个自然月，不补 11 个伪造零月', async () => {
     const { repo, svc } = makeService()
     seedComplete(repo, [fact('2026-10-27', 'c1', 'm1', { input: 100, output: 0, requests: 0 })]) // availableFrom=10-27
@@ -204,6 +214,20 @@ describe('UsageQueryService — §12.3 不伪造零值（序列起点夹取 avai
     const view = await svc.globalView('30d', 'week')
     expect(view.timeseries).toHaveLength(1)
     expect(view.timeseries[0]).toEqual({ ts: '2026-10-21T00:00:00.000Z', input: 100, output: 0, requests: 0 })
+  })
+
+  test('week：leading 部分桶只累加已归档日（不可恢复日当 0，非伪造整桶）', async () => {
+    const { repo, svc } = makeService()
+    // availableFrom=10-25：末桶[10-21,10-27] 为部分桶，10-21..10-24 不可恢复→0，10-25/26/27 累加=112
+    seedSuccessRange(repo, '2026-10-25', '2026-10-27')
+    seedComplete(repo, [
+      fact('2026-10-25', 'c1', 'm1', { input: 5, output: 0, requests: 0 }),
+      fact('2026-10-26', 'c1', 'm1', { input: 7, output: 0, requests: 0 }),
+      fact('2026-10-27', 'c1', 'm1', { input: 100, output: 0, requests: 0 }),
+    ])
+    const view = await svc.globalView('30d', 'week')
+    expect(view.timeseries).toHaveLength(1)
+    expect(view.timeseries[0]).toEqual({ ts: '2026-10-21T00:00:00.000Z', input: 112, output: 0, requests: 0 })
   })
 })
 
