@@ -311,7 +311,13 @@ export class UsageRollupScheduler {
     return { accepted: true }
   }
 
-  /** 后台手工重建：更新 manual 任务状态与进度，隔离异常，最终释放锁。 */
+  /**
+   * 后台手工重建：更新 manual 任务状态与进度，隔离异常，最终释放锁。
+   * 重建无失败日时重新影子校验（spec §12.2「管理员修复或重建后重新校验」）：
+   * 校验通过且当前非 complete → 恢复 bootstrap_status='complete'（blocked 解除禁切）；
+   * 校验不通过 → 不升级、落 last_error；complete 稳态重建不重跑校验也绝不降级；
+   * 有失败日 → 不推进 last_success_at，落失败原因（与 reconcile/bootstrap 口径一致）。
+   */
   private async runManualRebuild(fromDate: string, toDate: string): Promise<void> {
     const nowIso = () => this.deps.now().toISOString()
     try {
@@ -333,15 +339,29 @@ export class UsageRollupScheduler {
       console.log(
         `[usage-rollup] manual rebuild done range=${fromDate}..${toDate} succeeded=${r.succeeded} failed=${r.failed} unavailable=${r.unavailable}`,
       )
-      this.deps.repo.setState(
-        {
-          current_job_type: null,
-          data_through: this.deps.repo.dataThrough(),
-          available_from: this.deps.repo.availableFrom(),
-          last_success_at: nowIso(),
-        },
-        nowIso(),
-      )
+      const patch: Partial<RollupState> = {
+        current_job_type: null,
+        data_through: this.deps.repo.dataThrough(),
+        available_from: this.deps.repo.availableFrom(),
+      }
+      if (r.failed > 0) {
+        patch.last_error = `手工重建有 ${r.failed} 日采集失败`
+      } else {
+        patch.last_success_at = nowIso()
+        const status = this.deps.repo.getState().bootstrap_status
+        if (status !== 'complete') {
+          // §12.2：非 complete（含 blocked）时重建后重新影子校验，通过则恢复自动切换读日汇总
+          const validation = await this.deps.collector.validateAgainstLive(this.deps.live, this.deps.validationWindow)
+          patch.validation_detail = JSON.stringify(validation)
+          if (validation.ok) {
+            patch.bootstrap_status = 'complete'
+            patch.last_error = null
+          } else {
+            patch.last_error = '重建后影子校验未通过，仍禁止自动切换读日汇总'
+          }
+        }
+      }
+      this.deps.repo.setState(patch, nowIso())
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       try {

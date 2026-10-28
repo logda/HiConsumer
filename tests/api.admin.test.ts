@@ -21,6 +21,8 @@ import { POST as retryGrants } from '@/app/api/admin/grants/retry/route'
 import { GET as listExternalConsumers } from '@/app/api/admin/external-consumers/route'
 import { POST as importExternalConsumer } from '@/app/api/admin/external-consumers/import/route'
 import { GET as publicSystems } from '@/app/api/systems/route'
+import { GET as rollupStatus } from '@/app/api/admin/metrics/rollups/status/route'
+import { POST as rollupRebuild } from '@/app/api/admin/metrics/rollups/rebuild/route'
 import type { DailyUsageFact } from '@/lib/db/dailyUsage.repo'
 
 // route 惰性调 getDeps()→loadConfig()；备齐 env + 内存库隔离。
@@ -817,5 +819,65 @@ describe('外部消费者导入接口', () => {
     const { systems } = await r.json()
     expect(systems.some((s: any) => s.system_code === 'PLATPUB')).toBe(true)
     expect(systems.some((s: any) => s.system_code === 'EXTPUB')).toBe(false)
+  })
+})
+
+describe('用量日汇总状态与手工重建（rollups）', () => {
+  test('GET rollups/status：未授权→401；授权→200 含 bootstrap_status/data_through', async () => {
+    const deps = getDeps()
+    const tk = await token()
+    expect(
+      (await rollupStatus(asReq(new Request('http://x/api/admin/metrics/rollups/status', { method: 'GET' })))).status,
+    ).toBe(401)
+    deps.dailyUsage.replaceDaily('2026-10-27', [], '2026-10-27T23:00:00.000Z')
+    // data_through 是状态行列，由调度器写；测试直接 setState 模拟一次结算后的状态
+    deps.dailyUsage.setState({ data_through: '2026-10-27', available_from: '2026-10-27' }, '2026-10-28T02:10:00.000Z')
+    const r = await rollupStatus(authed('http://x/api/admin/metrics/rollups/status', 'GET', tk))
+    expect(r.status).toBe(200)
+    const body = await r.json()
+    expect(body.bootstrap_status).toBe('pending') // 新库惰性初始状态
+    expect(body.data_through).toBe('2026-10-27')
+    expect(body).toHaveProperty('configured_backfill_days')
+  })
+
+  test('POST rollups/rebuild：未授权→401；非法 body/日期/范围→400', async () => {
+    const tk = await token()
+    const url = 'http://x/api/admin/metrics/rollups/rebuild'
+    expect((await rollupRebuild(asReq(new Request(url, { method: 'POST' })))).status).toBe(401)
+    // 非 JSON body
+    expect((await rollupRebuild(authed(url, 'POST', tk, undefined))).status).toBe(400)
+    // 缺字段 / 非字符串
+    expect((await rollupRebuild(authed(url, 'POST', tk, { from: '2026-10-01' }))).status).toBe(400)
+    expect((await rollupRebuild(authed(url, 'POST', tk, { from: 123, to: '2026-10-27' }))).status).toBe(400)
+    // 非法日历日 / from>to / 跨度>366 / to>昨日（今日=2026-10-28 真实时钟，用相对昨日稳健构造）
+    expect((await rollupRebuild(authed(url, 'POST', tk, { from: '2026-02-30', to: '2026-03-05' }))).status).toBe(400)
+    expect((await rollupRebuild(authed(url, 'POST', tk, { from: '2026-10-27', to: '2026-10-20' }))).status).toBe(400)
+    expect((await rollupRebuild(authed(url, 'POST', tk, { from: '2024-01-01', to: '2026-01-01' }))).status).toBe(400)
+    const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)
+    expect((await rollupRebuild(authed(url, 'POST', tk, { from: '2026-10-01', to: tomorrow }))).status).toBe(400)
+  })
+
+  test('POST rollups/rebuild：合法且空闲→202 {accepted:true,state} 并调 triggerRebuild；忙→409', async () => {
+    const deps = getDeps()
+    const tk = await token()
+    const url = 'http://x/api/admin/metrics/rollups/rebuild'
+    const calls: { from: string; to: string }[] = []
+    const real = deps.usageRollupScheduler.triggerRebuild.bind(deps.usageRollupScheduler)
+    deps.usageRollupScheduler.triggerRebuild = ((from: string, to: string) => {
+      calls.push({ from, to })
+      return { accepted: true }
+    }) as typeof real
+    const r = await rollupRebuild(authed(url, 'POST', tk, { from: '2026-10-01', to: '2026-10-20' }))
+    expect(r.status).toBe(202)
+    const body = await r.json()
+    expect(body.accepted).toBe(true)
+    expect(body.state).toHaveProperty('bootstrap_status')
+    expect(calls).toEqual([{ from: '2026-10-01', to: '2026-10-20' }])
+
+    deps.usageRollupScheduler.triggerRebuild = (() => ({ accepted: false, reason: 'busy' })) as typeof real
+    const busy = await rollupRebuild(authed(url, 'POST', tk, { from: '2026-10-01', to: '2026-10-20' }))
+    expect(busy.status).toBe(409)
+    expect(await busy.json()).toMatchObject({ accepted: false, reason: 'busy' })
+    deps.usageRollupScheduler.triggerRebuild = real
   })
 })

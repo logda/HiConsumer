@@ -314,6 +314,55 @@ describe('UsageRollupScheduler — triggerRebuild', () => {
     // 范围内日正常采集（空数据零数据日 success）
     expect(repo.getRun('2026-10-27')!.status).toBe('success')
   })
+
+  // §12.2 管理员修复或重建后重新校验（Task 9 defer 扩范围，R15）
+  test('§12.2：blocked 后手工重建成功且影子校验通过 → bootstrap_status 恢复 complete', async () => {
+    const collector = stubCollector()
+    const { repo, scheduler } = makeScheduler(collector)
+    repo.setState({ bootstrap_status: 'blocked', last_error: '影子校验未通过，已禁止自动切换读日汇总' }, '2026-10-28T00:00:00.000Z')
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27').accepted).toBe(true)
+    await scheduler.waitIdle()
+    const st = repo.getState()
+    expect(collector.validateCalls).toEqual([{ window: 'month' }]) // 重建后重新影子校验
+    expect(st.bootstrap_status).toBe('complete')
+    expect(st.validation_detail).toContain('"ok":true')
+    expect(st.last_error).toBeNull()
+    expect(st.last_success_at).not.toBeNull()
+    expect(st.current_job_type).toBeNull()
+  })
+
+  test('§12.2：手工重建后校验不通过 → 不升级 bootstrap_status，落 last_error', async () => {
+    const collector = stubCollector({
+      validateAgainstLive: async (_live: unknown, window: string) => ({ ok: false, window, deltas: [] }),
+    })
+    const { repo, scheduler } = makeScheduler(collector)
+    repo.setState({ bootstrap_status: 'blocked', last_error: '旧错误' }, '2026-10-28T00:00:00.000Z')
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27').accepted).toBe(true)
+    await scheduler.waitIdle()
+    const st = repo.getState()
+    expect(st.bootstrap_status).toBe('blocked') // 仍禁止自动切换
+    expect(st.last_error).toContain('影子校验未通过')
+    expect(st.current_job_type).toBeNull()
+  })
+
+  test('§12.2：complete 稳态重建成功不重跑校验、不降级；有失败日则不推进 last_success_at', async () => {
+    const collector = stubCollector({
+      collectRange: async (from: string, to: string, onProgress?: (d: number, t: number) => void) => {
+        onProgress?.(1, 1)
+        return { succeeded: 0, failed: 1, unavailable: 0 }
+      },
+    })
+    const { repo, scheduler } = makeScheduler(collector)
+    repo.setState({ bootstrap_status: 'complete', last_success_at: '2026-10-27T02:10:00.000Z' }, '2026-10-28T00:00:00.000Z')
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27').accepted).toBe(true)
+    await scheduler.waitIdle()
+    const st = repo.getState()
+    expect(st.bootstrap_status).toBe('complete') // 绝不因重建降级
+    expect(collector.validateCalls).toEqual([]) // failed>0 不校验
+    expect(st.last_error).toContain('1 日采集失败')
+    expect(st.last_success_at).toBe('2026-10-27T02:10:00.000Z') // 未推进
+    expect(st.current_job_type).toBeNull()
+  })
 })
 
 describe('UsageRollupScheduler — status', () => {
