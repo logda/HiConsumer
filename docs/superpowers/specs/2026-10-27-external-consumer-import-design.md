@@ -93,8 +93,9 @@ ALTER TABLE consumers ADD COLUMN origin TEXT NOT NULL DEFAULT 'platform'
 
 单事务（`ApplicationService.importExternalConsumer`，事务内不调网关、不触发同步）：
 
-1. `consumer_name` 非空且未入库（`getByConsumerName` 命中 → BusinessRuleError「该消费者已接入或已由平台管理」→ 409）；
-2. `normalizeSystemCode(system_code)` 后唯一校验（重复 → BusinessRuleError → 409）；
+1. `consumer_name` 非空且未入库（`getByConsumerName` 命中 → BusinessRuleError「该消费者已接入或已由平台管理」）；
+2. `normalizeSystemCode(system_code)` 后唯一校验（重复 → BusinessRuleError）；
+   两类冲突在路由层均映射为 409（区别于既有建档接口的 400，突出「认领冲突」语义）；
 3. 插入 `business_systems`（`origin='external'`, `status='active'`）；
 4. 插入 `consumers`（形态见 §3.3）；
 5. 审计 `action='import_external_consumer'`，detail 含 consumer_name 与系统编码。
@@ -137,8 +138,8 @@ ALTER TABLE consumers ADD COLUMN origin TEXT NOT NULL DEFAULT 'platform'
   - 保留用量概览与「查看完整看板」跳转；停用/恢复按钮可用（仅本地语义）。
 - **数据看板（/admin/dashboard）**：零改动。导入后该消费者用量自动从「未知」桶
   移入系统行，可点击下钻单系统视图。
-- **消费者列表页（/admin/consumers）**：`origin='external'` 行显示「外部」标识，
-  掩码列为空显示 `—`。
+- **消费者列表页**：不存在（`/admin/consumers` 已重定向到系统管理），无需改动；
+  外部消费者身份仅在系统详情页展示。
 
 ## 7. 测试计划
 
