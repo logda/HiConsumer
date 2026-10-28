@@ -5,11 +5,12 @@ import { join } from 'node:path'
 export type DB = Database.Database
 
 /**
- * 重构后的 schema 版本。写入 PRAGMA user_version；openDb 据此判定兼容性。
- * 旧库（重构前，user_version=0 且已含旧结构）启动时明确报版本不兼容，不自动清空或破坏性升级；
- * 开发环境应改用新的 SQLite 文件，旧文件保留备份（见方案第 8 节第 6 步）。
+ * 当前 schema 版本。写入 PRAGMA user_version；openDb 据此判定兼容性。
+ * v1→v2 为仅加列的兼容迁移（business_systems/consumers 各加 origin），自动升级、数据保留；
+ * 更早的旧库（user_version=0 且已含旧结构）与未来版本（>2）启动时明确报版本不兼容，
+ * 不自动清空或破坏性升级；开发环境应改用新的 SQLite 文件，旧文件保留备份。
  */
-export const REQUIRED_SCHEMA_VERSION = 1
+export const REQUIRED_SCHEMA_VERSION = 2
 
 /**
  * 定位 schema.sql（bundler 安全）：不使用 `import.meta.url` —— Next 的 webpack 打包会注入
@@ -29,7 +30,8 @@ function resolveSchemaPath(): string {
  *
  * 版本守卫：
  *  - 全新库（无任何表）→ 执行 schema.sql 建表并写入 user_version = REQUIRED_SCHEMA_VERSION。
- *  - 已建表但 user_version 不等于要求值 → 抛出版本不兼容错误，绝不破坏性升级或清空。
+ *  - user_version=1 → 白名单式加列迁移至 v2（幂等，仅 ALTER TABLE ADD COLUMN）。
+ *  - 其余版本不匹配（含 v0 旧库、未来版本）→ 抛出版本不兼容错误，绝不破坏性升级或清空。
  *  - 已建表且版本匹配 → 直接复用（幂等重开）。
  */
 export function openDb(path: string): DB {
@@ -55,11 +57,42 @@ export function openDb(path: string): DB {
     return db
   }
 
-  if (currentVersion !== REQUIRED_SCHEMA_VERSION) {
-    throw new Error(
-      `数据库 schema 版本不兼容：当前 user_version=${currentVersion}，需要 ${REQUIRED_SCHEMA_VERSION}。` +
-        `本次为破坏性重构，不做自动升级；请切换到新的 SQLite 文件并保留旧文件备份。`,
-    )
+  if (currentVersion === REQUIRED_SCHEMA_VERSION) return db
+  if (currentVersion === 1) {
+    migrate(db, 1)
+    return db
   }
-  return db
+  throw new Error(
+    `数据库 schema 版本不兼容：当前 user_version=${currentVersion}，需要 ${REQUIRED_SCHEMA_VERSION}。` +
+      `不做破坏性自动升级；请切换到新的 SQLite 文件并保留旧文件备份。`,
+  )
+}
+
+/** 列存在性检查（PRAGMA table_info），供加列迁移幂等重跑。 */
+function columnExists(db: DB, table: string, column: string): boolean {
+  return (db.pragma(`table_info(${table})`) as { name: string }[]).some((c) => c.name === column)
+}
+
+/**
+ * 白名单式加列迁移：只允许从已知旧版本逐级补齐新增列，绝不改列/删列/重建表。
+ * 每列先查存在性再 ALTER，半迁移状态（部分列已加、版本号未写）重开可幂等补齐。
+ */
+function migrate(db: DB, from: number): void {
+  if (from === 1) {
+    // v1→v2：业务系统与消费者各加来源标记（platform 平台创建 / external 外部接入只读）
+    for (const table of ['business_systems', 'consumers']) {
+      if (!columnExists(db, table, 'origin')) {
+        db.exec(
+          `ALTER TABLE ${table} ADD COLUMN origin TEXT NOT NULL DEFAULT 'platform'
+           CHECK (origin IN ('platform','external'))`,
+        )
+      }
+    }
+    db.pragma(`user_version = ${REQUIRED_SCHEMA_VERSION}`)
+    return
+  }
+  throw new Error(
+    `数据库 schema 版本不兼容：当前 user_version=${from}，需要 ${REQUIRED_SCHEMA_VERSION}。` +
+      `不做破坏性自动升级；请切换到新的 SQLite 文件并保留旧文件备份。`,
+  )
 }

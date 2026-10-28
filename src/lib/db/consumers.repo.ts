@@ -11,6 +11,9 @@ export type ConsumerStatus = 'reserved' | 'active' | 'revoked'
 /** 网关开通同步态：pending 待同步 / synced 已同步 / failed 失败可重试。 */
 export type SyncState = 'pending' | 'synced' | 'failed'
 
+/** 消费者来源：platform 平台创建（Key 由平台生成）/ external 外部接入（凭证在外部，只读）。 */
+export type ConsumerOrigin = 'platform' | 'external'
+
 export interface ConsumerRow {
   id: number
   system_id: number
@@ -22,6 +25,7 @@ export interface ConsumerRow {
    */
   credential: string | null
   status: ConsumerStatus
+  origin: ConsumerOrigin
   issued_at: string | null
   desired_version: number
   synced_version: number
@@ -38,6 +42,7 @@ export interface NewConsumer {
   system_id: number
   consumer_name: string
   status?: ConsumerStatus
+  origin?: ConsumerOrigin
   created_at: string
 }
 
@@ -48,13 +53,14 @@ export class ConsumersRepo {
   reserve(c: NewConsumer): number {
     const info = this.db
       .prepare(
-        `INSERT INTO consumers (system_id, consumer_name, status, created_at)
-         VALUES (@system_id,@consumer_name,@status,@created_at)`,
+        `INSERT INTO consumers (system_id, consumer_name, status, origin, created_at)
+         VALUES (@system_id,@consumer_name,@status,@origin,@created_at)`,
       )
       .run({
         system_id: c.system_id,
         consumer_name: c.consumer_name,
         status: c.status ?? 'reserved',
+        origin: c.origin ?? 'platform',
         created_at: c.created_at,
       })
     return Number(info.lastInsertRowid)
@@ -80,7 +86,7 @@ export class ConsumersRepo {
     // 显式投影列，排除 credential 明文：管理员列表/总览只透出掩码等字段，明文永不随列表泄露。
     return this.db
       .prepare(
-        `SELECT id, system_id, consumer_name, credential_mask, status, issued_at,
+        `SELECT id, system_id, consumer_name, credential_mask, status, origin, issued_at,
                 desired_version, synced_version, sync_state, last_sync_error, last_synced_at, created_at
          FROM consumers ORDER BY id ASC`,
       )

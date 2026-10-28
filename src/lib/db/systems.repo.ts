@@ -3,6 +3,9 @@ import type { DB } from './index'
 /** 系统状态：pending 待确认（首次申请建档）/ active 启用 / disabled 停用。 */
 export type SystemStatus = 'pending' | 'active' | 'disabled'
 
+/** 系统来源：platform 平台创建（可纳管）/ external 外部接入（只读，仅用量归属展示）。 */
+export type SystemOrigin = 'platform' | 'external'
+
 export interface SystemRow {
   id: number
   system_code: string
@@ -10,6 +13,7 @@ export interface SystemRow {
   owner_name: string
   owner_empno: string
   status: SystemStatus
+  origin: SystemOrigin
   disabled_reason: string | null
   created_at: string
   updated_at: string
@@ -21,6 +25,7 @@ export interface NewSystem {
   owner_name: string
   owner_empno: string
   status?: SystemStatus
+  origin?: SystemOrigin
 }
 
 /**
@@ -34,8 +39,8 @@ export class SystemsRepo {
     const info = this.db
       .prepare(
         `INSERT INTO business_systems
-         (system_code, name, owner_name, owner_empno, status, created_at, updated_at)
-         VALUES (@system_code,@name,@owner_name,@owner_empno,@status,@now,@now)`,
+         (system_code, name, owner_name, owner_empno, status, origin, created_at, updated_at)
+         VALUES (@system_code,@name,@owner_name,@owner_empno,@status,@origin,@now,@now)`,
       )
       .run({
         system_code: s.system_code,
@@ -43,6 +48,7 @@ export class SystemsRepo {
         owner_name: s.owner_name,
         owner_empno: s.owner_empno,
         status: s.status ?? 'pending',
+        origin: s.origin ?? 'platform',
         now: nowIso,
       })
     return Number(info.lastInsertRowid)

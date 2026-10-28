@@ -20,6 +20,7 @@ describe('SystemsRepo', () => {
     expect(row.id).toBe(id)
     expect(row.system_code).toBe('ORDER-HELPER')
     expect(row.status).toBe('pending')
+    expect(row.origin).toBe('platform')
     expect(row.created_at).toBe('2026-10-01T00:00:00.000Z')
     expect(row.updated_at).toBe('2026-10-01T00:00:00.000Z')
   })
@@ -28,6 +29,12 @@ describe('SystemsRepo', () => {
     const repo = new SystemsRepo(openDb(':memory:'))
     const id = repo.insert(sample({ system_code: 'A', status: 'active' }), 't')
     expect(repo.getById(id)!.status).toBe('active')
+  })
+
+  test('insert 可显式指定 origin=external（外部接入只读系统）', () => {
+    const repo = new SystemsRepo(openDb(':memory:'))
+    const id = repo.insert(sample({ system_code: 'EXT1', origin: 'external', status: 'active' }), 't')
+    expect(repo.getById(id)!.origin).toBe('external')
   })
 
   test('getByCode 命中/未命中', () => {

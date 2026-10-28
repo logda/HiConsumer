@@ -23,6 +23,7 @@ describe('ConsumersRepo', () => {
     const id = repo.reserve({ system_id: sysId, consumer_name: 'agent-s1', created_at: 't' })
     const row = repo.getById(id)!
     expect(row.status).toBe('reserved')
+    expect(row.origin).toBe('platform')
     expect(row.credential).toBeNull()
     expect(row.credential_mask).toBeNull()
     expect(row.issued_at).toBeNull()
@@ -44,6 +45,21 @@ describe('ConsumersRepo', () => {
     const { repo, newSystem } = setup()
     repo.reserve({ system_id: newSystem(), consumer_name: 'dup', created_at: 't' })
     expect(() => repo.reserve({ system_id: newSystem(), consumer_name: 'dup', created_at: 't' })).toThrow()
+  })
+
+  test('reserve 可显式指定 origin=external + status=active（外部接入形态）', () => {
+    const { repo, newSystem } = setup()
+    const id = repo.reserve({
+      system_id: newSystem(),
+      consumer_name: 'ext-agent',
+      status: 'active',
+      origin: 'external',
+      created_at: 't',
+    })
+    const row = repo.getById(id)!
+    expect(row.origin).toBe('external')
+    expect(row.status).toBe('active')
+    expect(repo.listAll()[0].origin).toBe('external')
   })
 
   test('activate 首次开通: 写凭证/掩码/issued_at, 置 active, desired+1, pending', () => {

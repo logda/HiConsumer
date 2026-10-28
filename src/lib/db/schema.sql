@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS business_systems (
   owner_name      TEXT NOT NULL,
   owner_empno     TEXT NOT NULL,
   status          TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','active','disabled')),
+  origin          TEXT NOT NULL DEFAULT 'platform' CHECK (origin IN ('platform','external')), -- 来源：platform 平台创建 / external 外部接入只读
   disabled_reason TEXT,
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL
@@ -36,6 +37,7 @@ CREATE TABLE IF NOT EXISTS consumers (
   credential_mask TEXT,                           -- 开通前为 NULL
   credential      TEXT,                           -- 明文，仅管理员按需揭示；开通前为 NULL
   status          TEXT NOT NULL DEFAULT 'reserved' CHECK (status IN ('reserved','active','revoked')),
+  origin          TEXT NOT NULL DEFAULT 'platform' CHECK (origin IN ('platform','external')), -- 来源：platform 平台创建 / external 外部接入只读（凭证在外部，永不产生同步待办）
   issued_at       TEXT,
   -- 网关开通同步态（消费者实体本身的增删/启停）
   desired_version INTEGER NOT NULL DEFAULT 0,     -- 期望态变更即自增
