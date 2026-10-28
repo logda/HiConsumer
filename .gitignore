@@ -27,3 +27,6 @@ deploy/local/higress.env
 # SDD 执行账本/临时产物（git-ignored scratch）
 .superpowers/
 *.tsbuildinfo
+
+# 隔离工作区（git worktree）
+.worktrees/
