@@ -59,6 +59,7 @@
 > - [ ] **空允许名单 = 默认拒绝**（见下 1）：`authConfig.enabled=true` 且 `allowedConsumers=[]` 时，任何身份调用该模型均被拒（HTTP 403）。
 > - [ ] **Console REST 字段契约**（见下 2）：`/v1/consumers` 与 `/v1/ai/routes`。
 > - [ ] **Prometheus `ai_consumer` 标签值 == 本系统 `consumer_name`**（见下 3）。
+> - [ ] **外部消费者导入依赖 `/v1/consumers` 列表项含 `name` 字段**（见下 2）：`GET {CONSOLE_URL}/v1/consumers`（Basic Auth）返回的每个消费者条目须含非空字符串 `name`，作为可认领列表与导入后 `consumer_name`（== Prometheus `ai_consumer`）对齐的依据；缺失将导致外部用量无法归属。
 >
 > **验证方法**：给某模型路由写入一个消费者名 → 用其 Key 请求该模型应放行、请求未授权模型应 403 → 从名单移除 → 再请求应 403。
 
@@ -115,7 +116,8 @@ npm run dev      # http://localhost:3000（申请门户）；/admin/login（管�
 - 管理端：`/admin/login` 登录（JWT 存 localStorage）→
   - `/admin`：审批队列（展示「系统当前权限 → 本次变更」+ 新系统待确认提示）+ 同步异常卡（总览已迁至「数据看板」）。
   - `/admin/dashboard`：**数据看板**（导航位于系统管理与申请审批之间）——全局总览（Token 与**调用量** TopN 消费者、按业务系统用量、即将到期）+ 单系统下钻（点击系统名或经系统选择器，URL `?system=<id>` 承载，展示该系统完整用量图表：趋势/自然月/按模型）。
-  - `/admin/systems`：系统列表（状态过滤 + **新建系统**）；`/admin/systems/[id]`：系统详情（基本资料 + 网关身份/Key 按需揭示 + 当前模型权限含**管理员手动新增/改期**与逐模型撤销 + 申请历史含前后快照 + 同步异常 + 用量概览摘要（完整图表「查看完整看板」跳转数据看板）+ 停用/恢复）。
+  - `/admin/systems`：系统列表（状态过滤 + **新建系统** + **导入外部消费者**）；`/admin/systems/[id]`：系统详情（基本资料 + 网关身份/Key 按需揭示 + 当前模型权限含**管理员手动新增/改期**与逐模型撤销 + 申请历史含前后快照 + 同步异常 + 用量概览摘要（完整图表「查看完整看板」跳转数据看板）+ 停用/恢复）。
+    - **外部消费者导入（只读外部接入）**：从 Higress 拉取尚未认领的现有消费者（`GET /api/admin/external-consumers`），管理员勾选并补系统编码/名称/负责人建档（`POST /api/admin/external-consumers/import`）。导入后该系统为**只读外部接入**：仅按业务系统归属展示用量，平台**不管理其模型权限、不生成/揭示 Key、不做到期回收**；列表与详情页均标记「外部」，详情页隐藏授权入口、网关身份卡仅显示消费者名与「凭证由外部持有，平台不管理」提示。停用/恢复**仅影响本平台展示，不改动网关侧消费者**。外部系统**永久只读**，不可升级为平台纳管系统。
   - `/admin/models`：模型目录（每模型绑定唯一路由）。
   - `/admin/consumers`、`/admin/consumers/[id]`：**已重定向**到所属系统详情（消费者不再独立管理）。
 - **APIKEY 交付**：审批响应**不返回明文 Key**；管理员在系统详情页按需揭示，走受保护接口 `GET /api/admin/consumers/[id]/credential` 取回。数据库仅存掩码。
@@ -182,9 +184,9 @@ kubectl logs -l app=higress-consumer-portal | grep consistency   # 应见 "[cons
 - **Key 交付**：明文 APIKEY 仅通过管理员受保护接口按需查看（系统详情页揭示），数据库仅存掩码；公开看板只展示审批状态，不含密钥。Key 在首次审批事务中只生成一次，超时/重启/重试复用同一身份与 Key，不因同步重试重签。
 - **申请人无访问控制**：免登提交，选择某系统不等于证明拥有该系统；管理员需核实申请人与系统负责人关系。公开看板会向任意访问者展示申请人姓名/工号/系统/场景与审批状态（已剔除密钥），请仅在内网可信环境发布或叠加访问控制。
 - **到期自动回收**：服务启动时 `instrumentation.register()` 拉起 Reaper，每 `EXPIRY_SCAN_INTERVAL_MIN` 分钟扫描到期权限，从对应模型路由名单移除并置 `expired`；**不删除系统消费者身份**。回收为最终一致（受扫描间隔与网关配置传播延迟影响），回收失败会展示并告警，本期不承诺秒级或控制面宕机时强制 TTL。
-- **一致性巡检**：`ConsistencyScheduler` 每 10 分钟以 DB 中有效授权为期望态，比对各受管模型路由（**含当前授权数为零的路由**）的 `authConfig` 名单：本地有而网关无→自动补写（自愈，失败降级告警）；网关有而本地无的**未知身份仅告警不删除**（不按名称前缀批量删，可能是运维手工添加）。结果落 `audit_logs` `action='consistency_check'`，有漂移时日志级别 `warn`。
+- **一致性巡检**：`ConsistencyScheduler` 每 10 分钟以 DB 中有效授权为期望态，比对各受管模型路由（**含当前授权数为零的路由**）的 `authConfig` 名单：本地有而网关无→自动补写（自愈，失败降级告警）；网关有而本地无的**未知身份仅告警不删除**（不按名称前缀批量删，可能是运维手工添加）。**已认领的外部接入消费者**虽已在本地 `consumers` 表（故属「已知身份」），但因其只读、由 Higress 侧管理，巡检**绝不将其从路由名单移除**（否则共享路由上的外部业务流量会被每 10 分钟切断）。结果落 `audit_logs` `action='consistency_check'`，有漂移时日志级别 `warn`。
 - **审批与同步解耦**：审批结果、权限更新、待办标记、审计在同一 SQLite 事务提交，网络请求不在事务内。批准后触发统一同步服务；同步开通失败不退回待审批、不删已批记录，界面提供重试入口（`/api/admin/grants/retry`）。
-- **schema 版本守卫**：`openDb` 读 `PRAGMA user_version`。全新库→执行 `schema.sql` 建表并写 `user_version=1`；已建表但版本≠要求值→**抛「schema 版本不兼容」，不自动清空或破坏性升级**。本次为破坏性重构，开发环境须切换到新的 SQLite 文件，旧文件保留备份。
+- **schema 版本守卫**：`openDb` 读 `PRAGMA user_version`（当前要求 `REQUIRED_SCHEMA_VERSION=2`）。全新库→执行 `schema.sql` 建表并写 `user_version=2`；`user_version=1` 的旧库→**自动白名单式加列迁移至 v2**（`business_systems`/`consumers` 各加 `origin` 列，幂等 `ALTER TABLE ADD COLUMN`，数据保留、**无需换库**）；其余版本不匹配（含更早的 v0 旧结构、未来版本 >2）→**抛「schema 版本不兼容」，不自动清空或破坏性升级**，开发环境须切换到新的 SQLite 文件并保留备份。（更早的 v0→v1 为破坏性重构，故当时须换库；v1→v2 仅加列，可原地升级。）
 - **用量统计**：实时查 Prometheus（进程内短 TTL 缓存 `METRICS_CACHE_TTL_SEC`，默认 60s，`0` 关闭），不落库，按**系统 ID** 聚合、用系统名展示（更名不改主体、同名不合并）。除 Token 外同时统计**调用量（请求数）**：趋势、按模型与全局 TopN。月维度支持滚动 30 天与自然月分组，自然月归属按桶起点回标。不做申请单级归因，避免多张申请重复计算同一份用量。
 - **系统建档与手动授权**：新系统建档已收归管理端（`POST /api/admin/systems`），申请门户只能基于**已有系统**提交、不再随单建档。管理员可在系统详情页手动**新增/改期/撤销**模型权限，每次变更同样生成 `admin` 发起的申请单 + 前后快照留痕，并在首次授权时懒开通该系统唯一消费者与 Key。管理员改期不受「不得缩短」限制（可缩短、可转长期），但仍拒绝**已过期**的到期日。
 - **数据备份**：SQLite 位于 PVC，按集群常规 PVC/快照策略备份即可。
@@ -209,6 +211,8 @@ kubectl logs -l app=higress-consumer-portal | grep consistency   # 应见 "[cons
 - `GET /api/admin/systems/[id]` — 系统详情（system + consumer 掩码不含明文 + grants 含 model_key/route_name + applications 含 items 快照）。
 - `POST /api/admin/systems/[id]/status` — `{action:'disable'|'restore', reason?}`；disable 缺原因→400、不存在→404、非法跃迁→409。停用撤销网关身份并清理受管路由准入（保留历史与本地身份）；恢复复用原身份与 Key、仅恢复仍有效权限。
 - `POST /api/admin/systems/[id]/grants` — 管理员手动**新增/改期**单模型权限 `{model_id, requested_expires_at|null, reason?}` → 200 `{ok, applicationId, firstActivated}`；生成 `admin` 发起的申请单 + 前后快照，首次授权触发懒开通消费者/Key。业务规则冲突（系统停用、模型不存在、模型停用或未绑路由、到期日已过期）→409；`id`/`model_id` 非法→400；系统不存在→404。
+- `GET /api/admin/external-consumers` — 列出 Higress 上尚未被本平台认领的消费者 `{consumers:[{name}]}`（供导入下拉）；仅透出 `name`，Console 异常→502。
+- `POST /api/admin/external-consumers/import` — 认领建档外部消费者 `{consumer_name, system_code, name, owner_name, owner_empno}` → 201 `{id}`；消费者已接入/已由平台管理或系统编码重复→409、字段非法→400。建档为 `origin='external'`、`status='active'` 的**只读外部系统**（消费者无凭证、`desired=synced=0` 永不产生同步待办）。
 - `GET /api/admin/consumers` — 消费者列表（仅掩码）。
 - `GET /api/admin/consumers/[id]/credential` — 受保护取回明文 Key。
 - `GET /api/admin/consumers/[id]/grants` — 该消费者当前模型权限列表（含 status/expires_at/sync_state）。

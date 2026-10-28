@@ -118,7 +118,7 @@ ALTER TABLE consumers ADD COLUMN origin TEXT NOT NULL DEFAULT 'platform'
 | `POST /api/admin/systems/[id]/status`（停用） | 允许，但仅本地 `setStatus('disabled')` + 审计；**跳过** `markRevoked` 与同步触发，绝不动网关 |
 | 恢复系统 | 仅本地置回 `active`，同样不触发任何同步 |
 | `RouteGrantService.syncConsumers` | 循环内 `origin='external'` 直接 continue（兜底防御；正常情况下外部消费者永远不在 `listPendingSync()` 结果中） |
-| `ConsistencyChecker` | 零改动：外部消费者无 grants，不可能进入期望态；其身份若出现在网关名单中，仍按既有「未知身份仅告警不删除」处理 |
+| `ConsistencyChecker` | `check()` step2 加 `known?.origin='external'` 短路（**实现勘误**）：原假设「外部身份在网关名单中走『未知身份仅告警不删除』路径、零改动」不成立——认领后外部消费者已在 `consumers` 表（属**已知身份**），本地又无 grants，若不短路会被判 `stale_in_higress` 而从名单**移除**、切断其业务流量。显式跳过后合法保留、不告警，对齐 §7「名单中的外部身份不被删除」。外部消费者无 grants，也不会进入期望态补写路径。 |
 | `Reaper` | 零改动：只扫 grants 到期，外部系统无 grants |
 | 删除系统 | 不提供（与现有平台系统一致，只可停用） |
 
