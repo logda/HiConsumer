@@ -31,6 +31,19 @@ function isValidDateStr(s: string): boolean {
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s
 }
 
+/** 失败日列表最多列出的个数；超出以「…等 N 日」截断，避免 last_error 无限膨胀。 */
+const MAX_LISTED_FAILED_DATES = 10
+
+/**
+ * 失败日列表文案（用于 last_error 诊断）：最多列 MAX_LISTED_FAILED_DATES 个日期，超出则截断并附总数，
+ * 避免长期上游故障时单行状态列 / 状态卡整段渲染膨胀到数 KB。空列表返回空串。
+ */
+function formatFailedDates(dates: string[]): string {
+  if (dates.length === 0) return ''
+  const listed = dates.slice(0, MAX_LISTED_FAILED_DATES).join('、')
+  return dates.length > MAX_LISTED_FAILED_DATES ? `（${listed}…等 ${dates.length} 日）` : `（${listed}）`
+}
+
 export interface SchedulerDeps {
   collector: UsageRollupCollector
   repo: DailyUsageRepo
@@ -255,9 +268,11 @@ export class UsageRollupScheduler {
       const detail = JSON.stringify(validation)
       const dataThrough = this.deps.repo.dataThrough()
       const availableFrom = this.deps.repo.availableFrom()
-      // 台账级覆盖度门控（OOS-1）：与 runManualRebuild 同款——[availableFrom,dataThrough] 内任何 failed 残留日
-      // 都是真缺口（本轮 start 之前的失败日不在 missing 范围、不会被重试，也不计入本轮 failed），不得置 complete，
-      // 否则击穿 Task 8 载荷不变量（看板切读 SQLite 把缺口日渲染成伪造零桶，违反 spec §8.4）。
+      // 台账级覆盖度门控（OOS-1）：与 runManualRebuild 同款——全库台账任何 status='failed' 残留日都不得置 complete。
+      // 首要是 [availableFrom,dataThrough] 内的 failed 日：它们是本轮 start 之前的缺口（不在 missing 范围、不会被重试、
+      // 也不计入本轮 failed），放行会击穿 Task 8 载荷不变量（看板切读 SQLite 把缺口日渲染成伪造零桶，违反 spec §8.4）。
+      // 全库过滤（不按窗口裁剪）是刻意从严/fail-closed：早于 availableFrom 的残留 failed 日虽被 buildTrend 左端截断而不渲染，
+      // 仍压住闸门；其唯一出口是管理员对该日手工重建（标记 source_unavailable 后清 failed，见 README 运维说明）。
       const failedRuns = this.deps.repo.listRuns().filter((run) => run.status === 'failed')
       console.log(
         `[usage-rollup] bootstrap done range=${hasRange ? `${start}..${yesterday}` : 'empty'} succeeded=${succeeded} failed=${failed} unavailable=${unavailable} ledgerFailed=${failedRuns.length} validationOk=${validation.ok}`,
@@ -283,7 +298,7 @@ export class UsageRollupScheduler {
         // blocked 三类成因：本轮采集失败 / 影子校验未通过 / 台账残留（含前序运行）采集失败日。
         // 附全部 failed 台账日，运维可直接定位需补重建的缺口日期（Issue#4/Task12 M1）。
         const failedDates = failedRuns.map((run) => run.usage_date)
-        const dateHint = failedDates.length > 0 ? `（${failedDates.join('、')}）` : ''
+        const dateHint = formatFailedDates(failedDates)
         const reason =
           failed > 0
             ? `回填有 ${failed} 日采集失败`
@@ -400,7 +415,7 @@ export class UsageRollupScheduler {
             } else if (validation.ok) {
               // 附区间外残留 failed 日，运维可定位需补重建的缺口（Issue#4/Task12 M1）
               const dates = failedRuns.map((run) => run.usage_date)
-              patch.last_error = `重建区间外仍有采集失败日（${dates.join('、')}），暂不恢复自动切换读日汇总`
+              patch.last_error = `重建区间外仍有采集失败日${formatFailedDates(dates)}，暂不恢复自动切换读日汇总`
             } else {
               patch.last_error = '重建后影子校验未通过，仍禁止自动切换读日汇总'
             }
