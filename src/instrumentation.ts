@@ -39,14 +39,22 @@ export async function register(): Promise<void> {
       console.error('[consistency] failed to start', err)
     }
 
-    // 用量日汇总调度独立启动：注册结算/重试两个 cron，并 fire-and-forget 触发首次追赶回填。
-    // 内层 try 隔离——调度器构造/start 失败不得牵连 Reaper 与巡检；runBootstrap 的 rejection
-    // 由 .catch 兜住（其内部亦已隔离异常），绝不让 unhandledRejection 拖垮单副本进程。
+    // 用量日汇总调度独立启动：注册结算/重试两个 cron，并按当前状态选择追赶入口。
+    // 内层 try 隔离——调度器构造/start 失败不得牵连 Reaper 与巡检；后台任务的 rejection
+    // 由 .catch 兜住（runBootstrap/runReconcile 内部亦各自隔离），绝不让 unhandledRejection 拖垮单副本进程。
+    //
+    // 入口按状态分流（spec §9.2 启动追赶 / §12.1.4 complete 须黏住）：
+    //  - 已 complete（稳态归档）→ runReconcile：只补缺口 + 重算近 7 闭合日，绝不重写 bootstrap_status，
+    //    看板持续只读 SQLite；即便保留期解析失败，reconcile 也只落 last_error 不降级（不退回实时长周期 PromQL）。
+    //  - 未完成（pending/running/blocked，含首次上线与崩溃续跑）→ runBootstrap：全量回填 + 影子校验 + 门控切换。
     try {
       deps.usageRollupScheduler.start()
-      void deps.usageRollupScheduler
-        .runBootstrap()
-        .catch((err) => console.error('[usage-rollup] bootstrap failed', err))
+      const catchUp =
+        deps.usageRollupScheduler.status().bootstrap_status === 'complete'
+          ? deps.usageRollupScheduler.runReconcile()
+          : deps.usageRollupScheduler.runBootstrap()
+      // 文案与调度器内部 catch（'[usage-rollup] bootstrap failed'）区分：此处是逃逸到启动钩子的 rejection。
+      void catchUp.catch((err) => console.error('[usage-rollup] startup catch-up escaped rejection', err))
       console.log('[usage-rollup] started')
     } catch (err) {
       console.error('[usage-rollup] failed to start', err)

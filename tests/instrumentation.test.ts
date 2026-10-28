@@ -20,15 +20,19 @@ const G = globalThis as any
 beforeEach(() => {
   vi.resetModules()
   scheduleMock.mockClear()
+  // real-deps 用例（1/2/3）会 fire-and-forget 触发真实启动追赶→RetentionProbe 走全局 fetch。
+  // 桩掉 fetch 令测试 hermetic：不触真实网络、不受 DNS/代理影响等满探测超时，失败即 reject→探测回退 null。
+  vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('ENOTFOUND') }))
   delete G.__higressReaperStarted
   delete G.__higressPortalDeps
   delete process.env.NEXT_RUNTIME
   delete process.env.EXPIRY_SCAN_INTERVAL_MIN
 })
 
-// 保证任何用例失败后都恢复被 spy/mock 的全局（如 console.error），避免静默污染后续用例
+// 保证任何用例失败后都恢复被 spy/mock/stub 的全局（如 console.error、fetch），避免静默污染后续用例
 afterEach(() => {
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 describe('instrumentation.register（Reaper + 一致性巡检 + 用量日汇总 启动接线）', () => {
@@ -76,7 +80,12 @@ describe('instrumentation.register（Reaper + 一致性巡检 + 用量日汇总 
       reaper: { start: vi.fn() },
       consistencyScheduler: { start: vi.fn() },
       routeGrantService: { processAll },
-      usageRollupScheduler: { start: vi.fn(), runBootstrap: vi.fn(async () => {}) },
+      usageRollupScheduler: {
+        start: vi.fn(),
+        status: vi.fn(() => ({ bootstrap_status: 'pending' })),
+        runBootstrap: vi.fn(async () => {}),
+        runReconcile: vi.fn(async () => {}),
+      },
     }
     const { register } = await import('../src/instrumentation')
     await register()
@@ -93,7 +102,12 @@ describe('instrumentation.register（Reaper + 一致性巡检 + 用量日汇总 
       reaper: { start: vi.fn() },
       consistencyScheduler: { start: vi.fn() },
       routeGrantService: { processAll },
-      usageRollupScheduler: { start: vi.fn(), runBootstrap: vi.fn(async () => {}) },
+      usageRollupScheduler: {
+        start: vi.fn(),
+        status: vi.fn(() => ({ bootstrap_status: 'pending' })),
+        runBootstrap: vi.fn(async () => {}),
+        runReconcile: vi.fn(async () => {}),
+      },
     }
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const { register } = await import('../src/instrumentation')
@@ -103,24 +117,43 @@ describe('instrumentation.register（Reaper + 一致性巡检 + 用量日汇总 
     errSpy.mockRestore()
   })
 
-  test('register 启动用量日汇总调度并 fire-and-forget 触发 runBootstrap', async () => {
+  test('未完成状态（pending）→ 启动 runBootstrap 全量迁移门控，不跑 runReconcile', async () => {
     process.env.NEXT_RUNTIME = 'nodejs'
     const start = vi.fn()
     const runBootstrap = vi.fn(async () => {})
+    const runReconcile = vi.fn(async () => {})
     G.__higressPortalDeps = {
       config: { expiryScanIntervalMin: 5 },
       reaper: { start: vi.fn() },
       consistencyScheduler: { start: vi.fn() },
       routeGrantService: { processAll: vi.fn(async () => ({})) },
-      usageRollupScheduler: { start, runBootstrap },
+      usageRollupScheduler: { start, status: vi.fn(() => ({ bootstrap_status: 'pending' })), runBootstrap, runReconcile },
     }
     const { register } = await import('../src/instrumentation')
     await register()
     expect(start).toHaveBeenCalledTimes(1)
     expect(runBootstrap).toHaveBeenCalledTimes(1)
+    expect(runReconcile).not.toHaveBeenCalled()
   })
 
-  test('bootstrap 失败被隔离（runBootstrap reject 不影响 register resolve，错误被记录）', async () => {
+  test('已 complete 归档 → 启动只跑 runReconcile 补缺口，不重跑 runBootstrap（保留 complete 不降级，spec §12.1.4）', async () => {
+    process.env.NEXT_RUNTIME = 'nodejs'
+    const runBootstrap = vi.fn(async () => {})
+    const runReconcile = vi.fn(async () => {})
+    G.__higressPortalDeps = {
+      config: { expiryScanIntervalMin: 5 },
+      reaper: { start: vi.fn() },
+      consistencyScheduler: { start: vi.fn() },
+      routeGrantService: { processAll: vi.fn(async () => ({})) },
+      usageRollupScheduler: { start: vi.fn(), status: vi.fn(() => ({ bootstrap_status: 'complete' })), runBootstrap, runReconcile },
+    }
+    const { register } = await import('../src/instrumentation')
+    await register()
+    expect(runReconcile).toHaveBeenCalledTimes(1)
+    expect(runBootstrap).not.toHaveBeenCalled()
+  })
+
+  test('追赶任务逃逸 rejection 被隔离（不影响 register resolve，以区分文案记录）', async () => {
     process.env.NEXT_RUNTIME = 'nodejs'
     const runBootstrap = vi.fn(async () => {
       throw new Error('prom down')
@@ -130,14 +163,15 @@ describe('instrumentation.register（Reaper + 一致性巡检 + 用量日汇总 
       reaper: { start: vi.fn() },
       consistencyScheduler: { start: vi.fn() },
       routeGrantService: { processAll: vi.fn(async () => ({})) },
-      usageRollupScheduler: { start: vi.fn(), runBootstrap },
+      usageRollupScheduler: { start: vi.fn(), status: vi.fn(() => ({ bootstrap_status: 'pending' })), runBootstrap, runReconcile: vi.fn(async () => {}) },
     }
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const { register } = await import('../src/instrumentation')
     await expect(register()).resolves.toBeUndefined()
     await new Promise((r) => setTimeout(r, 0))
     expect(runBootstrap).toHaveBeenCalledTimes(1)
-    expect(errSpy).toHaveBeenCalledWith('[usage-rollup] bootstrap failed', expect.any(Error))
+    // 文案区别于调度器内部 catch 的 '[usage-rollup] bootstrap failed'，杜绝 real-deps 用例泄漏造成假阳
+    expect(errSpy).toHaveBeenCalledWith('[usage-rollup] startup catch-up escaped rejection', expect.any(Error))
     errSpy.mockRestore()
   })
 

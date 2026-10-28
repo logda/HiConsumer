@@ -18,42 +18,42 @@ interface RuntimeInfoEnvelope {
   data?: { storageRetention?: string }
 }
 
+/** 各单位 → 毫秒（model.Duration 内部即 ms 表示；y=365d、w=7d，与 Prometheus 一致）。 */
+const MS_PER_UNIT: Record<string, number> = {
+  ms: 1,
+  s: 1_000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+  w: 604_800_000,
+  y: 31_536_000_000,
+}
+
+/** 单段 <数字><单位>；g 标志用于逐段扫描复合时长（matchAll 内部克隆正则，不共享 lastIndex）。 */
+const SEGMENT_RE = /(\d+(?:\.\d+)?)(ms|s|m|h|d|w|y)/g
+
 /**
  * 解析 Prometheus `storageRetention` 时长串 → 天（向下取整）。
- * 支持 Go duration 的单一单位形态（ms/s/m/h/d/w/y）；ms 用除法而非倒数乘法，避免浮点误差
- * （如 5184000000ms 精确得 60，而非 59.999…→floor 59）。复合时长（1h30m）、裸数字、
- * 非法串与不足 1 天一律返回 null，交回退到配置值。
+ * runtimeinfo 的 storageRetention 由 model.Duration 序列化，可能是单一单位（'15d'/'5184000000ms'）
+ * 或复合形态（'8w4d'=60d、'1y2w'），故按「相邻多段累加」解析：逐段换算为整数毫秒求和，再一次性
+ * 除以 86400000 取整天——以 ms 为公分母避免倒数乘法的浮点漂移（5184000000ms 精确得 60，非 59）。
+ * 段间有空隙 / 前后有杂字符 / 无任何段 / 不足 1 天，一律返回 null，交回退到配置值（best-effort）。
  */
 export function parseRetentionDays(raw: string): number | null {
-  const m = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d|w|y)$/.exec(raw.trim())
-  if (!m) return null
-  const n = Number(m[1])
-  let days: number
-  switch (m[2]) {
-    case 'ms':
-      days = n / 86_400_000
-      break
-    case 's':
-      days = n / 86_400
-      break
-    case 'm':
-      days = n / 1_440
-      break
-    case 'h':
-      days = n / 24
-      break
-    case 'd':
-      days = n
-      break
-    case 'w':
-      days = n * 7
-      break
-    case 'y':
-      days = n * 365
-      break
-    default:
-      return null
+  const text = raw.trim()
+  if (!text) return null
+  let totalMs = 0
+  let segments = 0
+  let cursor = 0
+  for (const m of text.matchAll(SEGMENT_RE)) {
+    // 段必须首尾相接（model.Duration 不在段间留空白）；出现空隙即视为非法
+    if (m.index !== cursor) return null
+    totalMs += Number(m[1]) * MS_PER_UNIT[m[2]]
+    cursor = m.index + m[0].length
+    segments++
   }
+  if (segments === 0 || cursor !== text.length) return null
+  const days = totalMs / 86_400_000
   return Number.isFinite(days) && days >= 1 ? Math.floor(days) : null
 }
 
