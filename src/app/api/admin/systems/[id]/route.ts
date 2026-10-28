@@ -30,6 +30,7 @@ export async function GET(request: Request, { params }: { params: { id: string }
         id: consumerRow.id,
         system_id: consumerRow.system_id,
         consumer_name: consumerRow.consumer_name,
+        origin: consumerRow.origin,
         credential_mask: consumerRow.credential_mask,
         status: consumerRow.status,
         issued_at: consumerRow.issued_at,

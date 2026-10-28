@@ -18,6 +18,9 @@ import { POST as systemStatus } from '@/app/api/admin/systems/[id]/status/route'
 import { POST as upsertGrant } from '@/app/api/admin/systems/[id]/grants/route'
 import { GET as failedGrants } from '@/app/api/admin/grants/failed/route'
 import { POST as retryGrants } from '@/app/api/admin/grants/retry/route'
+import { GET as listExternalConsumers } from '@/app/api/admin/external-consumers/route'
+import { POST as importExternalConsumer } from '@/app/api/admin/external-consumers/import/route'
+import { GET as publicSystems } from '@/app/api/systems/route'
 
 // route 惰性调 getDeps()→loadConfig()；备齐 env + 内存库隔离。
 process.env.SQLITE_PATH = ':memory:'
@@ -620,5 +623,97 @@ describe('POST /api/admin/systems/[id]/grants', () => {
     const modelId = deps.modelCatalog.getByKey('qwen-turbo')!.id
     const r = await upsertGrant(authed(`http://x/api/admin/systems/${sid}/grants`, 'POST', tk, { model_id: modelId, reason: 'x'.repeat(2001) }), ctxId(sid))
     expect(r.status).toBe(400)
+  })
+})
+
+describe('外部消费者导入接口', () => {
+  test('GET external-consumers 未授权 → 401', async () => {
+    const r = await listExternalConsumers(asReq(new Request('http://x/api/admin/external-consumers')))
+    expect(r.status).toBe(401)
+  })
+
+  test('GET 成功过滤：已入库/缺 name/非对象/空 name 条目均剔除', async () => {
+    const deps = getDeps()
+    // 先平台建档一个系统并预留 agent-x，确保它作为已入库被过滤
+    deps.applicationService.adminCreateSystem({ system_code: 'PLAT1', name: 'p', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    const sysId = deps.systems.getByCode('PLAT1')!.id
+    deps.consumers.reserve({ system_id: sysId, consumer_name: 'agent-x', created_at: deps.clock() })
+    ;(deps.console as any).listConsumers = async () => [
+      { name: 'ext-a' },
+      { name: 'agent-x' },      // 已入库 → 过滤
+      { displayName: '无name' }, // 缺 name → 跳过
+      {},                        // 缺 name → 跳过
+      'x',                       // 非对象 → 跳过
+      { name: '' },              // 空 name → 跳过
+    ]
+    const tk = await token()
+    const r = await listExternalConsumers(authed('http://x/api/admin/external-consumers', 'GET', tk))
+    expect(r.status).toBe(200)
+    expect(await r.json()).toEqual({ consumers: [{ name: 'ext-a' }] })
+  })
+
+  test('GET Console 抛错 → 502', async () => {
+    const deps = getDeps()
+    ;(deps.console as any).listConsumers = async () => { throw new Error('console down') }
+    const tk = await token()
+    const r = await listExternalConsumers(authed('http://x/api/admin/external-consumers', 'GET', tk))
+    expect(r.status).toBe(502)
+  })
+
+  test('POST import 未授权 → 401', async () => {
+    const r = await importExternalConsumer(asReq(new Request('http://x/api/admin/external-consumers/import', { method: 'POST', body: JSON.stringify({ consumer_name: 'e' }) })))
+    expect(r.status).toBe(401)
+  })
+
+  test('POST body 非法 JSON → 400', async () => {
+    const tk = await token()
+    const r = await importExternalConsumer(asReq(new Request('http://x/api/admin/external-consumers/import', { method: 'POST', headers: { Authorization: `Bearer ${tk}` }, body: '{bad' })))
+    expect(r.status).toBe(400)
+  })
+
+  test('POST schema 缺字段 → 400', async () => {
+    const tk = await token()
+    const r = await importExternalConsumer(authed('http://x/api/admin/external-consumers/import', 'POST', tk, { consumer_name: 'ext-a' }))
+    expect(r.status).toBe(400)
+  })
+
+  test('POST 成功 → 201 {id}，落库 external 形态', async () => {
+    const deps = getDeps()
+    const tk = await token()
+    const r = await importExternalConsumer(authed('http://x/api/admin/external-consumers/import', 'POST', tk, {
+      consumer_name: 'ext-a', system_code: 'EXTA', name: '外部A', owner_name: 'o', owner_empno: 'e',
+    }))
+    expect(r.status).toBe(201)
+    const { id } = await r.json()
+    expect(deps.systems.getById(id)!.origin).toBe('external')
+    const consumer = deps.consumers.getByConsumerName('ext-a')!
+    expect(consumer.origin).toBe('external')
+    expect(consumer.sync_state).toBe('synced')
+  })
+
+  test('POST 重复认领同名消费者 → 409', async () => {
+    const tk = await token()
+    const body = { consumer_name: 'ext-dup', system_code: 'EXTDUP', name: 'n', owner_name: 'o', owner_empno: 'e' }
+    const r1 = await importExternalConsumer(authed('http://x/api/admin/external-consumers/import', 'POST', tk, body))
+    expect(r1.status).toBe(201)
+    const r2 = await importExternalConsumer(authed('http://x/api/admin/external-consumers/import', 'POST', tk, { ...body, system_code: 'EXTDUP2' }))
+    expect(r2.status).toBe(409)
+  })
+
+  test('POST 系统编码冲突 → 409', async () => {
+    const tk = await token()
+    await importExternalConsumer(authed('http://x/api/admin/external-consumers/import', 'POST', tk, { consumer_name: 'ext-c1', system_code: 'EXTC', name: 'n', owner_name: 'o', owner_empno: 'e' }))
+    const r = await importExternalConsumer(authed('http://x/api/admin/external-consumers/import', 'POST', tk, { consumer_name: 'ext-c2', system_code: 'EXTC', name: 'n', owner_name: 'o', owner_empno: 'e' }))
+    expect(r.status).toBe(409)
+  })
+
+  test('GET /api/systems（公开门户）不含外部系统', async () => {
+    const deps = getDeps()
+    deps.applicationService.adminCreateSystem({ system_code: 'PLATPUB', name: '平台系统', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    deps.applicationService.importExternalConsumer({ consumer_name: 'ext-pub', system_code: 'EXTPUB', name: '外部系统', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    const r = await publicSystems()
+    const { systems } = await r.json()
+    expect(systems.some((s: any) => s.system_code === 'PLATPUB')).toBe(true)
+    expect(systems.some((s: any) => s.system_code === 'EXTPUB')).toBe(false)
   })
 })
