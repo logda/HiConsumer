@@ -31,14 +31,16 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('instrumentation.register（Reaper + 一致性巡检 启动接线）', () => {
-  test('nodejs runtime → 以配置间隔启动 reaper，并以缺省 10min 启动巡检(cron.schedule)', async () => {
+describe('instrumentation.register（Reaper + 一致性巡检 + 用量日汇总 启动接线）', () => {
+  test('nodejs runtime → 以配置间隔启动 reaper、缺省 10min 巡检、用量日汇总两个 cron', async () => {
     process.env.NEXT_RUNTIME = 'nodejs'
     const { register } = await import('../src/instrumentation')
     await register()
-    expect(scheduleMock).toHaveBeenCalledTimes(2) // reaper + consistencyScheduler
+    expect(scheduleMock).toHaveBeenCalledTimes(4) // reaper + consistency + rollup 结算 + rollup 重试
     expect(scheduleMock.mock.calls[0][0]).toBe('*/5 * * * *') // reaper 默认 5min
     expect(scheduleMock.mock.calls[1][0]).toBe('*/10 * * * *') // 巡检固定 10min
+    expect(scheduleMock.mock.calls[2][0]).toBe('10 2 * * *') // rollup 每日结算（ROLLUP_SETTLE_CRON）
+    expect(scheduleMock.mock.calls[3][0]).toBe('0 * * * *') // rollup 每小时重试（ROLLUP_RETRY_CRON）
     expect(G.__higressReaperStarted).toBe(true)
   })
 
@@ -56,7 +58,7 @@ describe('instrumentation.register（Reaper + 一致性巡检 启动接线）', 
     const { register } = await import('../src/instrumentation')
     await register()
     await register()
-    expect(scheduleMock).toHaveBeenCalledTimes(2)
+    expect(scheduleMock).toHaveBeenCalledTimes(4)
   })
 
   test('启动补偿：register 触发一次 routeGrantService.processAll(system-boot)', async () => {
@@ -74,6 +76,7 @@ describe('instrumentation.register（Reaper + 一致性巡检 启动接线）', 
       reaper: { start: vi.fn() },
       consistencyScheduler: { start: vi.fn() },
       routeGrantService: { processAll },
+      usageRollupScheduler: { start: vi.fn(), runBootstrap: vi.fn(async () => {}) },
     }
     const { register } = await import('../src/instrumentation')
     await register()
@@ -90,12 +93,51 @@ describe('instrumentation.register（Reaper + 一致性巡检 启动接线）', 
       reaper: { start: vi.fn() },
       consistencyScheduler: { start: vi.fn() },
       routeGrantService: { processAll },
+      usageRollupScheduler: { start: vi.fn(), runBootstrap: vi.fn(async () => {}) },
     }
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const { register } = await import('../src/instrumentation')
     await expect(register()).resolves.toBeUndefined()
     await Promise.resolve()
     expect(processAll).toHaveBeenCalledWith('system-boot')
+    errSpy.mockRestore()
+  })
+
+  test('register 启动用量日汇总调度并 fire-and-forget 触发 runBootstrap', async () => {
+    process.env.NEXT_RUNTIME = 'nodejs'
+    const start = vi.fn()
+    const runBootstrap = vi.fn(async () => {})
+    G.__higressPortalDeps = {
+      config: { expiryScanIntervalMin: 5 },
+      reaper: { start: vi.fn() },
+      consistencyScheduler: { start: vi.fn() },
+      routeGrantService: { processAll: vi.fn(async () => ({})) },
+      usageRollupScheduler: { start, runBootstrap },
+    }
+    const { register } = await import('../src/instrumentation')
+    await register()
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(runBootstrap).toHaveBeenCalledTimes(1)
+  })
+
+  test('bootstrap 失败被隔离（runBootstrap reject 不影响 register resolve，错误被记录）', async () => {
+    process.env.NEXT_RUNTIME = 'nodejs'
+    const runBootstrap = vi.fn(async () => {
+      throw new Error('prom down')
+    })
+    G.__higressPortalDeps = {
+      config: { expiryScanIntervalMin: 5 },
+      reaper: { start: vi.fn() },
+      consistencyScheduler: { start: vi.fn() },
+      routeGrantService: { processAll: vi.fn(async () => ({})) },
+      usageRollupScheduler: { start: vi.fn(), runBootstrap },
+    }
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { register } = await import('../src/instrumentation')
+    await expect(register()).resolves.toBeUndefined()
+    await new Promise((r) => setTimeout(r, 0))
+    expect(runBootstrap).toHaveBeenCalledTimes(1)
+    expect(errSpy).toHaveBeenCalledWith('[usage-rollup] bootstrap failed', expect.any(Error))
     errSpy.mockRestore()
   })
 

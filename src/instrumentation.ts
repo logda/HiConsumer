@@ -1,8 +1,9 @@
 /**
  * Next.js instrumentation hook：服务启动时运行一次（仅 nodejs runtime）。
- * 拉起两个内嵌定时任务 —— 单副本部署下的后台能力核心：
+ * 拉起三个内嵌定时任务 —— 单副本部署下的后台能力核心：
  *  - Reaper：到期自动失效（间隔由 EXPIRY_SCAN_INTERVAL_MIN 配置）；
- *  - ConsistencyScheduler：DB 期望态 vs 网关 allow 实际态一致性巡检（默认 10min）。
+ *  - ConsistencyScheduler：DB 期望态 vs 网关 allow 实际态一致性巡检（默认 10min）；
+ *  - UsageRollupScheduler：用量日汇总 T+1 物化（每日结算 + 每小时补缺 + 启动追赶回填）。
  * 需 next.config.mjs 开启 experimental.instrumentationHook（Next 14）。
  */
 export async function register(): Promise<void> {
@@ -36,6 +37,19 @@ export async function register(): Promise<void> {
       console.log(`[consistency] started, interval=${CONSISTENCY_CHECK_INTERVAL_MIN}min`)
     } catch (err) {
       console.error('[consistency] failed to start', err)
+    }
+
+    // 用量日汇总调度独立启动：注册结算/重试两个 cron，并 fire-and-forget 触发首次追赶回填。
+    // 内层 try 隔离——调度器构造/start 失败不得牵连 Reaper 与巡检；runBootstrap 的 rejection
+    // 由 .catch 兜住（其内部亦已隔离异常），绝不让 unhandledRejection 拖垮单副本进程。
+    try {
+      deps.usageRollupScheduler.start()
+      void deps.usageRollupScheduler
+        .runBootstrap()
+        .catch((err) => console.error('[usage-rollup] bootstrap failed', err))
+      console.log('[usage-rollup] started')
+    } catch (err) {
+      console.error('[usage-rollup] failed to start', err)
     }
   } catch (err) {
     // 启动失败不得让服务崩溃（多为缺 env）；记录后由运维排查

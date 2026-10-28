@@ -12,13 +12,18 @@ import { ConsumersRepo } from './db/consumers.repo'
 import { ModelCatalogRepo } from './db/modelCatalog.repo'
 import { AuditRepo } from './db/audit.repo'
 import { GrantRepo } from './db/grants.repo'
+import { DailyUsageRepo } from './db/dailyUsage.repo'
 import { HigressConsoleClient } from './higress/consoleClient'
 import { PrometheusClient } from './metrics/prometheusClient'
 import { CachingPromClient } from './metrics/cachingProm'
 import { MetricsService } from './metrics/metricsService'
+import { UsageRollupCollector } from './metrics/usageRollupCollector'
+import { UsageRollupScheduler } from './metrics/usageRollupScheduler'
+import { createPrometheusRetentionProbe } from './metrics/retentionProbe'
 import { ApplicationService } from './services/applicationService'
 import { RouteGrantService } from './services/routeGrantService'
 import { ConsistencyChecker } from './services/consistencyChecker'
+import { UsageQueryService } from './services/usageQueryService'
 import { Reaper } from './reaper/reaper'
 import { ConsistencyScheduler } from './reaper/consistencyScheduler'
 
@@ -44,6 +49,14 @@ export interface Deps {
   reaper: Reaper
   /** 巡检调度器（仅构造，不启动）；同样由 instrumentation.register() start。 */
   consistencyScheduler: ConsistencyScheduler
+  /** 日汇总仓储：稳态看板读取的事实源（T+1 物化的 自然日 × consumer × model）。 */
+  dailyUsage: DailyUsageRepo
+  /** 日汇总采集器：把 Prometheus 已闭合日 increase() 物化写入 dailyUsage（仅装配，由调度器驱动）。 */
+  usageRollupCollector: UsageRollupCollector
+  /** 日汇总调度器（仅构造，不启动）；由 instrumentation.register() start 并 fire-and-forget runBootstrap。 */
+  usageRollupScheduler: UsageRollupScheduler
+  /** 看板读取服务：稳态读日汇总，bootstrap 未 complete 时回退实时 metricsService。 */
+  usageQueryService: UsageQueryService
   clock: () => string
 }
 
@@ -112,6 +125,39 @@ export function getDeps(): Deps {
   const reaper = new Reaper({ grants, sync: routeGrantService, clock })
   const consistencyScheduler = new ConsistencyScheduler({ checker: consistencyChecker })
 
+  // ---- 用量日汇总子系统（T+1 物化 Prometheus 已闭合日 → SQLite；看板稳态只读日汇总）----
+  const dailyUsage = new DailyUsageRepo(db)
+  // 保留期探测：优先探上游 runtimeinfo（不硬编码 retention，兼容上游后续调整），失败回退配置值。
+  const retentionProbe = createPrometheusRetentionProbe(config.prometheusUrl)
+  const usageRollupCollector = new UsageRollupCollector({
+    // 采集走裸 PrometheusClient（非 cachingProm）：物化需精确 increase()，禁用缓存避免读到陈旧值。
+    prom,
+    repo: dailyUsage,
+    probe: retentionProbe,
+    tz: config.timezone,
+    configuredBackfillDays: config.usageRollupBackfillDays,
+    configuredRetentionDays: config.metricsSourceRetentionDays,
+    now: () => new Date(),
+  })
+  const usageRollupScheduler = new UsageRollupScheduler({
+    collector: usageRollupCollector,
+    repo: dailyUsage,
+    tz: config.timezone,
+    now: () => new Date(),
+    configuredBackfillDays: config.usageRollupBackfillDays,
+    live: metricsService, // 影子校验对比端口（R8：SchedulerDeps 七字段）
+    validationWindow: '30d', // 覆盖看板主口径（dashboard 默认 30 天窗口）
+  })
+  const usageQueryService = new UsageQueryService({
+    repo: dailyUsage,
+    live: metricsService,
+    consumers,
+    systems,
+    // UsageQueryDeps.now 是 () => Date（与 clock 的 () => string 不同），故独立传入。
+    now: () => new Date(),
+    tz: config.timezone,
+  })
+
   G.__higressPortalDeps = {
     config,
     db,
@@ -130,6 +176,10 @@ export function getDeps(): Deps {
     consistencyChecker,
     reaper,
     consistencyScheduler,
+    dailyUsage,
+    usageRollupCollector,
+    usageRollupScheduler,
+    usageQueryService,
     clock,
   }
   return G.__higressPortalDeps
