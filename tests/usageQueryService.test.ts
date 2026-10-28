@@ -4,6 +4,7 @@ import { openDb, type DB } from '../src/lib/db'
 import { DailyUsageRepo, type DailyUsageFact } from '../src/lib/db/dailyUsage.repo'
 import { UsageQueryService } from '../src/lib/services/usageQueryService'
 import type { MetricsService, ConsumersPort, SystemsPort } from '../src/lib/metrics/metricsService'
+import { dateSeq } from '../src/lib/metrics/usageDates'
 
 const TZ = 'Asia/Shanghai'
 // tz 下 today=2026-10-28, yesterday(expectedThrough)=2026-10-27
@@ -82,6 +83,11 @@ function seedComplete(repo: DailyUsageRepo, facts: DailyUsageFact[]) {
   setState(repo, { bootstrap_status: 'complete', last_success_at: NOW_ISO, last_error: null })
 }
 
+/** 写入 [from,to] 每个自然日的 success 台账（row_count=0），用于建立足够早的 availableFrom（不改 bootstrap 状态）。 */
+function seedSuccessRange(repo: DailyUsageRepo, from: string, to: string) {
+  for (const d of dateSeq(from, to)) repo.replaceDaily(d, [], `${d}T23:00:00.000Z`)
+}
+
 describe('UsageQueryService — complete 走 repo（live 不被调用）', () => {
   test('globalView 只读 repo，summary 均值=累计时延÷请求数，freshness=fresh', async () => {
     const { repo, live, svc } = makeService()
@@ -110,8 +116,9 @@ describe('UsageQueryService — complete 走 repo（live 不被调用）', () =>
     expect((await svc.globalView('30d', 'day')).summary.inputToken).toBe(1069) // 含 10-15(999)+70
   })
 
-  test('timeseries day=最近30闭合日、末桶=through；补零到连续桶', async () => {
+  test('timeseries day=最近30闭合日、末桶=through；区间内补零到连续桶', async () => {
     const { repo, svc } = makeService()
+    seedSuccessRange(repo, '2026-09-28', '2026-10-27') // availableFrom=09-28，30 日全部已归档
     seedComplete(repo, [fact('2026-10-27', 'c1', 'm1', { input: 100, output: 50, requests: 10 })])
     const view = await svc.globalView('30d', 'day')
     expect(view.timeseries).toHaveLength(30)
@@ -121,15 +128,18 @@ describe('UsageQueryService — complete 走 repo（live 不被调用）', () =>
 
   test('timeseries week=最近12个七日桶（末桶含 through）', async () => {
     const { repo, svc } = makeService()
+    seedSuccessRange(repo, '2026-08-05', '2026-10-27') // availableFrom=08-05，12 桶全部已归档
     seedComplete(repo, [fact('2026-10-27', 'c1', 'm1', { input: 100, output: 0, requests: 0 })])
     const view = await svc.globalView('30d', 'week')
     expect(view.timeseries).toHaveLength(12)
     // 末桶=[10-21,10-27]，起点 10-21，含 10-27 的 100
     expect(view.timeseries[11]).toEqual({ ts: '2026-10-21T00:00:00.000Z', input: 100, output: 0, requests: 0 })
+    expect(view.timeseries[0]).toEqual({ ts: '2026-08-05T00:00:00.000Z', input: 0, output: 0, requests: 0 })
   })
 
   test('timeseries month 与 monthSeries 均为最近12自然月', async () => {
     const { repo, svc } = makeService()
+    seedSuccessRange(repo, '2025-11-01', '2026-10-27') // availableFrom=2025-11-01，12 月全部已归档
     seedComplete(repo, [
       fact('2026-10-27', 'c1', 'm1', { input: 100, output: 0, requests: 0 }),
       fact('2026-09-30', 'c1', 'm1', { input: 40, output: 0, requests: 0 }),
@@ -142,6 +152,83 @@ describe('UsageQueryService — complete 走 repo（live 不被调用）', () =>
     expect(view.monthSeries[10]).toEqual({ ts: '2026-09-01T00:00:00.000Z', input: 40, output: 0, requests: 0 })
     expect(view.monthSeries[0].ts).toBe('2025-11-01T00:00:00.000Z')
   })
+
+  test('week 多桶各得其所：10-14 落桶[10-14,10-20]、10-27 落末桶[10-21,10-27]', async () => {
+    const { repo, svc } = makeService()
+    seedSuccessRange(repo, '2026-08-05', '2026-10-27') // availableFrom=08-05，12 桶齐全
+    seedComplete(repo, [
+      fact('2026-10-27', 'c1', 'm1', { input: 100, output: 0, requests: 0 }),
+      fact('2026-10-14', 'c1', 'm1', { input: 40, output: 0, requests: 0 }),
+    ])
+    const view = await svc.globalView('30d', 'week')
+    expect(view.timeseries).toHaveLength(12)
+    expect(view.timeseries[11]).toEqual({ ts: '2026-10-21T00:00:00.000Z', input: 100, output: 0, requests: 0 })
+    expect(view.timeseries[10]).toEqual({ ts: '2026-10-14T00:00:00.000Z', input: 40, output: 0, requests: 0 })
+    expect(view.timeseries[0]).toEqual({ ts: '2026-08-05T00:00:00.000Z', input: 0, output: 0, requests: 0 })
+  })
+
+  test('complete 但无任何台账（data_through=null）→ 空视图 + stale，不抛错', async () => {
+    const { repo, live, svc } = makeService()
+    setState(repo, { bootstrap_status: 'complete', last_success_at: NOW_ISO, last_error: null }) // 无 replaceDaily
+    const view = await svc.globalView('30d', 'day')
+    expect(live.globalSummary).not.toHaveBeenCalled()
+    expect(view.summary).toEqual({ inputToken: 0, outputToken: 0, requests: 0, avgServiceMs: null, avgFirstTokenMs: null })
+    expect(view.timeseries).toEqual([])
+    expect(view.monthSeries).toEqual([])
+    expect(view.freshness.status).toBe('stale')
+    expect(view.freshness.dataThrough).toBeNull()
+  })
+})
+
+describe('UsageQueryService — §12.3 不伪造零值（序列起点夹取 availableFrom）', () => {
+  test('day：availableFrom=末桶日 → 只输出已归档日，不补零到 30 点', async () => {
+    const { repo, svc } = makeService()
+    seedComplete(repo, [fact('2026-10-27', 'c1', 'm1', { input: 100, output: 0, requests: 0 })]) // availableFrom=10-27
+    const view = await svc.globalView('30d', 'day')
+    expect(view.timeseries).toHaveLength(1)
+    expect(view.timeseries[0]).toEqual({ ts: '2026-10-27T00:00:00.000Z', input: 100, output: 0, requests: 0 })
+  })
+
+  test('month：availableFrom=当月 → 只输出 1 个自然月，不补 11 个伪造零月', async () => {
+    const { repo, svc } = makeService()
+    seedComplete(repo, [fact('2026-10-27', 'c1', 'm1', { input: 100, output: 0, requests: 0 })]) // availableFrom=10-27
+    const view = await svc.globalView('30d', 'month')
+    expect(view.monthSeries).toHaveLength(1)
+    expect(view.monthSeries[0]).toEqual({ ts: '2026-10-01T00:00:00.000Z', input: 100, output: 0, requests: 0 })
+  })
+
+  test('week：availableFrom 落末桶内 → 仅末桶（部分桶）输出，整桶早于归档的全跳过', async () => {
+    const { repo, svc } = makeService()
+    seedSuccessRange(repo, '2026-10-25', '2026-10-27') // availableFrom=10-25
+    seedComplete(repo, [fact('2026-10-27', 'c1', 'm1', { input: 100, output: 0, requests: 0 })])
+    const view = await svc.globalView('30d', 'week')
+    expect(view.timeseries).toHaveLength(1)
+    expect(view.timeseries[0]).toEqual({ ts: '2026-10-21T00:00:00.000Z', input: 100, output: 0, requests: 0 })
+  })
+})
+
+describe('UsageQueryService — 服务边界校验（granularity/window）', () => {
+  test("granularity='hour' 运行时非法 → 抛 unsupported granularity（不落 live NaN 区间）", async () => {
+    const { svc } = makeService()
+    await expect(svc.globalView('30d', 'hour' as never)).rejects.toThrow(/unsupported granularity/)
+  })
+
+  test("window='99999d' 超大 → 抛 window too large（complete 路径经 windowDays 封顶 366）", async () => {
+    const { repo, svc } = makeService()
+    seedComplete(repo, [fact('2026-10-27', 'c1', 'm1', { input: 1 })])
+    await expect(svc.globalView('99999d', 'day')).rejects.toThrow(/window too large/)
+  })
+
+  test('window 词形式 day/week/month → 分别取最近 1/7/30 闭合日', async () => {
+    const { repo, svc } = makeService()
+    seedComplete(repo, [
+      fact('2026-10-27', 'c1', 'm1', { input: 10 }),
+      fact('2026-10-21', 'c1', 'm1', { input: 999 }),
+    ])
+    expect((await svc.globalView('day', 'day')).summary.inputToken).toBe(10) // 仅 10-27
+    expect((await svc.globalView('week', 'day')).summary.inputToken).toBe(1009) // 10-21..10-27
+    expect((await svc.globalView('month', 'day')).summary.inputToken).toBe(1009) // 09-28..10-27
+  })
 })
 
 describe('UsageQueryService — 非 complete 委托 live', () => {
@@ -153,6 +240,17 @@ describe('UsageQueryService — 非 complete 委托 live', () => {
     expect(live.globalTimeseries).toHaveBeenCalled()
     expect(view.summary.inputToken).toBe(7)
     expect(view.freshness.status).toBe('live-bootstrap')
+  })
+
+  test('live 路径锚定 now：day 趋势回溯 30d、月序列回溯 365d，区间右端=now', async () => {
+    const { live, svc } = makeService()
+    await svc.globalView('30d', 'day')
+    const nowMs = FIXED_NOW().getTime()
+    const end = new Date(nowMs).toISOString()
+    const trendStart = new Date(nowMs - 30 * 86_400_000).toISOString()
+    const monthStart = new Date(nowMs - 365 * 86_400_000).toISOString()
+    expect(live.globalTimeseries).toHaveBeenCalledWith('day', trendStart, end)
+    expect(live.globalTimeseries).toHaveBeenCalledWith('day', monthStart, end)
   })
 
   test('blocked：委托 live 且 status=blocked、透出 lastError', async () => {
