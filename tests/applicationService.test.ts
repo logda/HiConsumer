@@ -502,3 +502,99 @@ describe('ApplicationService.adminUpsertGrant', () => {
     ).toBe('present')
   })
 })
+
+describe('ApplicationService.importExternalConsumer 与外部系统只读守卫', () => {
+  const EXT = { consumer_name: 'ext-agent', system_code: ' ext1 ', name: '外部系统', owner_name: '王', owner_empno: 'E1' }
+
+  test('导入成功: 系统 external/active + 消费者 external/active/synced/无凭证 + 审计, 不触发同步', () => {
+    const c = mk()
+    const { id } = c.svc.importExternalConsumer(EXT, 'admin')
+    const sys = c.systems.getById(id)!
+    expect(sys.origin).toBe('external')
+    expect(sys.status).toBe('active')
+    expect(sys.system_code).toBe('EXT1') // 归一化：去空格 + 大写
+    const consumer = c.consumers.getBySystemId(id)!
+    expect(consumer.origin).toBe('external')
+    expect(consumer.status).toBe('active')
+    expect(consumer.consumer_name).toBe('ext-agent') // Higress 原名，不套 agent-<slug>
+    expect(consumer.credential).toBeNull()
+    expect(consumer.credential_mask).toBeNull()
+    expect(consumer.sync_state).toBe('synced')
+    expect(consumer.desired_version).toBe(0)
+    expect(consumer.synced_version).toBe(0)
+    expect(c.audit.listFor('system', id).some((a) => a.action === 'import_external_consumer')).toBe(true)
+    expect(c.syncCalls).toHaveLength(0)
+  })
+
+  test('重复认领同名消费者 → BusinessRuleError（消息含「已接入」）', () => {
+    const c = mk()
+    c.svc.importExternalConsumer(EXT, 'admin')
+    expect(() =>
+      c.svc.importExternalConsumer({ ...EXT, system_code: 'EXT2' }, 'admin'),
+    ).toThrow(/已接入/)
+  })
+
+  test('系统编码冲突 → BusinessRuleError（消息含「编码已存在」）', () => {
+    const c = mk()
+    c.svc.importExternalConsumer(EXT, 'admin')
+    expect(() =>
+      c.svc.importExternalConsumer({ ...EXT, consumer_name: 'ext-other' }, 'admin'),
+    ).toThrow(/编码已存在/)
+  })
+
+  test('外部系统 submit → BusinessRuleError（消息含「外部接入系统」）', () => {
+    const c = mk()
+    const { id } = c.svc.importExternalConsumer(EXT, 'admin')
+    expect(() =>
+      c.svc.submit(submitInput(id, { items: [{ model_id: c.turbo }] })),
+    ).toThrow(/外部接入系统/)
+  })
+
+  test('外部系统 adminUpsertGrant → 拒绝', async () => {
+    const c = mk()
+    const { id } = c.svc.importExternalConsumer(EXT, 'admin')
+    await expect(
+      c.svc.adminUpsertGrant({ systemId: id, model_id: c.turbo, admin: 'admin' }),
+    ).rejects.toThrow(/外部接入系统/)
+  })
+
+  test('外部系统 adminRevoke → 拒绝', async () => {
+    const c = mk()
+    const { id } = c.svc.importExternalConsumer(EXT, 'admin')
+    await expect(
+      c.svc.adminRevoke({ systemId: id, model_id: c.turbo, reason: 'x', admin: 'admin' }),
+    ).rejects.toThrow(/外部接入系统/)
+  })
+
+  test('停用外部系统: 系统 disabled + 审计, 但消费者不 markRevoked、不触发同步', async () => {
+    const c = mk()
+    const { id } = c.svc.importExternalConsumer(EXT, 'admin')
+    await c.svc.disableSystem(id, 'admin', '不再使用')
+    expect(c.systems.getById(id)!.status).toBe('disabled')
+    const consumer = c.consumers.getBySystemId(id)!
+    expect(consumer.status).toBe('active') // 未 markRevoked
+    expect(consumer.sync_state).toBe('synced')
+    expect(c.syncCalls).toHaveLength(0)
+  })
+
+  test('恢复外部系统: 置回 active, 消费者状态不变、不触发同步', async () => {
+    const c = mk()
+    const { id } = c.svc.importExternalConsumer(EXT, 'admin')
+    await c.svc.disableSystem(id, 'admin', '不再使用')
+    await c.svc.restoreSystem(id, 'admin')
+    expect(c.systems.getById(id)!.status).toBe('active')
+    expect(c.consumers.getBySystemId(id)!.status).toBe('active')
+    expect(c.syncCalls).toHaveLength(0)
+  })
+
+  test('平台系统对照: 停用仍 markRevoked + 触发同步', async () => {
+    const c = mk()
+    const sid = seedSystem(c)
+    const r1 = c.svc.submit(submitInput(sid, { items: [{ model_id: c.turbo }] }))
+    await c.svc.approve(r1.id, 'admin')
+    c.syncCalls.length = 0
+    await c.svc.disableSystem(r1.systemId, 'admin', '合规整改')
+    expect(c.consumers.getBySystemId(r1.systemId)!.status).toBe('revoked')
+    expect(c.syncCalls.length).toBeGreaterThan(0)
+  })
+})

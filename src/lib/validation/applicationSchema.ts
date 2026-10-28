@@ -64,3 +64,17 @@ export const adminGrantSchema = z.object({
 
 /** 解析后的管理员授权入参类型。 */
 export type AdminGrantInput = z.infer<typeof adminGrantSchema>
+
+/**
+ * 外部消费者认领建档入参（POST /api/admin/external-consumers/import）。
+ * 复用建档系统字段（newSystemSchema.shape），额外要求 consumer_name —— 必须与 Higress
+ * 上的消费者名（== Prometheus ai_consumer 标签）精确一致，故不套用平台 agent-<slug> 生成规则。
+ * consumer_name 唯一性、system_code 归一化后唯一性由服务端最终校验。
+ */
+export const externalImportSchema = z.object({
+  consumer_name: z.string().trim().min(1, 'consumer_name 必填').max(100, 'consumer_name 过长'),
+  ...newSystemSchema.shape,
+})
+
+/** 解析后的外部消费者导入入参类型（结构对齐 ApplicationService.importExternalConsumer）。 */
+export type ExternalImportInput = z.infer<typeof externalImportSchema>

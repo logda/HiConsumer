@@ -6,6 +6,7 @@ import type { ApplicationItemsRepo, ApplicationItemRow, GrantSnapshot } from '..
 import type { GrantRepo, GrantRow } from '../db/grants.repo'
 import type { ModelCatalogRepo, ModelRow } from '../db/modelCatalog.repo'
 import type { AuditRepo } from '../db/audit.repo'
+import type { ExternalImportInput } from '../validation/applicationSchema'
 import { generateConsumerName, generateCredential, maskCredential, normalizeExpiry } from './identity'
 
 /** 状态机非法跃迁（如对非 pending 的申请审批/驳回/撤回）。 */
@@ -36,6 +37,9 @@ export function isInvalidStateError(err: unknown): err is InvalidStateError {
 export function isBusinessRuleError(err: unknown): err is BusinessRuleError {
   return err instanceof Error && err.name === 'BusinessRuleError'
 }
+
+/** 外部接入系统只读：不允许申请/授权/撤销等任何权限写操作（spec §5）。 */
+const EXTERNAL_READONLY_MSG = '外部接入系统不支持权限管理'
 
 /** 归一化系统编码：去首尾空格 + 大写；只接受字母/数字/._- 分隔符，否则拒绝。 */
 export function normalizeSystemCode(raw: string): string {
@@ -150,6 +154,7 @@ export class ApplicationService {
     const run = db.transaction((): SubmitResult => {
       const s = systems.getById(input.system_id)
       if (!s) throw new BusinessRuleError(`系统不存在: ${input.system_id}`)
+      if (s.origin === 'external') throw new BusinessRuleError(EXTERNAL_READONLY_MSG)
       const systemId = s.id
 
       const system = systems.getById(systemId)!
@@ -237,6 +242,58 @@ export class ApplicationService {
         target_type: 'system',
         target_id: newId,
         detail: { system_code: code, name: input.name.trim() },
+        created_at: now,
+      })
+      return newId
+    })()
+    return { id }
+  }
+
+  /**
+   * 外部消费者认领建档（spec §4.2）：把 Higress 上已存在的消费者接入为只读外部系统。
+   * 单事务：校验 consumer_name 未入库 + system_code 归一化唯一 → 插入 external 系统（active）
+   * + external 消费者（active、无凭证、synced）+ 审计。事务内不调网关、不触发同步——
+   * 外部身份的准入完全由 Higress 侧原有方式管理，平台只做用量归属展示。
+   */
+  importExternalConsumer(input: ExternalImportInput, admin: string): { id: number } {
+    const { db, systems, consumers, audit, clock } = this.deps
+    const now = clock()
+    const id = db.transaction((): number => {
+      const consumerName = input.consumer_name.trim()
+      if (consumers.getByConsumerName(consumerName)) {
+        throw new BusinessRuleError(`该消费者已接入或已由平台管理: ${consumerName}`)
+      }
+      const code = normalizeSystemCode(input.system_code)
+      if (systems.getByCode(code)) {
+        throw new BusinessRuleError(`系统编码已存在: ${code}`)
+      }
+      const newId = systems.insert(
+        {
+          system_code: code,
+          name: input.name.trim(),
+          owner_name: input.owner_name,
+          owner_empno: input.owner_empno,
+          status: 'active',
+          origin: 'external',
+        },
+        now,
+      )
+      // 外部消费者：status=active（既有身份可用）、无凭证（Key 在外部）、origin=external。
+      const cid = consumers.reserve({
+        system_id: newId,
+        consumer_name: consumerName,
+        status: 'active',
+        origin: 'external',
+        created_at: now,
+      })
+      // reserve 落 sync_state=pending、desired=0；markSynced 追平为 synced（desired 仍 0，不进 listPendingSync）。
+      consumers.markSynced(cid, now)
+      audit.log({
+        actor: admin,
+        action: 'import_external_consumer',
+        target_type: 'system',
+        target_id: newId,
+        detail: { consumer_name: consumerName, system_code: code, name: input.name.trim() },
         created_at: now,
       })
       return newId
@@ -369,6 +426,7 @@ export class ApplicationService {
     const appId = db.transaction((): number => {
       const system = systems.getById(opts.systemId)
       if (!system) throw new BusinessRuleError(`系统不存在: ${opts.systemId}`)
+      if (system.origin === 'external') throw new BusinessRuleError(EXTERNAL_READONLY_MSG)
       const consumer = consumers.getBySystemId(opts.systemId)
       if (!consumer) throw new BusinessRuleError('系统缺少消费者身份')
       const model = modelCatalog.getById(opts.model_id)
@@ -444,6 +502,7 @@ export class ApplicationService {
     const result = db.transaction((): { id: number; firstActivated: boolean } => {
       const system = systems.getById(opts.systemId)
       if (!system) throw new BusinessRuleError(`系统不存在: ${opts.systemId}`)
+      if (system.origin === 'external') throw new BusinessRuleError(EXTERNAL_READONLY_MSG)
       if (system.status === 'disabled') {
         throw new BusinessRuleError('系统已停用，不能新增或改期权限')
       }
@@ -548,23 +607,26 @@ export class ApplicationService {
     const { db, systems, consumers, audit, clock } = this.deps
     if (!reason || !reason.trim()) throw new BusinessRuleError('停用系统必须填写原因')
     const now = clock()
+    let external = false
     db.transaction(() => {
       const system = systems.getById(systemId)
       if (!system) throw new BusinessRuleError(`系统不存在: ${systemId}`)
       if (system.status === 'disabled') throw new InvalidStateError(`system ${systemId} 已停用`)
+      external = system.origin === 'external'
       systems.setStatus(systemId, 'disabled', now, reason.trim())
+      // 外部接入系统只读：仅本地停用，绝不 markRevoked（否则同步会把外部消费者移出网关、打断其业务）。
       const consumer = consumers.getBySystemId(systemId)
-      if (consumer && consumer.status !== 'revoked') consumers.markRevoked(consumer.id)
+      if (!external && consumer && consumer.status !== 'revoked') consumers.markRevoked(consumer.id)
       audit.log({
         actor: admin,
         action: 'disable_system',
         target_type: 'system',
         target_id: systemId,
-        detail: { reason: reason.trim(), consumerId: consumer?.id ?? null },
+        detail: { reason: reason.trim(), consumerId: consumer?.id ?? null, origin: system.origin },
         created_at: now,
       })
     })()
-    await this.triggerSync(admin, systemId, 'system')
+    if (!external) await this.triggerSync(admin, systemId, 'system')
   }
 
   /**
@@ -574,23 +636,26 @@ export class ApplicationService {
   async restoreSystem(systemId: number, admin: string): Promise<void> {
     const { db, systems, consumers, audit, clock } = this.deps
     const now = clock()
+    let external = false
     db.transaction(() => {
       const system = systems.getById(systemId)
       if (!system) throw new BusinessRuleError(`系统不存在: ${systemId}`)
       if (system.status !== 'disabled') throw new InvalidStateError(`system ${systemId} 未处于停用状态`)
+      external = system.origin === 'external'
       systems.setStatus(systemId, 'active', now, null)
+      // 外部接入系统只读：仅本地恢复，不 reactivate（其身份从未被 markRevoked）、不触发同步。
       const consumer = consumers.getBySystemId(systemId)
-      if (consumer && consumer.status === 'revoked') consumers.reactivate(consumer.id)
+      if (!external && consumer && consumer.status === 'revoked') consumers.reactivate(consumer.id)
       audit.log({
         actor: admin,
         action: 'restore_system',
         target_type: 'system',
         target_id: systemId,
-        detail: { consumerId: consumer?.id ?? null },
+        detail: { consumerId: consumer?.id ?? null, origin: system.origin },
         created_at: now,
       })
     })()
-    await this.triggerSync(admin, systemId, 'system')
+    if (!external) await this.triggerSync(admin, systemId, 'system')
   }
 
   /** 逐条明细按当前权限状态生成执行计划；不符规则即抛 BusinessRuleError（触发整单回滚）。 */
