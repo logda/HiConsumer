@@ -314,9 +314,12 @@ export class UsageRollupScheduler {
   /**
    * 后台手工重建：更新 manual 任务状态与进度，隔离异常，最终释放锁。
    * 重建无失败日时重新影子校验（spec §12.2「管理员修复或重建后重新校验」）：
-   * 校验通过且当前非 complete → 恢复 bootstrap_status='complete'（blocked 解除禁切）；
-   * 校验不通过 → 不升级、落 last_error；complete 稳态重建不重跑校验也绝不降级；
-   * 有失败日 → 不推进 last_success_at，落失败原因（与 reconcile/bootstrap 口径一致）。
+   * 校验通过、当前非 complete 且全库台账无残留失败日 → 恢复 bootstrap_status='complete'（blocked 解除禁切）；
+   * 覆盖度门控：本次重建区间外的 failed 台账日仍是真缺口（bootstrap 正是因其 blocked），
+   * 若只看区间内 failed===0 会让窄范围重建把全局读闸门翻成 complete、跨缺口日的长周期口径静默少报；
+   * 不以 missingDates 为空作门槛（source_unavailable 日永不算 success，会导致永远无法恢复，与 runBootstrap 同款约束）。
+   * 校验不通过/校验查询自身失败 → 不升级、落 last_error（后者不丢弃已成功的重建成果）；
+   * complete 稳态重建不重跑校验也绝不降级；有失败日 → 不推进 last_success_at（与 reconcile/bootstrap 口径一致）。
    */
   private async runManualRebuild(fromDate: string, toDate: string): Promise<void> {
     const nowIso = () => this.deps.now().toISOString()
@@ -350,14 +353,26 @@ export class UsageRollupScheduler {
         patch.last_success_at = nowIso()
         const status = this.deps.repo.getState().bootstrap_status
         if (status !== 'complete') {
-          // §12.2：非 complete（含 blocked）时重建后重新影子校验，通过则恢复自动切换读日汇总
-          const validation = await this.deps.collector.validateAgainstLive(this.deps.live, this.deps.validationWindow)
-          patch.validation_detail = JSON.stringify(validation)
-          if (validation.ok) {
-            patch.bootstrap_status = 'complete'
-            patch.last_error = null
-          } else {
-            patch.last_error = '重建后影子校验未通过，仍禁止自动切换读日汇总'
+          // §12.2：非 complete（含 blocked）时重建后重新影子校验；校验查询自身失败按「无法判定」处理，
+          // 只落 last_error，不丢弃已成功的重建成果（data_through/last_success_at 照常推进）
+          let validation: { ok: boolean } | null = null
+          try {
+            validation = await this.deps.collector.validateAgainstLive(this.deps.live, this.deps.validationWindow)
+          } catch (ve) {
+            patch.last_error = `重建成功，但影子校验查询失败：${ve instanceof Error ? ve.message : String(ve)}`
+          }
+          if (validation) {
+            patch.validation_detail = JSON.stringify(validation)
+            // 覆盖度门控：全库台账仍有 failed 日（含区间外残留缺口）则不恢复自动切换
+            const hasFailedRuns = this.deps.repo.listRuns().some((run) => run.status === 'failed')
+            if (validation.ok && !hasFailedRuns) {
+              patch.bootstrap_status = 'complete'
+              patch.last_error = null
+            } else if (validation.ok) {
+              patch.last_error = '重建区间外仍有采集失败日，暂不恢复自动切换读日汇总'
+            } else {
+              patch.last_error = '重建后影子校验未通过，仍禁止自动切换读日汇总'
+            }
           }
         }
       }

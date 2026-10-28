@@ -345,7 +345,7 @@ describe('UsageRollupScheduler — triggerRebuild', () => {
     expect(st.current_job_type).toBeNull()
   })
 
-  test('§12.2：complete 稳态重建成功不重跑校验、不降级；有失败日则不推进 last_success_at', async () => {
+  test('§12.2：手工重建有失败日 → 不推进 last_success_at、不重跑校验、complete 不降级', async () => {
     const collector = stubCollector({
       collectRange: async (from: string, to: string, onProgress?: (d: number, t: number) => void) => {
         onProgress?.(1, 1)
@@ -361,6 +361,59 @@ describe('UsageRollupScheduler — triggerRebuild', () => {
     expect(collector.validateCalls).toEqual([]) // failed>0 不校验
     expect(st.last_error).toContain('1 日采集失败')
     expect(st.last_success_at).toBe('2026-10-27T02:10:00.000Z') // 未推进
+    expect(st.current_job_type).toBeNull()
+  })
+
+  test('§12.2：complete 稳态重建成功 → 不重跑校验、不降级、推进 last_success_at（守卫真求值）', async () => {
+    const collector = stubCollector() // collectRange failed:0、validateAgainstLive ok:true
+    const { repo, scheduler } = makeScheduler(collector)
+    repo.setState({ bootstrap_status: 'complete', last_success_at: '2026-10-27T02:10:00.000Z' }, '2026-10-28T00:00:00.000Z')
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27').accepted).toBe(true)
+    await scheduler.waitIdle()
+    expect(collector.validateCalls).toEqual([]) // 若删掉 status!=='complete' 守卫，此断言必红
+    const st = repo.getState()
+    expect(st.bootstrap_status).toBe('complete')
+    expect(st.last_success_at).not.toBe('2026-10-27T02:10:00.000Z') // 已推进
+    expect(st.last_error).toBeNull()
+  })
+
+  test('§12.2 覆盖度门控：重建区间外仍有 failed 台账日 → 不升级 complete；补重建该日后恢复', async () => {
+    const collector = stubCollector()
+    const { repo, scheduler } = makeScheduler(collector)
+    repo.setState({ bootstrap_status: 'blocked', last_error: '回填有 1 日采集失败' }, '2026-10-28T00:00:00.000Z')
+    repo.markRunFailed('2026-09-05', 'failed', 'prom down', '2026-10-28T00:00:00.000Z') // 区间外残留缺口
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27').accepted).toBe(true)
+    await scheduler.waitIdle()
+    let st = repo.getState()
+    expect(st.bootstrap_status).toBe('blocked') // 窄范围重建不得翻全局读闸门
+    expect(st.last_error).toContain('重建区间外仍有采集失败日')
+    // 管理员补重建缺口日（collectRange stub 写 success 台账覆盖 failed）→ 恢复 complete
+    collector.collectRange = async (from: string, to: string, onProgress?: (d: number, t: number) => void) => {
+      onProgress?.(1, 1)
+      for (const d of dateSeq(from, to)) repo.replaceDaily(d, [], '2026-10-28T00:00:00.000Z')
+      return { succeeded: 1, failed: 0, unavailable: 0 }
+    }
+    expect(scheduler.triggerRebuild('2026-09-05', '2026-09-05').accepted).toBe(true)
+    await scheduler.waitIdle()
+    st = repo.getState()
+    expect(st.bootstrap_status).toBe('complete')
+    expect(st.last_error).toBeNull()
+  })
+
+  test('§12.2：影子校验查询自身抛错 → 不升级、落「无法判定」错误，但不丢弃已成功的重建成果', async () => {
+    const collector = stubCollector({
+      validateAgainstLive: async () => {
+        throw new Error('prom unreachable')
+      },
+    })
+    const { repo, scheduler } = makeScheduler(collector)
+    repo.setState({ bootstrap_status: 'blocked', last_error: '旧错误' }, '2026-10-28T00:00:00.000Z')
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27').accepted).toBe(true)
+    await scheduler.waitIdle()
+    const st = repo.getState()
+    expect(st.bootstrap_status).toBe('blocked') // 无法判定 → 不升级
+    expect(st.last_error).toContain('影子校验查询失败')
+    expect(st.last_success_at).not.toBeNull() // 重建成果未被回滚
     expect(st.current_job_type).toBeNull()
   })
 })

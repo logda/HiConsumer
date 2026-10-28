@@ -863,21 +863,24 @@ describe('用量日汇总状态与手工重建（rollups）', () => {
     const url = 'http://x/api/admin/metrics/rollups/rebuild'
     const calls: { from: string; to: string }[] = []
     const real = deps.usageRollupScheduler.triggerRebuild.bind(deps.usageRollupScheduler)
-    deps.usageRollupScheduler.triggerRebuild = ((from: string, to: string) => {
-      calls.push({ from, to })
-      return { accepted: true }
-    }) as typeof real
-    const r = await rollupRebuild(authed(url, 'POST', tk, { from: '2026-10-01', to: '2026-10-20' }))
-    expect(r.status).toBe(202)
-    const body = await r.json()
-    expect(body.accepted).toBe(true)
-    expect(body.state).toHaveProperty('bootstrap_status')
-    expect(calls).toEqual([{ from: '2026-10-01', to: '2026-10-20' }])
+    try {
+      deps.usageRollupScheduler.triggerRebuild = ((from: string, to: string) => {
+        calls.push({ from, to })
+        return { accepted: true }
+      }) as typeof real
+      const r = await rollupRebuild(authed(url, 'POST', tk, { from: '2026-10-01', to: '2026-10-20' }))
+      expect(r.status).toBe(202)
+      const body = await r.json()
+      expect(body.accepted).toBe(true)
+      expect(body.state).toHaveProperty('bootstrap_status')
+      expect(calls).toEqual([{ from: '2026-10-01', to: '2026-10-20' }])
 
-    deps.usageRollupScheduler.triggerRebuild = (() => ({ accepted: false, reason: 'busy' })) as typeof real
-    const busy = await rollupRebuild(authed(url, 'POST', tk, { from: '2026-10-01', to: '2026-10-20' }))
-    expect(busy.status).toBe(409)
-    expect(await busy.json()).toMatchObject({ accepted: false, reason: 'busy' })
-    deps.usageRollupScheduler.triggerRebuild = real
+      deps.usageRollupScheduler.triggerRebuild = (() => ({ accepted: false, reason: 'busy' })) as typeof real
+      const busy = await rollupRebuild(authed(url, 'POST', tk, { from: '2026-10-01', to: '2026-10-20' }))
+      expect(busy.status).toBe(409)
+      expect(await busy.json()).toMatchObject({ accepted: false, reason: 'busy' })
+    } finally {
+      deps.usageRollupScheduler.triggerRebuild = real // 断言失败也不泄漏 stub 给后续用例
+    }
   })
 })
