@@ -385,6 +385,26 @@ describe('UsageRollupScheduler — fix round 回归', () => {
     expect(repo.getState().last_success_at).not.toBeNull()
   })
 
+  test('reconcile 成功后清除历史 last_error（与 bootstrap/manual 口径一致）', async () => {
+    const collector = stubCollector({ earliestRecoverableDate: async () => '2026-09-01' })
+    const { repo, scheduler } = makeScheduler(collector, { configuredBackfillDays: 7 })
+    // 先制造一次全失败 reconcile，写入 last_error
+    collector.collectDay = async () => {
+      throw new Error('prom down')
+    }
+    await scheduler.runReconcile()
+    expect(repo.getState().last_error).toContain('全部采集失败')
+    // 恢复后再次 reconcile 成功 → last_error 应被清空，last_success_at 推进
+    collector.collectDay = async (d: string) => {
+      collector.collectDayDates.push(d)
+      return 0
+    }
+    await scheduler.runReconcile()
+    const st = repo.getState()
+    expect(st.last_error).toBeNull()
+    expect(st.last_success_at).not.toBeNull()
+  })
+
   test('Issue#6：非法日期串 → accepted:false reason=invalid_date', () => {
     const { scheduler } = makeScheduler(stubCollector())
     expect(scheduler.triggerRebuild('2026-02-30', '2026-03-05')).toEqual({ accepted: false, reason: 'invalid_date' })

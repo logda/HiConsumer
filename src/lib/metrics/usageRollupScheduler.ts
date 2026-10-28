@@ -156,13 +156,18 @@ export class UsageRollupScheduler {
       }
 
       const nowIso = this.deps.now().toISOString()
-      // 只有确有成功日才推进 last_success_at；目标日全失败则落 last_error，避免掩盖上游故障
+      // 只有确有成功日才推进 last_success_at 并清除历史 last_error（与 bootstrap/manual 口径一致）；
+      // 目标日全失败则落 last_error，避免掩盖上游故障。
       const patch: Partial<RollupState> = {
         data_through: this.deps.repo.dataThrough(),
         available_from: this.deps.repo.availableFrom(),
       }
-      if (okDays > 0) patch.last_success_at = nowIso
-      else if (dates.size > 0) patch.last_error = `结算失败：${dates.size} 个目标日全部采集失败`
+      if (okDays > 0) {
+        patch.last_success_at = nowIso
+        patch.last_error = null
+      } else if (dates.size > 0) {
+        patch.last_error = `结算失败：${dates.size} 个目标日全部采集失败`
+      }
       this.deps.repo.setState(patch, nowIso)
       console.log(`[usage-rollup] reconcile done recomputeRecent=${recomputeRecent} targets=${dates.size} ok=${okDays}`)
     } catch (e) {
