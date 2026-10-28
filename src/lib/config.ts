@@ -11,6 +11,10 @@ export interface AppConfig {
   /** 用量查询进程内缓存 TTL（秒）；0 表示关闭缓存直通 Prometheus。 */
   metricsCacheTtlSec: number
   timezone: string
+  /** 日汇总首次回填范围：'auto'=回填上游当前全部可恢复历史；数字 N=只回填最近 N 个闭合日。 */
+  usageRollupBackfillDays: 'auto' | number
+  /** 上游指标保留期（天），用于计算可恢复边界；未设时 undefined，由 RetentionProbe 探测优先。 */
+  metricsSourceRetentionDays: number | undefined
   notifyWebhookUrl?: string
 }
 
@@ -49,6 +53,33 @@ function parseTtl(raw: string | undefined): number {
   return n
 }
 
+/**
+ * 解析并校验日汇总回填范围，缺省 'auto'。
+ * 'auto' 表示回填上游当前可恢复的全部历史；否则须为正整数 N（只回填最近 N 个闭合日）。
+ * 非法值 fail-fast，风格与 parseScanInterval/parseTtl 一致。
+ */
+function parseBackfillDays(raw: string | undefined): 'auto' | number {
+  if (raw === undefined || raw === '' || raw === 'auto') return 'auto'
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < 1) {
+    throw new Error(`USAGE_ROLLUP_BACKFILL_DAYS 必须是 auto 或正整数，收到: ${raw}`)
+  }
+  return n
+}
+
+/**
+ * 解析并校验上游指标保留期（天），缺省 undefined（未设时由 RetentionProbe 探测，探测失败回退到该配置值）。
+ * 设置时须为正整数，非法值 fail-fast。
+ */
+function parseRetentionDays(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw === '') return undefined
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < 1) {
+    throw new Error(`METRICS_SOURCE_RETENTION_DAYS 必须是正整数，收到: ${raw}`)
+  }
+  return n
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const cfg: AppConfig = {
     sqlitePath: env.SQLITE_PATH || './data/app.sqlite',
@@ -62,6 +93,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     expiryScanIntervalMin: parseScanInterval(env.EXPIRY_SCAN_INTERVAL_MIN),
     metricsCacheTtlSec: parseTtl(env.METRICS_CACHE_TTL_SEC),
     timezone: env.TIMEZONE || 'Asia/Shanghai',
+    usageRollupBackfillDays: parseBackfillDays(env.USAGE_ROLLUP_BACKFILL_DAYS),
+    metricsSourceRetentionDays: parseRetentionDays(env.METRICS_SOURCE_RETENTION_DAYS),
   }
   if (env.NOTIFY_WEBHOOK_URL) cfg.notifyWebhookUrl = env.NOTIFY_WEBHOOK_URL
   return cfg

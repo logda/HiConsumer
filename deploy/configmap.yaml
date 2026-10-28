@@ -18,5 +18,9 @@ data:
   EXPIRY_SCAN_INTERVAL_MIN: "5"
   # 有效期日期换算时区
   TIMEZONE: "Asia/Shanghai"
+  # 用量日汇总首次回填范围：auto=回填上游全部可恢复历史；数字 N=只回填最近 N 个闭合日
+  USAGE_ROLLUP_BACKFILL_DAYS: "auto"
+  # 上游 Prometheus/Higress 指标保留期（天），用于计算可恢复边界；生产 Higress 当前留存约 45 天
+  METRICS_SOURCE_RETENTION_DAYS: "45"
   # 可选：审批/到期通知 webhook（留空则不通知）
   # NOTIFY_WEBHOOK_URL: ""

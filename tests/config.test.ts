@@ -50,4 +50,29 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ ...base, METRICS_CACHE_TTL_SEC: '5.5' } as any)).toThrow() // 非整数非法
     expect(() => loadConfig({ ...base, METRICS_CACHE_TTL_SEC: 'abc' } as any)).toThrow()
   })
+
+  test('USAGE_ROLLUP_BACKFILL_DAYS 默认 auto', () => {
+    expect(loadConfig(base as any).usageRollupBackfillDays).toBe('auto')
+  })
+
+  test('USAGE_ROLLUP_BACKFILL_DAYS 接受正整数与 auto', () => {
+    expect(loadConfig({ ...base, USAGE_ROLLUP_BACKFILL_DAYS: '30' } as any).usageRollupBackfillDays).toBe(30)
+    expect(loadConfig({ ...base, USAGE_ROLLUP_BACKFILL_DAYS: 'auto' } as any).usageRollupBackfillDays).toBe('auto')
+    expect(loadConfig({ ...base, USAGE_ROLLUP_BACKFILL_DAYS: '' } as any).usageRollupBackfillDays).toBe('auto')
+  })
+
+  test('非法回填天数 fail-fast', () => {
+    expect(() => loadConfig({ ...base, USAGE_ROLLUP_BACKFILL_DAYS: '0' } as any)).toThrow(/USAGE_ROLLUP_BACKFILL_DAYS/)
+    expect(() => loadConfig({ ...base, USAGE_ROLLUP_BACKFILL_DAYS: '-5' } as any)).toThrow(/USAGE_ROLLUP_BACKFILL_DAYS/)
+    expect(() => loadConfig({ ...base, USAGE_ROLLUP_BACKFILL_DAYS: '1.5' } as any)).toThrow(/USAGE_ROLLUP_BACKFILL_DAYS/)
+    expect(() => loadConfig({ ...base, USAGE_ROLLUP_BACKFILL_DAYS: 'x' } as any)).toThrow(/USAGE_ROLLUP_BACKFILL_DAYS/)
+  })
+
+  test('METRICS_SOURCE_RETENTION_DAYS 未设=undefined, 接受正整数, 非法抛错', () => {
+    expect(loadConfig(base as any).metricsSourceRetentionDays).toBeUndefined()
+    expect(loadConfig({ ...base, METRICS_SOURCE_RETENTION_DAYS: '45' } as any).metricsSourceRetentionDays).toBe(45)
+    expect(() => loadConfig({ ...base, METRICS_SOURCE_RETENTION_DAYS: '0' } as any)).toThrow(/METRICS_SOURCE_RETENTION_DAYS/)
+    expect(() => loadConfig({ ...base, METRICS_SOURCE_RETENTION_DAYS: '5.5' } as any)).toThrow(/METRICS_SOURCE_RETENTION_DAYS/)
+    expect(() => loadConfig({ ...base, METRICS_SOURCE_RETENTION_DAYS: 'abc' } as any)).toThrow(/METRICS_SOURCE_RETENTION_DAYS/)
+  })
 })
