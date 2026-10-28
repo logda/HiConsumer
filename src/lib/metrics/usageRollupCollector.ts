@@ -8,6 +8,7 @@
 import type { PromData } from './prometheusClient'
 import { M_INPUT, M_OUTPUT, M_COUNT, M_SERVICE, M_FIRST, type PromPort } from './metricsService'
 import type { DailyUsageFact, DailyUsageRepo } from '../db/dailyUsage.repo'
+import { DAY_MS, zonedMidnightIso, zonedDateOf, addDays, dateSeq } from './usageDates'
 
 /** 上游保留期探测器：返回可恢复天数；不可探测（版本不支持/失败）→ null。 */
 export interface RetentionProbe {
@@ -73,7 +74,6 @@ type NumericFields = Pick<
 /** 未知/空白 label 归一桶，与 metricsService.vectorPairs 保持一致口径。 */
 const UNKNOWN = '未知'
 
-const DAY_MS = 86_400_000
 const BLOCK_DAYS = 31
 
 /** 生成单日按 (ai_consumer, ai_model) 分组的 increase[1d] 表达式。 */
@@ -84,67 +84,6 @@ export function buildRollupExpr(metric: string): string {
 function toNum(v: unknown): number {
   const n = Number(v)
   return Number.isFinite(n) ? n : 0
-}
-
-// ---- tz 日期换算（集中在此，避免散落时区算术）----
-
-function tzParts(date: Date, tz: string): Record<string, string> {
-  const dtf = new Intl.DateTimeFormat('en-US', {
-    timeZone: tz,
-    hour12: false,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  })
-  const p: Record<string, string> = {}
-  for (const { type, value } of dtf.formatToParts(date)) p[type] = value
-  return p
-}
-
-/** 某 UTC 时刻在 tz 的偏移(ms) = 当地墙钟(当作UTC) - 真实UTC。 */
-function tzOffsetMs(utcMs: number, tz: string): number {
-  const p = tzParts(new Date(utcMs), tz)
-  const asUTC = Date.UTC(
-    Number(p.year),
-    Number(p.month) - 1,
-    Number(p.day),
-    Number(p.hour) % 24,
-    Number(p.minute),
-    Number(p.second),
-  )
-  return asUTC - utcMs
-}
-
-/** tz 下某自然日 'YYYY-MM-DD' 的零点对应的 UTC ISO 时刻。两次迭代以跨 DST 收敛。 */
-function zonedMidnightIso(dateStr: string, tz: string): string {
-  const guess = Date.parse(`${dateStr}T00:00:00Z`)
-  let utc = guess - tzOffsetMs(guess, tz)
-  utc = guess - tzOffsetMs(utc, tz)
-  return new Date(utc).toISOString()
-}
-
-/** 某 UTC 时刻/ISO 在 tz 下的自然日 'YYYY-MM-DD'。 */
-function zonedDateOf(instant: Date | number | string, tz: string): string {
-  const d = instant instanceof Date ? instant : new Date(instant)
-  const p = tzParts(d, tz)
-  return `${p.year}-${p.month}-${p.day}`
-}
-
-/** 纯历法日加减（把 'YYYY-MM-DD' 当 UTC 处理，避免本地时区/DST 干扰）。 */
-function addDays(dateStr: string, days: number): string {
-  return new Date(Date.parse(`${dateStr}T00:00:00Z`) + days * DAY_MS).toISOString().slice(0, 10)
-}
-
-/** [from,to] 闭区间的自然日序列，升序。 */
-function dateSeq(fromDate: string, toDate: string): string[] {
-  const out: string[] = []
-  for (let ms = Date.parse(`${fromDate}T00:00:00Z`); ms <= Date.parse(`${toDate}T00:00:00Z`); ms += DAY_MS) {
-    out.push(new Date(ms).toISOString().slice(0, 10))
-  }
-  return out
 }
 
 /** (consumer,model) 复合键，用 NUL 分隔避免 label 值拼接歧义。 */

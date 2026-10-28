@@ -1,0 +1,326 @@
+import { describe, test, expect, beforeEach, vi } from 'vitest'
+
+// 与 instrumentation.test.ts 同款：hoist scheduleMock 后 mock node-cron
+const { scheduleMock } = vi.hoisted(() => ({
+  scheduleMock: vi.fn((..._args: unknown[]) => ({ stop: vi.fn() })),
+}))
+vi.mock('node-cron', () => ({ default: { schedule: scheduleMock } }))
+
+import { openDb, type DB } from '../src/lib/db'
+import { DailyUsageRepo } from '../src/lib/db/dailyUsage.repo'
+import {
+  UsageRollupScheduler,
+  ROLLUP_SETTLE_CRON,
+  ROLLUP_RETRY_CRON,
+  type SchedulerDeps,
+} from '../src/lib/metrics/usageRollupScheduler'
+import { UsageRollupCollector, type LiveSummaryPort, type RetentionProbe } from '../src/lib/metrics/usageRollupCollector'
+import { dateSeq } from '../src/lib/metrics/usageDates'
+
+const TZ = 'Asia/Shanghai'
+const FIXED_NOW = () => new Date('2026-10-28T05:00:00Z') // tz 下 today=2026-10-28, yesterday=2026-10-27
+
+/** 记录调用的 collector stub；默认 auto 回填、retention 45、校验通过。 */
+function stubCollector(over: Partial<Record<string, unknown>> = {}) {
+  const collectDayDates: string[] = []
+  const collectRangeCalls: { from: string; to: string }[] = []
+  const validateCalls: { window: string }[] = []
+  const stub = {
+    collectDayDates,
+    collectRangeCalls,
+    validateCalls,
+    resolveRetention: async () => ({ days: 45, mode: 'configured' as const }),
+    earliestRecoverableDate: async () => '2026-09-13',
+    collectDay: async (d: string) => {
+      collectDayDates.push(d)
+      return 0
+    },
+    collectRange: async (from: string, to: string, onProgress?: (done: number, total: number) => void) => {
+      collectRangeCalls.push({ from, to })
+      onProgress?.(1, 1)
+      return { succeeded: 1, failed: 0, unavailable: 0 }
+    },
+    validateAgainstLive: async (_live: unknown, window: string) => {
+      validateCalls.push({ window })
+      return { ok: true, window, deltas: [] }
+    },
+    ...over,
+  }
+  return stub
+}
+
+const liveStub: LiveSummaryPort = {
+  globalSummary: async () => ({ inputToken: 0, outputToken: 0, requests: 0, avgServiceMs: null, avgFirstTokenMs: null }),
+}
+
+function makeScheduler(collector: unknown, over: Partial<SchedulerDeps> = {}) {
+  const db: DB = openDb(':memory:')
+  const repo = new DailyUsageRepo(db)
+  const scheduler = new UsageRollupScheduler({
+    collector: collector as UsageRollupCollector,
+    repo,
+    tz: TZ,
+    now: FIXED_NOW,
+    configuredBackfillDays: 'auto',
+    live: liveStub,
+    validationWindow: 'month',
+    ...over,
+  })
+  return { db, repo, scheduler }
+}
+
+/** 写入 success 台账（空事实），使 missingDates 跳过这些日期。 */
+function seedSuccess(repo: DailyUsageRepo, dates: string[]) {
+  for (const d of dates) repo.replaceDaily(d, [], '2026-10-28T00:00:00.000Z')
+}
+
+beforeEach(() => {
+  scheduleMock.mockClear()
+})
+
+describe('UsageRollupScheduler — 调度注册', () => {
+  test('start() 注册结算与重试两个 cron，均带 timezone', () => {
+    const { scheduler } = makeScheduler(stubCollector())
+    scheduler.start()
+    expect(scheduleMock).toHaveBeenCalledTimes(2)
+    expect(scheduleMock.mock.calls[0][0]).toBe(ROLLUP_SETTLE_CRON)
+    expect(scheduleMock.mock.calls[1][0]).toBe(ROLLUP_RETRY_CRON)
+    expect(scheduleMock.mock.calls[0][2]).toEqual({ timezone: TZ })
+    expect(scheduleMock.mock.calls[1][2]).toEqual({ timezone: TZ })
+    scheduler.stop()
+  })
+
+  test('重复 start() 先停旧任务再注册（不泄漏 cron）', () => {
+    const { scheduler } = makeScheduler(stubCollector())
+    scheduler.start()
+    const firstTasks = scheduleMock.mock.results.map((r) => r.value)
+    scheduler.start()
+    expect(scheduleMock).toHaveBeenCalledTimes(4)
+    // 首次注册的两个任务应被 stop
+    for (const t of firstTasks) expect(t.stop).toHaveBeenCalled()
+    scheduler.stop()
+  })
+})
+
+describe('UsageRollupScheduler — runReconcile', () => {
+  test('重算最近 7 个闭合日（含昨日），受回填目标下界约束', async () => {
+    const collector = stubCollector({ earliestRecoverableDate: async () => '2026-09-01' })
+    const { scheduler } = makeScheduler(collector, { configuredBackfillDays: 7 })
+    await scheduler.runReconcile()
+    // backfill=7 → start=max(09-01, 昨日-6=10-21)=10-21；最近7闭合日=[10-21..10-27]
+    expect(collector.collectDayDates.sort()).toEqual([
+      '2026-10-21',
+      '2026-10-22',
+      '2026-10-23',
+      '2026-10-24',
+      '2026-10-25',
+      '2026-10-26',
+      '2026-10-27',
+    ])
+    expect(collector.collectDayDates).toContain('2026-10-27') // 昨日
+  })
+
+  test('补齐目标范围内 missingDates（已成功日不重复采集）', async () => {
+    const collector = stubCollector({ earliestRecoverableDate: async () => '2026-10-20' })
+    const { repo, scheduler } = makeScheduler(collector)
+    // start=10-20；预置 10-20..10-24 success，缺口应只剩 10-25..10-27（也在最近7内）
+    seedSuccess(repo, dateSeq('2026-10-20', '2026-10-24'))
+    await scheduler.runReconcile()
+    expect(collector.collectDayDates).toContain('2026-10-25')
+    expect(collector.collectDayDates).not.toContain('2026-10-20') // 已成功且不在最近7日窗口
+  })
+
+  test('Review Focus #3：retention 扩大后第二次 reconcile 采集新增的更早缺口', async () => {
+    const collector = stubCollector({
+      earliestRecoverableDate: vi
+        .fn<() => Promise<string>>()
+        .mockResolvedValueOnce('2026-10-25') // 首次：近 3 天
+        .mockResolvedValueOnce('2026-09-13'), // 二次：retention 扩大到近 45 天
+    })
+    const { scheduler } = makeScheduler(collector)
+    await scheduler.runReconcile()
+    const firstRun = [...collector.collectDayDates]
+    expect(firstRun.sort()[0]).toBe('2026-10-25')
+    expect(firstRun).not.toContain('2026-09-13')
+
+    collector.collectDayDates.length = 0
+    await scheduler.runReconcile()
+    // 第二次应触达更早的可恢复日
+    expect(collector.collectDayDates).toContain('2026-09-13')
+    expect(collector.collectDayDates).toContain('2026-10-20')
+  })
+})
+
+describe('UsageRollupScheduler — runBootstrap', () => {
+  test('首次回填：对 [start,昨日] 连续区间发起 collectRange，校验通过 → complete', async () => {
+    const collector = stubCollector({ earliestRecoverableDate: async () => '2026-10-25' })
+    const { repo, scheduler } = makeScheduler(collector)
+    await scheduler.runBootstrap()
+    // start=earliest=10-25（auto），昨日=10-27 → 单段 [10-25,10-27]
+    expect(collector.collectRangeCalls).toEqual([{ from: '2026-10-25', to: '2026-10-27' }])
+    const st = repo.getState()
+    expect(st.bootstrap_status).toBe('complete')
+    expect(st.current_job_type).toBeNull()
+    expect(st.source_retention_mode).toBe('configured')
+    expect(st.actual_backfill_days).toBe(3)
+    expect(collector.validateCalls).toEqual([{ window: 'month' }])
+  })
+
+  test('Review Focus #2：重启后只对缺口区间续跑，不重复已成功日期', async () => {
+    const collector = stubCollector({ earliestRecoverableDate: async () => '2026-10-20' })
+    const { repo, scheduler } = makeScheduler(collector)
+    // 目标区间 [10-20,10-27]；预置 10-22..10-24 success → 缺口为 [10-20,10-21] 与 [10-25,10-27]
+    seedSuccess(repo, dateSeq('2026-10-22', '2026-10-24'))
+    await scheduler.runBootstrap()
+    expect(collector.collectRangeCalls).toEqual([
+      { from: '2026-10-20', to: '2026-10-21' },
+      { from: '2026-10-25', to: '2026-10-27' },
+    ])
+    // 已成功日不出现在任何 collectRange 段内
+    for (const call of collector.collectRangeCalls) {
+      expect(dateSeq(call.from, call.to)).not.toContain('2026-10-23')
+    }
+    expect(repo.getState().bootstrap_status).toBe('complete')
+  })
+
+  test('校验失败 → blocked 且写 validation_detail', async () => {
+    const collector = stubCollector({
+      earliestRecoverableDate: async () => '2026-10-26',
+      validateAgainstLive: async (_live: unknown, window: string) => ({
+        ok: false,
+        window,
+        deltas: [{ metric: 'input', rollup: 100, live: 200, absDiff: 100, relDiff: 0.5, pass: false }],
+      }),
+    })
+    const { repo, scheduler } = makeScheduler(collector)
+    await scheduler.runBootstrap()
+    const st = repo.getState()
+    expect(st.bootstrap_status).toBe('blocked')
+    expect(st.validation_detail).toBeTruthy()
+    expect(JSON.parse(st.validation_detail!).ok).toBe(false)
+    expect(st.current_job_type).toBeNull()
+  })
+
+  test('complete 后写入 data_through/available_from（来自台账）', async () => {
+    const collector = stubCollector({ earliestRecoverableDate: async () => '2026-10-25' })
+    const { repo, scheduler } = makeScheduler(collector)
+    // 预置整段 success，使 bootstrap 无需采集即可读到台账边界
+    seedSuccess(repo, dateSeq('2026-10-25', '2026-10-27'))
+    await scheduler.runBootstrap()
+    expect(collector.collectRangeCalls).toEqual([]) // 无缺口
+    const st = repo.getState()
+    expect(st.bootstrap_status).toBe('complete')
+    expect(st.data_through).toBe('2026-10-27')
+    expect(st.available_from).toBe('2026-10-25')
+  })
+})
+
+describe('UsageRollupScheduler — triggerRebuild', () => {
+  test('超过 366 天 → accepted:false', () => {
+    const { scheduler } = makeScheduler(stubCollector())
+    const res = scheduler.triggerRebuild('2024-01-01', '2026-10-27')
+    expect(res.accepted).toBe(false)
+  })
+
+  test('结束日期晚于昨日 → accepted:false', () => {
+    const { scheduler } = makeScheduler(stubCollector())
+    const res = scheduler.triggerRebuild('2026-10-20', '2026-10-28') // 今日，未闭合
+    expect(res.accepted).toBe(false)
+  })
+
+  test('from>to → accepted:false', () => {
+    const { scheduler } = makeScheduler(stubCollector())
+    expect(scheduler.triggerRebuild('2026-10-27', '2026-10-20').accepted).toBe(false)
+  })
+
+  test('合法范围 → accepted:true，后台 collectRange 委托该范围', async () => {
+    const collector = stubCollector()
+    const { scheduler } = makeScheduler(collector)
+    const res = scheduler.triggerRebuild('2026-10-20', '2026-10-27')
+    expect(res).toEqual({ accepted: true })
+    await scheduler.waitIdle()
+    expect(collector.collectRangeCalls).toEqual([{ from: '2026-10-20', to: '2026-10-27' }])
+  })
+
+  test('inFlight 锁：reconcile 执行中 triggerRebuild → accepted:false reason=busy', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    const collector = stubCollector({
+      earliestRecoverableDate: async () => {
+        await gate
+        return '2026-10-25'
+      },
+    })
+    const { scheduler } = makeScheduler(collector)
+    const running = scheduler.runReconcile() // 同步置 inFlight，随后挂起于 earliestRecoverableDate
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27')).toEqual({ accepted: false, reason: 'busy' })
+    release()
+    await running
+  })
+
+  test('Review Focus #4：超 retention 重建不删已有事实，超范围日记 source_unavailable', async () => {
+    // 用真实 collector + 空数据 fakeProm，端到端验证「不删事实 + source_unavailable」
+    const prom = {
+      query: async () => ({ resultType: 'vector', result: [] }),
+      queryRange: async () => ({ resultType: 'matrix', result: [] }),
+    }
+    const probe: RetentionProbe = { probe: async () => 2 } // earliest = today-2 = 2026-10-26
+    const db = openDb(':memory:')
+    const repo = new DailyUsageRepo(db)
+    // 预置一条早于可恢复边界的成功事实（10-20）
+    repo.replaceDaily(
+      '2026-10-20',
+      [
+        {
+          usage_date: '2026-10-20',
+          consumer_name: 'c1',
+          model: 'm1',
+          input_tokens: 777,
+          output_tokens: 0,
+          request_count: 0,
+          service_duration_ms: 0,
+          first_token_duration_ms: 0,
+        },
+      ],
+      '2026-10-21T00:00:00.000Z',
+    )
+    const collector = new UsageRollupCollector({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      prom: prom as any,
+      repo,
+      probe,
+      tz: TZ,
+      configuredBackfillDays: 'auto',
+      configuredRetentionDays: 2,
+      now: FIXED_NOW,
+    })
+    const scheduler = new UsageRollupScheduler({
+      collector,
+      repo,
+      tz: TZ,
+      now: FIXED_NOW,
+      configuredBackfillDays: 'auto',
+      live: liveStub,
+      validationWindow: 'month',
+    })
+    const res = scheduler.triggerRebuild('2026-10-20', '2026-10-27')
+    expect(res.accepted).toBe(true)
+    await scheduler.waitIdle()
+    // 已有事实未被删除
+    expect(repo.sumWindow('2026-10-20', '2026-10-20').input).toBe(777)
+    // 超范围日（10-20 < earliest 10-26）记 source_unavailable
+    expect(repo.getRun('2026-10-20')!.status).toBe('source_unavailable')
+    // 范围内日正常采集（空数据零数据日 success）
+    expect(repo.getRun('2026-10-27')!.status).toBe('success')
+  })
+})
+
+describe('UsageRollupScheduler — status', () => {
+  test('status() 返回单行状态', () => {
+    const { scheduler } = makeScheduler(stubCollector())
+    expect(scheduler.status().id).toBe(1)
+    expect(scheduler.status().bootstrap_status).toBe('pending')
+  })
+})
