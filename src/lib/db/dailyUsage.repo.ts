@@ -52,6 +52,15 @@ export interface RollupState {
   updated_at: string
 }
 
+/** 窗口累计量：时延存累计值（serviceMs/firstMs），均值由查询侧除以 requests 重算，避免「均值再平均」失真。 */
+export interface UsageTotals {
+  input: number
+  output: number
+  requests: number
+  serviceMs: number
+  firstMs: number
+}
+
 /** setState 允许更新的列白名单（id 与 updated_at 由方法自身处理，不接受外部传入）。 */
 const STATE_COLUMNS = [
   'bootstrap_status',
@@ -215,5 +224,100 @@ export class DailyUsageRepo {
     this.db
       .prepare(`UPDATE usage_rollup_state SET ${sets.join(', ')} WHERE id=?`)
       .run(...params)
+  }
+
+  // ---- 只读聚合查询（看板读取链路，全部闭区间 [from,to]，SQL 仅在本文件）----
+
+  /** 窗口累计量；可按 consumer_name 过滤。空窗口返回全 0。 */
+  sumWindow(fromDate: string, toDate: string, consumerName?: string): UsageTotals {
+    const where = consumerName
+      ? `WHERE usage_date BETWEEN ? AND ? AND consumer_name=?`
+      : `WHERE usage_date BETWEEN ? AND ?`
+    const params = consumerName ? [fromDate, toDate, consumerName] : [fromDate, toDate]
+    const r = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(input_tokens),0) AS input,
+                COALESCE(SUM(output_tokens),0) AS output,
+                COALESCE(SUM(request_count),0) AS requests,
+                COALESCE(SUM(service_duration_ms),0) AS serviceMs,
+                COALESCE(SUM(first_token_duration_ms),0) AS firstMs
+         FROM daily_usage_rollups ${where}`,
+      )
+      .get(...params) as UsageTotals
+    return r
+  }
+
+  /** 按模型聚合 input/output/requests；requests 降序、model 升序稳定排序。 */
+  byModel(
+    fromDate: string,
+    toDate: string,
+    consumerName?: string,
+  ): { model: string; input: number; output: number; requests: number }[] {
+    const where = consumerName
+      ? `WHERE usage_date BETWEEN ? AND ? AND consumer_name=?`
+      : `WHERE usage_date BETWEEN ? AND ?`
+    const params = consumerName ? [fromDate, toDate, consumerName] : [fromDate, toDate]
+    return this.db
+      .prepare(
+        `SELECT model, SUM(input_tokens) AS input, SUM(output_tokens) AS output, SUM(request_count) AS requests
+         FROM daily_usage_rollups ${where}
+         GROUP BY model ORDER BY requests DESC, model ASC`,
+      )
+      .all(...params) as { model: string; input: number; output: number; requests: number }[]
+  }
+
+  /** 按 consumer 聚合单一指标：token=input+output，requests=request_count；总量降序、consumer 升序。 */
+  byConsumer(
+    fromDate: string,
+    toDate: string,
+    metric: 'token' | 'requests',
+  ): { consumer_name: string; total: number }[] {
+    const expr = metric === 'token' ? `SUM(input_tokens + output_tokens)` : `SUM(request_count)`
+    return this.db
+      .prepare(
+        `SELECT consumer_name, ${expr} AS total
+         FROM daily_usage_rollups WHERE usage_date BETWEEN ? AND ?
+         GROUP BY consumer_name ORDER BY total DESC, consumer_name ASC`,
+      )
+      .all(fromDate, toDate) as { consumer_name: string; total: number }[]
+  }
+
+  /** 按日升序序列；仅返回有事实的日期（补零由 service 层负责）。 */
+  daySeries(
+    fromDate: string,
+    toDate: string,
+    consumerName?: string,
+  ): { usage_date: string; input: number; output: number; requests: number }[] {
+    const where = consumerName
+      ? `WHERE usage_date BETWEEN ? AND ? AND consumer_name=?`
+      : `WHERE usage_date BETWEEN ? AND ?`
+    const params = consumerName ? [fromDate, toDate, consumerName] : [fromDate, toDate]
+    return this.db
+      .prepare(
+        `SELECT usage_date, SUM(input_tokens) AS input, SUM(output_tokens) AS output, SUM(request_count) AS requests
+         FROM daily_usage_rollups ${where}
+         GROUP BY usage_date ORDER BY usage_date ASC`,
+      )
+      .all(...params) as { usage_date: string; input: number; output: number; requests: number }[]
+  }
+
+  /** 按自然月序列；usage_date 归一为当月 '-01'，升序。 */
+  monthSeries(
+    fromDate: string,
+    toDate: string,
+    consumerName?: string,
+  ): { usage_date: string; input: number; output: number; requests: number }[] {
+    const where = consumerName
+      ? `WHERE usage_date BETWEEN ? AND ? AND consumer_name=?`
+      : `WHERE usage_date BETWEEN ? AND ?`
+    const params = consumerName ? [fromDate, toDate, consumerName] : [fromDate, toDate]
+    return this.db
+      .prepare(
+        `SELECT substr(usage_date,1,7)||'-01' AS usage_date,
+                SUM(input_tokens) AS input, SUM(output_tokens) AS output, SUM(request_count) AS requests
+         FROM daily_usage_rollups ${where}
+         GROUP BY substr(usage_date,1,7) ORDER BY usage_date ASC`,
+      )
+      .all(...params) as { usage_date: string; input: number; output: number; requests: number }[]
   }
 }
