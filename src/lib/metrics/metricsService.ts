@@ -235,14 +235,18 @@ export class MetricsService {
     return summarize(inputToken, outputToken, requests, service, first)
   }
 
-  /** 整体看板：全体消费者用量概要（无 ai_consumer 过滤），均值口径与单消费者一致。 */
-  async globalSummary(window: string): Promise<UsageSummary> {
+  /**
+   * 整体看板：全体消费者用量概要（无 ai_consumer 过滤），均值口径与单消费者一致。
+   * atIso 可选：指定即时查询的求值时刻（ISO），用于影子校验把 live 区间对齐到已闭合自然日；
+   * 省略则在 Prometheus 端按 now 求值。
+   */
+  async globalSummary(window: string, atIso?: string): Promise<UsageSummary> {
     const [inputToken, outputToken, requests, service, first] = await Promise.all([
-      this.scalarGlobal(M_INPUT, window),
-      this.scalarGlobal(M_OUTPUT, window),
-      this.scalarGlobal(M_COUNT, window),
-      this.scalarGlobal(M_SERVICE, window),
-      this.scalarGlobal(M_FIRST, window),
+      this.scalarGlobal(M_INPUT, window, atIso),
+      this.scalarGlobal(M_OUTPUT, window, atIso),
+      this.scalarGlobal(M_COUNT, window, atIso),
+      this.scalarGlobal(M_SERVICE, window, atIso),
+      this.scalarGlobal(M_FIRST, window, atIso),
     ])
     return summarize(inputToken, outputToken, requests, service, first)
   }
@@ -342,9 +346,9 @@ export class MetricsService {
     return firstScalar(await this.deps.prom.query(buildConsumerExpr(metric, name, window)))
   }
 
-  /** 全体消费者标量聚合（整体看板用，不按 ai_consumer 过滤）。 */
-  private async scalarGlobal(metric: string, window: string): Promise<number> {
-    return firstScalar(await this.deps.prom.query(buildGlobalExpr(metric, window)))
+  /** 全体消费者标量聚合（整体看板用，不按 ai_consumer 过滤）；atIso 转发为即时查询求值时刻。 */
+  private async scalarGlobal(metric: string, window: string, atIso?: string): Promise<number> {
+    return firstScalar(await this.deps.prom.query(buildGlobalExpr(metric, window), atIso))
   }
 
   /** 查 input/output 两次全体消费者聚合，应用层按 ai_consumer 合并为总量。 */

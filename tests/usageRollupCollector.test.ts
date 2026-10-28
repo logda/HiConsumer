@@ -234,6 +234,7 @@ describe('UsageRollupCollector', () => {
 })
 
 // 影子校验：now=2026-10-28(tz)，window='day' → 最近闭合日区间=[2026-10-27,2026-10-27]。
+// live 端口须收到与闭合日区间对齐的求值时刻 atIso（今日 tz 零点），否则 live 覆盖到今日部分数据、系统性超差。
 function liveOf(v: {
   inputToken: number
   outputToken: number
@@ -241,7 +242,14 @@ function liveOf(v: {
   avgServiceMs: number | null
   avgFirstTokenMs: number | null
 }) {
-  return { globalSummary: async (_w: string) => v }
+  const seen: { window: string; atIso?: string }[] = []
+  return {
+    seen,
+    globalSummary: async (w: string, atIso?: string) => {
+      seen.push({ window: w, atIso })
+      return v
+    },
+  }
 }
 
 describe('UsageRollupCollector — 影子校验', () => {
@@ -308,19 +316,43 @@ describe('UsageRollupCollector — 影子校验', () => {
     expect(res.ok).toBe(true)
   })
 
-  test('绝对差 5 且相对差 3% → 该项 pass=false，ok=false', async () => {
+  test('绝对差 3 且相对差约 2.9%（均超容差）→ 该项 pass=false，ok=false', async () => {
     const prom = fakeProm({})
     const { repo, collector } = makeCollector(prom)
     seedDay(repo, { input: 100, output: 50, requests: 100, service: 0, first: 0 })
     const res = await collector.validateAgainstLive(
-      liveOf({ inputToken: 100, outputToken: 50, requests: 105, avgServiceMs: 0, avgFirstTokenMs: 0 }),
+      liveOf({ inputToken: 100, outputToken: 50, requests: 103, avgServiceMs: 0, avgFirstTokenMs: 0 }),
       'day',
     )
     const req = res.deltas.find((d) => d.metric === 'requests')!
-    expect(req.absDiff).toBeCloseTo(5)
-    expect(req.relDiff).toBeCloseTo(5 / 105) // 约 4.76% >1%
+    expect(req.absDiff).toBeCloseTo(3) // 绝对差 >1
+    expect(req.relDiff).toBeCloseTo(3 / 103) // 约 2.91% >1%
     expect(req.pass).toBe(false)
     expect(res.ok).toBe(false)
+  })
+
+  test('live 求值时刻对齐今日 tz 零点（2026-10-28 → 2026-10-27T16:00:00.000Z），区间与闭合日一致', async () => {
+    const prom = fakeProm({})
+    const { repo, collector } = makeCollector(prom)
+    seedDay(repo, { input: 100, output: 50, requests: 10, service: 2000, first: 500 })
+    const live = liveOf({ inputToken: 100, outputToken: 50, requests: 10, avgServiceMs: 200, avgFirstTokenMs: 50 })
+    await collector.validateAgainstLive(live, 'day')
+    expect(live.seen.length).toBe(1)
+    expect(live.seen[0].window).toBe('day')
+    // 今日(tz)=2026-10-28 的零点对应 UTC 时刻（Asia/Shanghai=UTC+8 → 2026-10-27T16:00:00.000Z）
+    expect(live.seen[0].atIso).toBe('2026-10-27T16:00:00.000Z')
+  })
+
+  test('windowDays 拒绝无法识别/非法窗口 → 抛错', async () => {
+    const prom = fakeProm({})
+    const { repo, collector } = makeCollector(prom)
+    seedDay(repo, { input: 0, output: 0, requests: 0, service: 0, first: 0 })
+    const live = liveOf({ inputToken: 0, outputToken: 0, requests: 0, avgServiceMs: null, avgFirstTokenMs: null })
+    await expect(collector.validateAgainstLive(live, 'bogus')).rejects.toThrow(/unsupported validation window/)
+    // 原型链键（如 'constructor'）不得被当作窗口词命中
+    await expect(collector.validateAgainstLive(live, 'constructor')).rejects.toThrow(/unsupported validation window/)
+    // 0d 非法
+    await expect(collector.validateAgainstLive(live, '0d')).rejects.toThrow(/unsupported validation window/)
   })
 
   test('请求数为 0 时均值两侧均 null → 视为一致 pass=true', async () => {

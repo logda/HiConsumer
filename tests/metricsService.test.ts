@@ -292,6 +292,22 @@ describe('MetricsService 全局聚合（整体看板）', () => {
     expect(s.avgFirstTokenMs).toBeNull()
   })
 
+  test('globalSummary 传入 atIso 时转发为 prom.query 的求值时刻（影子校验区间对齐）', async () => {
+    const times: (string | undefined)[] = []
+    const prom = {
+      query: async (_promql: string, time?: string) => {
+        times.push(time)
+        return { resultType: 'vector', result: [] }
+      },
+      queryRange: async () => ({ resultType: 'matrix', result: [] }),
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const svc = new MetricsService({ prom: prom as any, consumers: {} as any, systems: {} as any })
+    await svc.globalSummary('day', '2026-10-27T16:00:00.000Z')
+    expect(times.length).toBe(5)
+    expect(times.every((t) => t === '2026-10-27T16:00:00.000Z')).toBe(true)
+  })
+
   test('globalByModel 按 ai_model 聚合全体（无 ai_consumer 过滤）', async () => {
     const prom = fakeProm({
       [M_INPUT]: fx('prom-by-model.json').data,

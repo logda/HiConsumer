@@ -43,9 +43,11 @@ export interface ValidationResult {
   deltas: ValidationMetricDelta[]
 }
 
-/** 影子校验的 live 对比端口（MetricsService 结构化满足）。 */
+/** 影子校验的 live 对比端口（MetricsService 结构化满足）。
+ * atIso 为即时查询求值时刻；校验时传入今日 tz 零点，使 live 区间 (atIso-window, atIso]
+ * 与 rollup 的闭合日区间 [today-days, today) 对齐，避免 live 含今日部分数据而系统性超差。 */
 export interface LiveSummaryPort {
-  globalSummary(window: string): Promise<{
+  globalSummary(window: string, atIso?: string): Promise<{
     inputToken: number
     outputToken: number
     requests: number
@@ -163,11 +165,12 @@ function zeroFact(usageDate: string, consumer: string, model: string): DailyUsag
   }
 }
 
-/** UI 窗口词/裸时长 → 天数（仅用于影子校验的闭合日区间换算）。 */
+/** UI 窗口词/裸时长 → 天数（仅用于影子校验的闭合日区间换算）。
+ * 用 Object.hasOwn 避免原型链键（如 'constructor'）误命中；裸时长拒绝 0d。 */
 function windowDays(window: string): number {
   const words: Record<string, number> = { day: 1, week: 7, month: 30 }
-  if (window in words) return words[window]
-  const m = /^(\d+)d$/.exec(window)
+  if (Object.hasOwn(words, window)) return words[window]
+  const m = /^([1-9]\d*)d$/.exec(window)
   if (m) return Number(m[1])
   throw new Error(`unsupported validation window: ${window}`)
 }
@@ -333,13 +336,17 @@ export class UsageRollupCollector {
 
   /**
    * 影子校验：把 SQLite 日汇总在「最近 window 对应闭合日区间」的五值，与 live 实时
-   * globalSummary(window) 逐指标对比。均值口径一致（累计÷请求数，分母 0→null）。
+   * globalSummary(window, atIso) 逐指标对比。均值口径一致（累计÷请求数，分母 0→null）。
+   * 关键：atIso 取今日 tz 零点，使 live 的 (atIso-window, atIso] 与 rollup 的闭合日区间对齐，
+   * 否则 live 会含今日部分数据、系统性超差。
    * pass = absDiff<=ROLLUP_TOLERANCE.abs || (live!=0 && relDiff<=ROLLUP_TOLERANCE.rel)；ok = 全部 pass。
    * live 分母为 0 时只按 absDiff 判定，避免 relDiff 失真。
    */
   async validateAgainstLive(live: LiveSummaryPort, window: string): Promise<ValidationResult> {
     const days = windowDays(window)
     const today = zonedDateOf(this.deps.now(), this.deps.tz)
+    // 今日 tz 零点 = live 区间右端，使 (atIso-window, atIso] 恰好覆盖 days 个已闭合自然日。
+    const atIso = zonedMidnightIso(today, this.deps.tz)
     const toDate = addDays(today, -1)
     const fromDate = addDays(toDate, -(days - 1))
     const t = this.deps.repo.sumWindow(fromDate, toDate)
@@ -350,7 +357,7 @@ export class UsageRollupCollector {
       serviceMs: t.requests > 0 ? t.serviceMs / t.requests : null,
       firstMs: t.requests > 0 ? t.firstMs / t.requests : null,
     }
-    const s = await live.globalSummary(window)
+    const s = await live.globalSummary(window, atIso)
     const liveVals: Record<ValidationMetricDelta['metric'], number | null> = {
       input: s.inputToken,
       output: s.outputToken,
