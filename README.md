@@ -19,11 +19,13 @@
    ├─ API Route Handlers（薄适配层，共享 Zod schema 前后端一致校验）
    ├─ ApplicationService（审批事务：建档/新增/续期/撤销/停用/恢复 + 前后快照）
    ├─ RouteGrantService（统一授权同步：按最新期望态写 Higress 路由 authConfig 名单）
-   ├─ MetricsService（按系统 ID 聚合用量）
+   ├─ MetricsService（按系统 ID 聚合实时用量；日汇总采集源 + live 回退）
+   ├─ UsageQueryService（看板用量读取：bootstrap complete 读 SQLite 日汇总，否则回退实时 MetricsService）
    ├─ HigressConsoleClient（封装 /v1/consumers 与 /v1/ai/routes，Basic Auth）
    ├─ Reaper（node-cron，内嵌进程，扫到期权限→移除网关准入）
    ├─ ConsistencyScheduler（node-cron */10，DB 期望态 vs 路由 allow 名单对账→自愈补写/告警）
-   └─ instrumentation.register()（服务启动时拉起 Reaper、ConsistencyScheduler 与待办补偿）
+   ├─ UsageRollupScheduler（node-cron，T+1 用量日汇总落 SQLite：每日结算/近7日重算/缺口重试/首次回填+影子校验/手工重建）
+   └─ instrumentation.register()（服务启动时拉起 Reaper、ConsistencyScheduler、UsageRollupScheduler（按 bootstrap 状态分流）与待办补偿）
         │ SQL                    │ HTTPS Basic Auth       │ HTTP
         ▼                        ▼                        ▼
    SQLite(PVC/WAL)         Higress Console           Prometheus
@@ -48,7 +50,7 @@
 
 - **技术栈**：Node 20 / TypeScript / Next.js 14（App Router）/ SQLite（better-sqlite3，WAL）/ node-cron / jose（JWT）/ zod / recharts。
 - **唯一事实源**：SQLite（有效期与权限状态以此为准，Higress 无原生 TTL）。
-- **单副本**是硬约束：Reaper 与 ConsistencyScheduler 内嵌于该进程，多副本会重复扫描、重复回收网关准入。
+- **单副本**是硬约束：Reaper、ConsistencyScheduler 与 UsageRollupScheduler 均内嵌于该进程，多副本会重复扫描、重复回收网关准入、重复采集/重算用量日汇总（污染台账与状态行）。
 
 ---
 
@@ -60,6 +62,9 @@
 > - [ ] **Console REST 字段契约**（见下 2）：`/v1/consumers` 与 `/v1/ai/routes`。
 > - [ ] **Prometheus `ai_consumer` 标签值 == 本系统 `consumer_name`**（见下 3）。
 > - [ ] **外部消费者导入依赖 `/v1/consumers` 列表项含 `name` 字段**（见下 2）：`GET {CONSOLE_URL}/v1/consumers`（Basic Auth）返回的每个消费者条目须含非空字符串 `name`，作为可认领列表与导入后 `consumer_name`（== Prometheus `ai_consumer`）对齐的依据；缺失将导致外部用量无法归属。
+> - [ ] **上游指标 retention 与 `METRICS_SOURCE_RETENTION_DAYS` 一致**（见下 4）：日汇总首次回填只能归档上游仍留存的历史，配置值应与实际 retention 相符（生产约 45 天），否则看板可回溯左端（available_from）与预期不符。
+> - [ ] **启动日志见 `[usage-rollup] started`**：确认日汇总调度器已随 `instrumentation.register()` 拉起（与 `[reaper] started`、`[consistency] started` 并列）。
+> - [ ] **bootstrap 完成后看板不再打 Prometheus**：首次回填完成（管理端「统计数据状态」卡显示「已完成」）后，用量看板读 SQLite 日汇总而非实时 Prometheus；该卡亦可查看数据截至/可归档起始/最后错误并手工重建指定区间。
 >
 > **验证方法**：给某模型路由写入一个消费者名 → 用其 Key 请求该模型应放行、请求未授权模型应 403 → 从名单移除 → 再请求应 403。
 
@@ -69,7 +74,7 @@
    - 生产环境每模型精确路由、无通配兜底路由；本地 all-in-one 模板可能自动播种 `.*`/前缀兜底路由，会遮蔽精确路由，验收时需临时移除（属开发环境产物，不代表生产）。
 2. **Higress Console REST API 可达**：`/v1/consumers`（增删查改）与 `/v1/ai/routes`（读写路由及其 `authConfig`），HTTP Basic Auth（管理员账号）。若与实际 Console 版本不符，仅需改 `src/lib/higress/consoleClient.ts`。
 3. **集群已有 Prometheus 在抓取 Higress 网关指标**。`ai-statistics` 依据网关注入的 `X-Mse-Consumer` 头产出带 `ai_consumer` 标签的指标，`ai_consumer` 值即本系统的 `consumer_name`，用于用量对齐。指标前缀 `route_upstream_model_consumer_metric_`（`input_token`/`output_token`/`llm_service_duration`/`llm_duration_count`/`llm_first_token_duration`）。
-4. **Prometheus retention**：月维度统计（自然月分组）依赖历史数据，建议 retention ≥ 100 天。
+4. **Prometheus retention 与 `METRICS_SOURCE_RETENTION_DAYS`**：日汇总首次回填（bootstrap）只能归档上游仍留存的历史，故看板可回溯左端（available_from）受上游 retention 限制。`METRICS_SOURCE_RETENTION_DAYS` 应与上游实际 retention 一致（生产 Higress 当前约 45 天）；未配置时由启动探测（RetentionProbe）自动识别，探测失败回退该配置值。bootstrap 完成后月维度统计读 SQLite 归档，可展示超过 retention 的已归档历史（左端以 available_from 为准，早于该日的数据已过保留期、不可恢复，看板会标注「可归档起始」而非误显示为「当期无用量」）。
 
 ---
 
@@ -88,7 +93,9 @@
 | `EXPIRY_SCAN_INTERVAL_MIN` | 否 | `5` | Reaper 到期扫描间隔（分钟）。**必须是 [1,59] 的整数**，越界启动即 fail-fast（cron `*/N` 约束）。 |
 | `TIMEZONE` | 否 | `Asia/Shanghai` | 短期有效期「到期日 23:59:59」按此时区换算为 UTC 存储 |
 | `NOTIFY_WEBHOOK_URL` | 否 | 空 | 审批/到期通知 webhook（默认关，可选） |
-| `METRICS_CACHE_TTL_SEC` | 否 | `60` | 用量查询（Prometheus）进程内缓存 TTL（秒）。**必须是非负整数**，`0` 禁用缓存（每次直查）；非法值启动即 fail-fast。单副本进程内缓存，降低看板重复查询对 Prometheus 的压力。 |
+| `METRICS_CACHE_TTL_SEC` | 否 | `60` | 用量查询（Prometheus）进程内缓存 TTL（秒）。**必须是非负整数**，`0` 禁用缓存（每次直查）；非法值启动即 fail-fast。单副本进程内缓存，降低 live 回退/采集时重复查询对 Prometheus 的压力。 |
+| `USAGE_ROLLUP_BACKFILL_DAYS` | 否 | `auto` | 用量日汇总首次回填范围。`auto`=回填上游当前可恢复的全部历史；正整数 `N`=只回填最近 N 个闭合日。**必须是 `auto` 或正整数**，非法值启动即 fail-fast。 |
+| `METRICS_SOURCE_RETENTION_DAYS` | 否 | 空（探测优先） | 上游 Prometheus 指标保留期（天），用于计算可恢复边界（available_from）。未设时由启动探测（RetentionProbe）自动识别、探测失败回退此值；生产 ConfigMap 设 `45`。**设置时必须是正整数**，非法值启动即 fail-fast。 |
 
 > 敏感项（Console 凭证、管理员账密、JWT 密钥）通过 K8s Secret 注入；非敏感项通过 ConfigMap。
 
@@ -168,6 +175,7 @@ kubectl apply -f deploy/service.yaml
 kubectl get pods -l app=higress-consumer-portal
 kubectl logs -l app=higress-consumer-portal | grep reaper        # 应见 "[reaper] started"
 kubectl logs -l app=higress-consumer-portal | grep consistency   # 应见 "[consistency] started"
+kubectl logs -l app=higress-consumer-portal | grep usage-rollup  # 应见 "[usage-rollup] started"
 ```
 
 - Deployment `replicas: 1` + `strategy: Recreate`（ReadWriteOnce PVC 同一时刻只能被一个 Pod 挂载，滚动更新会因卷独占而死锁）。
@@ -178,7 +186,7 @@ kubectl logs -l app=higress-consumer-portal | grep consistency   # 应见 "[cons
 
 ## 7. 运维注意
 
-- **单副本硬约束**：切勿把 `replicas` 调大。Reaper 与 ConsistencyScheduler 均为内嵌进程（各自依赖 in-flight 锁防重入），多副本会重复回收网关准入、重复对账补写。
+- **单副本硬约束**：切勿把 `replicas` 调大。Reaper、ConsistencyScheduler 与 UsageRollupScheduler 均为内嵌进程（各自依赖 in-flight 锁防重入），多副本会重复回收网关准入、重复对账补写、重复采集/重算日汇总（污染台账与状态行）。
 - **管理端登录限流（强制）**：`/api/admin/login` 自身不做限流；生产**必须**在 Ingress / Higress 层叠加 TLS、访问控制（IP 白名单/内网）与登录限流，否则管理员账密可被在线爆破。
 - **有效期只依据 `expires_at`**：长期权限 `expires_at=NULL` 永不命中回收；短期权限按 `TIMEZONE` 换算到期日 23:59:59 时刻。无「预约生效」，审批通过即开通。
 - **Key 交付**：明文 APIKEY 仅通过管理员受保护接口按需查看（系统详情页揭示），数据库仅存掩码；公开看板只展示审批状态，不含密钥。Key 在首次审批事务中只生成一次，超时/重启/重试复用同一身份与 Key，不因同步重试重签。
@@ -186,8 +194,8 @@ kubectl logs -l app=higress-consumer-portal | grep consistency   # 应见 "[cons
 - **到期自动回收**：服务启动时 `instrumentation.register()` 拉起 Reaper，每 `EXPIRY_SCAN_INTERVAL_MIN` 分钟扫描到期权限，从对应模型路由名单移除并置 `expired`；**不删除系统消费者身份**。回收为最终一致（受扫描间隔与网关配置传播延迟影响），回收失败会展示并告警，本期不承诺秒级或控制面宕机时强制 TTL。
 - **一致性巡检**：`ConsistencyScheduler` 每 10 分钟以 DB 中有效授权为期望态，比对各受管模型路由（**含当前授权数为零的路由**）的 `authConfig` 名单：本地有而网关无→自动补写（自愈，失败降级告警）；网关有而本地无的**未知身份仅告警不删除**（不按名称前缀批量删，可能是运维手工添加）。**已认领的外部接入消费者**虽已在本地 `consumers` 表（故属「已知身份」），但因其只读、由 Higress 侧管理，巡检**绝不将其从路由名单移除**（否则共享路由上的外部业务流量会被每 10 分钟切断）。结果落 `audit_logs` `action='consistency_check'`，有漂移时日志级别 `warn`。
 - **审批与同步解耦**：审批结果、权限更新、待办标记、审计在同一 SQLite 事务提交，网络请求不在事务内。批准后触发统一同步服务；同步开通失败不退回待审批、不删已批记录，界面提供重试入口（`/api/admin/grants/retry`）。
-- **schema 版本守卫**：`openDb` 读 `PRAGMA user_version`（当前要求 `REQUIRED_SCHEMA_VERSION=2`）。全新库→执行 `schema.sql` 建表并写 `user_version=2`；`user_version=1` 的旧库→**自动白名单式加列迁移至 v2**（`business_systems`/`consumers` 各加 `origin` 列，幂等 `ALTER TABLE ADD COLUMN`，数据保留、**无需换库**）；其余版本不匹配（含更早的 v0 旧结构、未来版本 >2）→**抛「schema 版本不兼容」，不自动清空或破坏性升级**，开发环境须切换到新的 SQLite 文件并保留备份。（更早的 v0→v1 为破坏性重构，故当时须换库；v1→v2 仅加列，可原地升级。）
-- **用量统计**：实时查 Prometheus（进程内短 TTL 缓存 `METRICS_CACHE_TTL_SEC`，默认 60s，`0` 关闭），不落库，按**系统 ID** 聚合、用系统名展示（更名不改主体、同名不合并）。除 Token 外同时统计**调用量（请求数）**：趋势、按模型与全局 TopN。月维度支持滚动 30 天与自然月分组，自然月归属按桶起点回标。不做申请单级归因，避免多张申请重复计算同一份用量。
+- **schema 版本守卫**：`openDb` 读 `PRAGMA user_version`（当前要求 `REQUIRED_SCHEMA_VERSION=3`）。全新库→执行 `schema.sql` 建表并写 `user_version=3`；`user_version=1` 的旧库→**自动白名单式加列迁移至 v2**（`business_systems`/`consumers` 各加 `origin` 列）→再加表迁移至 v3（新增 `daily_usage_rollups`/`usage_rollup_runs`/`usage_rollup_state` 三表）；`user_version=2` 的库→直接加表迁移至 v3。迁移均幂等（`ALTER TABLE ADD COLUMN` / `CREATE TABLE IF NOT EXISTS`）、数据保留、**无需换库**，半迁移状态重开可续补；其余版本不匹配（含更早的 v0 旧结构、未来版本 >3）→**抛「schema 版本不兼容」，不自动清空或破坏性升级**，开发环境须切换到新的 SQLite 文件并保留备份。（更早的 v0→v1 为破坏性重构，故当时须换库；v1→v2 仅加列、v2→v3 仅加表，均可原地升级。）
+- **用量统计（T+1 日汇总）**：用量按 **T+1 日汇总落 SQLite**（`daily_usage_rollups`），看板只读日汇总；Prometheus 降为**采集源**。`UsageRollupScheduler`（node-cron，内嵌单副本进程）每日结算前一闭合日、近 7 日重算吸收迟到数据、缺口重试；首次启动 **bootstrap** 回填上游可恢复的全部历史（受 retention 限制），经**影子校验**（与实时 Prometheus 对比、容差内）通过后才置 `complete` 并切换看板读源；校验未通过则 `blocked`、看板回退实时数据并告警，绝不静默切换。**retention 兼容**：可回溯左端（available_from）受上游保留期限制，早于该日的数据已过保留期、不可恢复（看板标注「可归档起始」，不会把不可恢复误显示为「当期无用量」）。**手工重建**：管理端「统计数据状态」卡（`/admin/dashboard` 底部）展示 bootstrap 进度/数据截至/可归档起始/来源保留期/最后错误，并支持对指定日期区间手工重建（结束日不晚于昨日、跨度 ≤366 天），重建成功后重新影子校验、通过则恢复自动读日汇总（含 blocked→complete 恢复）。除 Token 外同时统计**调用量（请求数）**：趋势、按模型与全局 TopN。粒度为日/周/月（**已移除小时粒度**）；月维度按自然月分组、归属按桶起点回标。不做申请单级归因，避免多张申请重复计算同一份用量。
 - **系统建档与手动授权**：新系统建档已收归管理端（`POST /api/admin/systems`），申请门户只能基于**已有系统**提交、不再随单建档。管理员可在系统详情页手动**新增/改期/撤销**模型权限，每次变更同样生成 `admin` 发起的申请单 + 前后快照留痕，并在首次授权时懒开通该系统唯一消费者与 Key。管理员改期不受「不得缩短」限制（可缩短、可转长期），但仍拒绝**已过期**的到期日。
 - **数据备份**：SQLite 位于 PVC，按集群常规 PVC/快照策略备份即可。
 
