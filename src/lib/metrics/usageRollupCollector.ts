@@ -71,7 +71,7 @@ type NumericFields = Pick<
   'input_tokens' | 'output_tokens' | 'request_count' | 'service_duration_ms' | 'first_token_duration_ms'
 >
 
-/** 未知/空白 label 归一桶，与 metricsService.vectorPairs 保持一致口径。 */
+/** 未知/空白 label 归一桶，与读侧 aggregateBySystem 的『未知』桶口径一致。 */
 const UNKNOWN = '未知'
 
 /** 逐日采集的并发上限：即时查询很轻，但避免极端长区间对 Prometheus 瞬时压力过大。 */

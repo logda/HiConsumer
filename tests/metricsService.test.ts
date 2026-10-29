@@ -38,16 +38,17 @@ describe('aggregateBySystem 纯函数（consumer→system 归并，读写分离�
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     } as any
     const rows = aggregateBySystem(
+      // 插入序与降序相反，验证确按 total 排序而非沿用 Map 迭代序
       new Map([
-        ['agent-a', 100],
-        ['agent-b', 50],
+        ['agent-a', 50],
+        ['agent-b', 100],
       ]),
       consumers,
       systems,
     )
     expect(rows).toEqual([
-      { businessSystem: 'CRM', total: 100, system_id: 1 },
-      { businessSystem: 'ERP', total: 50, system_id: 2 },
+      { businessSystem: 'ERP', total: 100, system_id: 2 },
+      { businessSystem: 'CRM', total: 50, system_id: 1 },
     ])
   })
 
