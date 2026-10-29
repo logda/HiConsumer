@@ -1,16 +1,15 @@
 /**
  * GET /api/admin/consumers/[id]/metrics?window=&granularity=
- * 单系统看板：按消费者过滤的用量视图，由 UsageQueryService 供数（bootstrap complete 后只读 SQLite 日汇总，
- * 未 complete 回退实时 Prometheus，spec §12.1）。响应 {summary, byModel, timeseries, monthSeries, freshness}。
+ * 单系统看板：按消费者过滤的用量视图，由 UsageQueryService 供数（只读 SQLite 日汇总，读写分离 spec §4.1）。
+ * 响应 {summary, byModel, timeseries, monthSeries, freshness}。
  * window 默认 30d；granularity 须为 day|week|month（默认 day，不再接受 hour）；start/end 已废弃、忽略不解析。
- * 校验/错误处理与 metrics/global 一致：参数非法 → 400；live 回退期 Prometheus 异常 → 502；其余 → 500。
+ * 校验/错误处理与 metrics/global 一致：参数非法 → 400；其余（SQLite 等）→ 500。
  */
 import { NextResponse } from 'next/server'
 import { getDeps } from '@/lib/deps'
 import { admin } from '@/lib/auth/adminRoute'
 import type { Granularity } from '@/lib/services/usageQueryService'
 import { windowDays } from '@/lib/metrics/usageDates'
-import { PrometheusError } from '@/lib/metrics/prometheusClient'
 
 const GRANULARITIES = new Set<Granularity>(['day', 'week', 'month'])
 
@@ -33,7 +32,7 @@ export async function GET(request: Request, { params }: { params: { id: string }
   if (!GRANULARITIES.has(granularity as Granularity)) {
     return NextResponse.json({ error: 'granularity 须为 day|week|month' }, { status: 400 })
   }
-  // 前置窗口校验：repo/live 两路径的错误词不同（unsupported window / invalid promql window），统一在此 400
+  // 前置窗口校验：统一在此 400
   try {
     windowDays(window)
   } catch {
@@ -45,10 +44,6 @@ export async function GET(request: Request, { params }: { params: { id: string }
       await deps.usageQueryService.consumerView(consumer.consumer_name, window, granularity as Granularity),
     )
   } catch (err) {
-    if (err instanceof PrometheusError) {
-      console.error('[api] consumer metrics live fallback failed', err)
-      return NextResponse.json({ error: '用量查询失败（Prometheus 异常）' }, { status: 502 })
-    }
     console.error('[api] consumer metrics failed', err)
     return NextResponse.json({ error: '用量查询失败' }, { status: 500 })
   }

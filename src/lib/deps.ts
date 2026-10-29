@@ -16,7 +16,6 @@ import { DailyUsageRepo } from './db/dailyUsage.repo'
 import { RollupJobsRepo } from './db/rollupJobs.repo'
 import { HigressConsoleClient } from './higress/consoleClient'
 import { PrometheusClient } from './metrics/prometheusClient'
-import { CachingPromClient } from './metrics/cachingProm'
 import { MetricsService } from './metrics/metricsService'
 import { UsageRollupCollector } from './metrics/usageRollupCollector'
 import { UsageRollupScheduler } from './metrics/usageRollupScheduler'
@@ -87,8 +86,6 @@ export function getDeps(): Deps {
     password: config.consoleAdminPassword,
   })
   const prom = new PrometheusClient({ baseUrl: config.prometheusUrl, timeoutMs: config.promTimeoutMs })
-  // 用量查询走进程内短 TTL 缓存装饰器（单副本，看板高频重复查询）；ttl<=0 时直通。
-  const cachingProm = new CachingPromClient(prom, config.metricsCacheTtlSec)
 
   // 统一同步服务：不依赖其它业务服务，先建以供 applicationService（作为 SyncTriggerPort）与 reaper 注入。
   const routeGrantService = new RouteGrantService({
@@ -113,8 +110,8 @@ export function getDeps(): Deps {
     clock,
     tz: config.timezone,
   })
-  // 方案§7：按系统 ID 聚合用量（consumer.system_id → systems.name），系统更名不改变统计主体。
-  const metricsService = new MetricsService({ prom: cachingProm, consumers, systems })
+  // MetricsService 收窄为影子校验供数（globalSummary）；读写分离后看板只读日汇总，不再经此查 Prometheus。
+  const metricsService = new MetricsService({ prom })
   // 巡检器与同步服务共用 grantPresence 口径；只读 repos + 读改网关名单，独立构造。
   const consistencyChecker = new ConsistencyChecker({
     grants,
@@ -134,7 +131,6 @@ export function getDeps(): Deps {
   // 保留期探测：优先探上游 runtimeinfo（不硬编码 retention，兼容上游后续调整），失败回退配置值。
   const retentionProbe = createPrometheusRetentionProbe(config.prometheusUrl)
   const usageRollupCollector = new UsageRollupCollector({
-    // 采集走裸 PrometheusClient（非 cachingProm）：物化需精确 increase()，禁用缓存避免读到陈旧值。
     prom,
     repo: dailyUsage,
     probe: retentionProbe,
