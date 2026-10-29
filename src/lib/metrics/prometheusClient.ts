@@ -18,7 +18,7 @@ export class PrometheusError extends Error {
 export interface PrometheusClientOptions {
   baseUrl: string
   fetchImpl?: typeof fetch
-  /** 出站超时（毫秒，I2）：缺省 30s；慢环境可经 PROM_TIMEOUT_MS 调大。超时抛错 → 路由 502 分支接管。 */
+  /** 出站超时（毫秒，I2）：缺省 30s；慢环境可经 PROM_TIMEOUT_MS 调大。超时抛错，由调用方（采集器/影子校验）自行处置。 */
   timeoutMs?: number
 }
 
