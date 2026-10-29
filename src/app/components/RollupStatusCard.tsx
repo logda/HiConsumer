@@ -186,7 +186,7 @@ export function RollupStatusCard() {
       <div className="row-between">
         <h2 style={{ margin: 0 }}>统计数据状态</h2>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <a className="btn-ghost btn-sm" href="/admin/rollups">
+          <a className="btn btn-ghost btn-sm" href="/admin/rollups">
             查看完整记录 →
           </a>
           <button className="btn-ghost btn-sm" onClick={() => void load()} disabled={submitting}>

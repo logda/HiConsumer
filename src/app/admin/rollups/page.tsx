@@ -1,15 +1,18 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { adminApi, ApiError, clearToken } from '../../components/api'
+import { fmtDuration, fmtTime, parseDetail } from './format'
 
 /**
  * 重建任务历史看板（spec 2026-10-29-rollup-jobs-board §6）：
  * - 读 `GET /api/admin/metrics/rollups/jobs` 列出每次采集任务（类型/触发者/区间/天数/成功·失败·过期/耗时/终态），
  *   支持类型 chips + 状态过滤与分页（每页 20），行点击展开当次「区间内台账异常日快照」与错误文案。
- * - 读 `GET /api/admin/metrics/rollups/status` 在表格上方渲染进行中横幅；有任务在跑时每 5s 同刷两者，结束自动停。
- * - 口径说明：任务行只反映采集层结果，不含影子校验与全局门控——状态表 blocked 的成因以「数据看板」页状态卡为准。
+ * - 读 `GET /api/admin/metrics/rollups/status` 在表格上方渲染进行中横幅；有任务在跑（状态表有当前任务，或列表里有 running 行）
+ *   时每 5s 同刷两者，结束自动停。
+ * - 口径说明：任务行只反映采集层结果，不含影子校验与全局门控——状态表 blocked 的成因（last_error）在本页并列透出，详情以「数据看板」页状态卡为准。
+ * - 纯展示函数（fmtTime/fmtDuration/parseDetail）在同目录 format.ts，由 tests/rollupsFormat.test.ts 覆盖。
  * - 401 复用 adminApi + clearToken + 跳登录（与其余管理端组件一致）。
  */
 
@@ -42,7 +45,11 @@ interface JobsPage {
   pageSize: number
 }
 
-/** 进行中横幅所需的状态字段（RollupState 子集；current_job_type 可能为 jobs 枚举外的值，故为 string）。 */
+/**
+ * 横幅/blocked 提示所需的状态字段（RollupState 子集）：
+ * - current_job_type 可能为 jobs 枚举外的值（状态表 JobType 还含 reconcile），故声明为 string；
+ * - last_error 用于透出 blocked 的真实成因（回填采集失败 / 影子校验未通过 / 台账残留失败日 / 采集异常）。
+ */
 interface StatusLite {
   bootstrap_status: 'pending' | 'running' | 'blocked' | 'complete'
   current_job_type: string | null
@@ -50,13 +57,7 @@ interface StatusLite {
   job_to: string | null
   job_total_days: number | null
   job_completed_days: number | null
-}
-
-interface JobDetail {
-  failedDates: string[]
-  failedTotal: number
-  unavailableDates: string[]
-  unavailableTotal: number
+  last_error: string | null
 }
 
 const TYPE_LABEL: Record<JobType, string> = {
@@ -77,6 +78,11 @@ const STATUS_BADGE: Record<JobStatus, string> = {
   partial: 'badge-synced',
   failed: 'badge-failed',
 }
+/**
+ * 横幅标签表：状态表的 current_job_type 还可能是 reconcile（近 7 日重算，不落 jobs 表），
+ * 补进标签表与状态卡同口径；枚举外的未知值仍由 `?? 原值` 兜底不崩。
+ */
+const BANNER_LABEL: Record<string, string> = { ...TYPE_LABEL, reconcile: '近 7 日重算' }
 /** 类型过滤 chips：'' 表示全部（不传 type 参数）。 */
 const TYPE_FILTERS: Array<{ value: '' | JobType; label: string }> = [
   { value: '', label: '全部' },
@@ -86,37 +92,6 @@ const TYPE_FILTERS: Array<{ value: '' | JobType; label: string }> = [
   { value: 'retry', label: '缺口重试' },
 ]
 const PAGE_SIZE = 20
-
-function fmtTime(iso: string | null): string {
-  // 后端时间戳均为 UTC ISO 串；显式标注 UTC，避免 +08:00 管理员把 UTC 误读为本地时刻（8h 偏差）。
-  return iso ? `${iso.replace('T', ' ').slice(0, 19)} UTC` : '—'
-}
-
-/** 耗时：未结束显示「进行中」；否则按时长选 s / m s / h m 三档（避免毫秒噪声）。 */
-function fmtDuration(startIso: string, endIso: string | null): string {
-  if (!endIso) return '进行中'
-  const secs = Math.max(0, Math.round((Date.parse(endIso) - Date.parse(startIso)) / 1000))
-  if (secs < 60) return `${secs}s`
-  if (secs < 3600) return `${Math.floor(secs / 60)}m ${secs % 60}s`
-  return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`
-}
-
-/** detail 反序列化：脏数据（非法 JSON/结构缺失）不炸页面，返回 null 由调用方降级为不展示清单。 */
-function parseDetail(raw: string | null): JobDetail | null {
-  if (!raw) return null
-  try {
-    const d = JSON.parse(raw) as Partial<JobDetail>
-    if (!Array.isArray(d.failedDates) || !Array.isArray(d.unavailableDates)) return null
-    return {
-      failedDates: d.failedDates,
-      failedTotal: d.failedTotal ?? d.failedDates.length,
-      unavailableDates: d.unavailableDates,
-      unavailableTotal: d.unavailableTotal ?? d.unavailableDates.length,
-    }
-  } catch {
-    return null
-  }
-}
 
 export default function RollupJobsPage() {
   const router = useRouter()
@@ -128,6 +103,10 @@ export default function RollupJobsPage() {
   const [expandedId, setExpandedId] = useState<number | null>(null)
   const [runningState, setRunningState] = useState<StatusLite | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // 首屏加载完成前不显示空态（避免网络往返期间先闪「暂无任务记录。」再跳成表格）。
+  const [loaded, setLoaded] = useState(false)
+  // 请求序号守卫：5s 轮询与翻页/切过滤并发时，丢弃过期响应，防止旧数据覆盖新页。
+  const seq = useRef(0)
 
   const handleErr = useCallback(
     (err: unknown) => {
@@ -142,15 +121,19 @@ export default function RollupJobsPage() {
   )
 
   const loadJobs = useCallback(async () => {
+    const mine = ++seq.current
     try {
       const sp = new URLSearchParams({ page: String(page), pageSize: String(PAGE_SIZE) })
       if (typeF) sp.set('type', typeF)
       if (statusF) sp.set('status', statusF)
       const data = await adminApi<JobsPage>(`/api/admin/metrics/rollups/jobs?${sp.toString()}`)
+      if (mine !== seq.current) return // 已有更新的请求发出，本次结果作废
       setRows(data.items)
       setTotal(data.total)
+      setLoaded(true)
       setError(null)
     } catch (err) {
+      if (mine !== seq.current) return
       handleErr(err)
     }
   }, [page, typeF, statusF, handleErr])
@@ -170,23 +153,25 @@ export default function RollupJobsPage() {
     void loadStatus()
   }, [loadStatus])
 
-  // 有任务在跑时每 5s 同刷列表与横幅；任务结束（current_job_type 归 null）自动停轮询。
-  const running = runningState?.current_job_type != null
+  // 轮询条件：状态表有当前任务，或列表里存在 running 行（每日结算/缺口重试不写 current_job_type，
+  // 只看状态表会让它们的「进行中」行永不自动翻成终态）。两者都消失即自动停。
+  const polling = runningState?.current_job_type != null || rows.some((r) => r.status === 'running')
   useEffect(() => {
-    if (!running) return
+    if (!polling) return
     const t = setInterval(() => {
       void loadJobs()
       void loadStatus()
     }, 5000)
     return () => clearInterval(t)
-  }, [running, loadJobs, loadStatus])
+  }, [polling, loadJobs, loadStatus])
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
 
-  // 横幅标签用回退写法：状态表 JobType 还含 reconcile（jobs 枚举之外），未知值原样展示不崩。
+  // 横幅只在状态表报了当前任务时渲染（未知类型原样展示不崩）。
+  const currentJob = runningState?.current_job_type ?? null
   let banner: string | null = null
-  if (running && runningState) {
-    const label = TYPE_LABEL[runningState.current_job_type as JobType] ?? runningState.current_job_type
+  if (currentJob && runningState) {
+    const label = BANNER_LABEL[currentJob] ?? currentJob
     const parts = [`正在执行：${label}`]
     if (runningState.job_completed_days != null && runningState.job_total_days != null) {
       const pct =
@@ -230,8 +215,9 @@ export default function RollupJobsPage() {
 
       {runningState?.bootstrap_status === 'blocked' && (
         <div className="alert alert-warn" style={{ marginTop: 12 }}>
-          影子校验未通过（blocked）：看板仍实时读取 Prometheus。任务行只反映采集层结果，
-          可能与状态表口径不同（如断点续跑无缺口时任务记成功而状态表仍 blocked）——成因与恢复方式请见「数据看板」页的统计数据状态卡。
+          统计数据状态为 blocked（已禁止自动切换读日汇总，看板仍实时读取 Prometheus）：
+          {runningState.last_error ?? '成因见「数据看板」页的统计数据状态卡'}。
+          任务行只反映采集层结果，可能与状态表口径不同（如断点续跑无缺口时任务记成功而状态表仍 blocked）。
         </div>
       )}
 
@@ -251,13 +237,14 @@ export default function RollupJobsPage() {
           ))}
         </div>
         <select
+          style={{ width: 'auto' }}
           value={statusF}
           onChange={(e) => {
             setStatusF(e.target.value as '' | JobStatus)
             setPage(1)
           }}
         >
-          <option value="">全部状态</option>
+          <option value="">全部</option>
           <option value="running">进行中</option>
           <option value="success">成功</option>
           <option value="partial">部分成功</option>
@@ -265,7 +252,11 @@ export default function RollupJobsPage() {
         </select>
       </div>
 
-      {rows.length === 0 && !error ? (
+      {!loaded && !error ? (
+        <div className="muted" style={{ marginTop: 12 }}>
+          加载中…
+        </div>
+      ) : rows.length === 0 && !error ? (
         <div className="muted" style={{ marginTop: 12 }}>
           暂无任务记录。
         </div>
@@ -357,10 +348,18 @@ function FragmentRow({ row, expanded, onToggle }: { row: JobRow; expanded: boole
                 上游过期日（共 {detail.unavailableTotal} 日）：{detail.unavailableDates.join('、')}
               </div>
             )}
-            <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
-              注：上方清单为本次区间内台账异常日快照（按日期区间过滤，可能含非本次目标日；各类最多展示 10
-              日）；「成功」计数取自采集进度，包含上游过期日。
-            </div>
+            {detail && (detail.failedDates.length > 0 || detail.unavailableDates.length > 0) && (
+              <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
+                注：上方清单为任务结束时按本次区间从台账重读的异常日快照（非逐日执行日志），各类最多展示 10
+                日、超出以「共 N 日」计；「过期」列只统计本次采集判定的过期日，故清单中的过期日可能多于该列（每日结算/缺口重试恒记
+                0）。
+              </div>
+            )}
+            {(row.status === 'partial' || row.status === 'failed') && (
+              <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
+                注：异常终态的「成功」计数取自采集进度，可能包含已处理的上游过期日（正常终态的三列互斥，不重叠）。
+              </div>
+            )}
           </td>
         </tr>
       )}
