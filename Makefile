@@ -54,6 +54,11 @@ COMPOSE      := docker compose -f $(COMPOSE_FILE)
 # 本地联调用的网关三合一单镜像（single-image，非生产交付）
 SINGLE_IMAGE_DIR := deploy/local/single-image
 
+# 联调栈启动前置检查用：Console env 文件与发布到宿主的端口（须与 docker-compose.yml 的 ports 保持一致）
+HIGRESS_ENV         := deploy/local/higress.env
+HIGRESS_ENV_EXAMPLE := deploy/local/higress.env.example
+STACK_PORTS         := 8001 8080 8443 15020 9090
+
 # 离线包内附带的 K8s 清单（不含 secret.yaml：真实凭证不入库、不打包）
 DEPLOY_FILES := pvc.yaml configmap.yaml secret.example.yaml deployment.yaml service.yaml
 
@@ -62,7 +67,7 @@ SHA256 := $(shell command -v sha256sum >/dev/null 2>&1 && echo sha256sum || echo
 
 .DEFAULT_GOAL := help
 .PHONY: help install dev typecheck test build \
-        stack-up stack-down stack-logs stack-image \
+        stack-check stack-up stack-down stack-logs stack-image \
         ci docker-build offline package verify release clean
 
 ## —— 本地开发 ——
@@ -90,7 +95,36 @@ build: ## Next.js 生产构建（next build）
 
 ## —— 本地联调栈（非生产交付）——
 
-stack-up: ## 起本地 Higress 联调栈（deploy/local compose，三容器）
+stack-check: ## 联调栈启动前置检查（higress.env 存在 + 宿主端口未被其它进程占用）
+	@test -f $(HIGRESS_ENV) || { \
+		echo "✗ 缺少 $(HIGRESS_ENV)"; \
+		echo "  请先基于模板创建并按需填写： cp $(HIGRESS_ENV_EXAMPLE) $(HIGRESS_ENV)"; \
+		exit 1; \
+	}
+	@echo "==> higress.env 就绪： $(HIGRESS_ENV)"
+	@running=$$($(COMPOSE) ps --status running -q 2>/dev/null | wc -l | tr -d ' ' || true); \
+	if [ "$${running:-0}" -gt 0 ] 2>/dev/null; then \
+		echo "==> 检测到联调栈已在运行（$$running 个容器），跳过端口检查（up -d 幂等）"; \
+		exit 0; \
+	fi; \
+	conflict=0; \
+	for p in $(STACK_PORTS); do \
+		pid=$$(lsof -nP -iTCP:$$p -sTCP:LISTEN -t 2>/dev/null | head -1 || true); \
+		if [ -n "$$pid" ]; then \
+			cmd=$$(ps -o comm= -p "$$pid" 2>/dev/null | xargs basename 2>/dev/null || echo unknown); \
+			echo "✗ 端口 $$p 已被占用： PID=$$pid ($$cmd)"; \
+			conflict=1; \
+		fi; \
+	done; \
+	if [ "$$conflict" -ne 0 ]; then \
+		echo ""; \
+		echo "  以上端口被其它进程占用，stack-up 会失败（bind: address already in use）。"; \
+		echo "  请确认可安全停止后释放端口（如 kill <PID>），再重试 make stack-up。"; \
+		exit 1; \
+	fi; \
+	echo "==> 端口检查通过： $(STACK_PORTS) 均空闲"
+
+stack-up: stack-check ## 起本地 Higress 联调栈（deploy/local compose，三容器）
 	$(COMPOSE) up -d
 	@echo "==> Higress Console: http://localhost:8001  网关: http://localhost:8080  Prometheus: http://localhost:9090"
 
