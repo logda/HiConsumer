@@ -37,6 +37,7 @@ describe('describeFreshness（看板数据新鲜度提示）', () => {
     const r = describeFreshness({ ...base, status: 'backfilling', dataThrough: '2026-10-20', expectedThrough: '2026-10-28' })
     expect(r.level).toBe('warn')
     expect(r.text).toContain('回填中')
+    expect(r.text).toContain('已归档数据')
     expect(r.text).toContain('2026-10-20')
   })
 
