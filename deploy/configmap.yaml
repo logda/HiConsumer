@@ -12,8 +12,8 @@ data:
   CONSOLE_URL: "http://higress-console.higress-system.svc.cluster.local:8080"
   # Prometheus 地址（Higress ai-statistics 指标来源）
   PROMETHEUS_URL: "http://prometheus-server.monitoring.svc.cluster.local:9090"
-  # 用量查询（Prometheus）进程内缓存 TTL（秒）；0 禁用，非负整数，默认 60
-  METRICS_CACHE_TTL_SEC: "60"
+  # 对 Prometheus 的 HTTP 请求超时（毫秒），作用于日汇总采集与影子校验查询；正整数，默认 30000
+  PROM_TIMEOUT_MS: "30000"
   # 到期扫描间隔（分钟）
   EXPIRY_SCAN_INTERVAL_MIN: "5"
   # 有效期日期换算时区

@@ -40,7 +40,7 @@ src/
 │  ├─ auth/                # adminRoute.ts / guard.ts（JWT 守卫）
 │  ├─ services/            # applicationService / routeGrantService / consistencyChecker / identity / authService / usageQueryService（看板用量读取）
 │  ├─ higress/consoleClient.ts  # 封装 /v1/consumers 与 /v1/ai/routes，Basic Auth
-│  ├─ metrics/             # prometheusClient / cachingProm / metricsService / usageRollupCollector / usageRollupScheduler / usageDates / retentionProbe
+│  ├─ metrics/             # prometheusClient / metricsService / usageRollupCollector / usageRollupScheduler / usageDates / retentionProbe
 │  ├─ reaper/              # reaper.ts（到期回收）/ consistencyScheduler.ts（一致性巡检）
 │  ├─ validation/          # applicationSchema.ts（共享 Zod schema）
 │  └─ deps.ts              # 依赖装配（惰性 import 原生模块）
@@ -59,7 +59,7 @@ cp .env.example .env.local # 按需填写；敏感项勿提交
 关键环境变量（详见 README 第 3 节）：
 
 - **必填**：`CONSOLE_URL`、`CONSOLE_ADMIN_USER`、`CONSOLE_ADMIN_PASSWORD`、`PROMETHEUS_URL`、`ADMIN_USERNAME`、`ADMIN_PASSWORD`、`JWT_SECRET`。
-- **可选**：`SQLITE_PATH`（默认 `./data/app.sqlite`，测试用 `:memory:`）、`EXPIRY_SCAN_INTERVAL_MIN`（默认 5，**必须是 [1,59] 整数，越界启动即 fail-fast**）、`TIMEZONE`（默认 `Asia/Shanghai`）、`METRICS_CACHE_TTL_SEC`（默认 60，**必须非负整数，0=禁用缓存**）、`NOTIFY_WEBHOOK_URL`。
+- **可选**：`SQLITE_PATH`（默认 `./data/app.sqlite`，测试用 `:memory:`）、`EXPIRY_SCAN_INTERVAL_MIN`（默认 5，**必须是 [1,59] 整数，越界启动即 fail-fast**）、`TIMEZONE`（默认 `Asia/Shanghai`）、`PROM_TIMEOUT_MS`（默认 30000，**必须正整数**，Prometheus 请求超时毫秒，越界启动即 fail-fast）、`NOTIFY_WEBHOOK_URL`。
 - **e2e 冒烟**（默认不设=skip）：`RUN_E2E`、`E2E_CONSOLE_URL` 等。
 
 配置加载采用 **fail-fast**：非法值启动即报错，不要在代码里静默兜底。
@@ -123,7 +123,7 @@ make clean                 # 清理 .next 与 dist
 - **Key 交付安全**：审批响应与数据库均**不含明文 Key**（DB 仅存掩码）；明文只通过受保护接口 `GET /api/admin/consumers/[id]/credential` 按需揭示。公开看板剔除密钥与内部快照。
 - **一致性巡检**：`ConsistencyScheduler` 每 10 分钟以 DB 有效授权为期望态比对路由 `authConfig` 名单：本地有网关无→自动补写（自愈，失败降级告警）；网关有本地无的**未知身份仅告警不删除**。结果落 `audit_logs` `action='consistency_check'`。
 - **空名单默认拒绝**：`authConfig.enabled=true` 且 `allowedConsumers=[]` 时该模型对所有人 403。
-- **用量统计（T+1 日汇总）**：用量按 **T+1 日汇总落 SQLite**（`daily_usage_rollups`），看板只读日汇总，Prometheus 降为**采集源**；`UsageRollupScheduler`（内嵌单副本 cron）每日结算/近7日重算/缺口重试，首次启动 bootstrap 回填上游可恢复历史并经**影子校验**通过才置 `complete` 切换读源（未通过则 `blocked`、回退实时并告警，绝不静默切换）。可回溯左端（available_from）受上游 retention 限制（`METRICS_SOURCE_RETENTION_DAYS`，探测优先），早于该日不可恢复。管理端「统计数据状态」卡可查进度并**手工重建**近 N 天（预设 5/15/30 + 自定义天数，服务端校验：结束≤昨日、跨度≤366 天，重建后重新影子校验，含 blocked→complete 恢复）。**任务级历史**见 `/admin/rollups`（`usage_rollup_jobs`：每次 bootstrap/scheduled/retry/manual 一行，含 actor、区间、成功/失败/过期计数、终态与异常日快照；写入 best-effort 不影响采集，孤儿 running 行启动自愈），仅作展示与排查，**不参与权限与读源判定**。按**系统 ID** 聚合、用系统名展示；同时统计 Token 与调用量（请求数）；粒度日/周/月（**已移除小时**）。`ai_consumer` 标签值 == 本系统 `consumer_name`。
+- **用量统计（T+1 日汇总）**：用量按 **T+1 日汇总落 SQLite**（`daily_usage_rollups`），看板**只读日汇总**（任何 bootstrap 状态不回退实时），回填期展示已归档部分数据（freshness=`backfilling`/`blocked` 如实标注），Prometheus 降为**采集源**；回填/重建采集为限并发逐日即时查询，失败隔离单日。`UsageRollupScheduler`（内嵌单副本 cron）每日结算/近7日重算/缺口重试，首次启动 bootstrap 回填上游可恢复历史并经**影子校验**通过才置 `complete`（未通过则 `blocked` 并告警，绝不静默切换）。可回溯左端（available_from）受上游 retention 限制（`METRICS_SOURCE_RETENTION_DAYS`，探测优先），早于该日不可恢复。管理端「统计数据状态」卡可查进度并**手工重建**近 N 天（预设 5/15/30 + 自定义天数，服务端校验：结束≤昨日、跨度≤366 天，重建后重新影子校验，含 blocked→complete 恢复）。**任务级历史**见 `/admin/rollups`（`usage_rollup_jobs`：每次 bootstrap/scheduled/retry/manual 一行，含 actor、区间、成功/失败/过期计数、终态与异常日快照；写入 best-effort 不影响采集，孤儿 running 行启动自愈），仅作展示与排查，**不参与权限与读源判定**。按**系统 ID** 聚合、用系统名展示；同时统计 Token 与调用量（请求数）；粒度日/周/月（**已移除小时**）。`ai_consumer` 标签值 == 本系统 `consumer_name`。
 - **登录限流**：`/api/admin/login` 自身不做限流，生产**必须**在 Ingress/Higress 层叠加 TLS、访问控制与登录限流。
 
 ## PR 指南

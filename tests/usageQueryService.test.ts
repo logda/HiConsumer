@@ -212,7 +212,7 @@ describe('UsageQueryService — §12.3 不伪造零值（序列起点夹取 avai
 })
 
 describe('UsageQueryService — 服务边界校验（granularity/window）', () => {
-  test("granularity='hour' 运行时非法 → 抛 unsupported granularity（不落 live NaN 区间）", async () => {
+  test("granularity='hour' 运行时非法 → 抛 unsupported granularity（触达任何数据源前拦截）", async () => {
     const { svc } = makeService()
     await expect(svc.globalView('30d', 'hour' as never)).rejects.toThrow(/unsupported granularity/)
   })
