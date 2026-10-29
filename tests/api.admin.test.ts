@@ -401,7 +401,7 @@ describe('消费者', () => {
     expect(Array.isArray(body.byModel)).toBe(true)
     expect(Array.isArray(body.timeseries)).toBe(true)
     expect(Array.isArray(body.monthSeries)).toBe(true)
-    expect(body.freshness).toMatchObject({ status: 'live-bootstrap' }) // 未回填 → live 回退（spec §12.1.2）
+    expect(body.freshness).toMatchObject({ status: 'backfilling' }) // 未回填 → 展示已归档部分数据（读写分离 spec §4.1）
   })
 
   test('metrics bootstrap complete→数值来自 SQLite 日汇总（按 consumer_name 过滤）', async () => {
@@ -459,7 +459,7 @@ describe('全局用量（整体看板）', () => {
     expect(Array.isArray(body.byModel)).toBe(true)
     expect(Array.isArray(body.timeseries)).toBe(true)
     expect(Array.isArray(body.monthSeries)).toBe(true)
-    expect(body.freshness).toMatchObject({ status: 'live-bootstrap' }) // 未回填 → live 回退（spec §12.1.2）
+    expect(body.freshness).toMatchObject({ status: 'backfilling' }) // 未回填 → 展示已归档部分数据（读写分离 spec §4.1）
 
     const r2 = await globalMetrics(authed('http://x/api/admin/metrics/global?granularity=week', 'GET', tk))
     expect(r2.status).toBe(200)
@@ -536,7 +536,7 @@ describe('总览', () => {
     expect(Array.isArray(body.byBusinessSystem)).toBe(true)
     expect(Array.isArray(body.byBusinessSystemRequests)).toBe(true)
     expect(Array.isArray(body.expiringSoon)).toBe(true)
-    expect(body.freshness).toMatchObject({ status: 'live-bootstrap' }) // 未回填 → live 回退（spec §12.1.2）
+    expect(body.freshness).toMatchObject({ status: 'backfilling' }) // 未回填 → 展示已归档部分数据（读写分离 spec §4.1）
   })
 
   test('overview bootstrap complete→按业务系统数值来自 SQLite 日汇总', async () => {
@@ -587,41 +587,19 @@ describe('总览', () => {
     expect('topNByRequests' in b).toBe(false)
   })
 
-  test('overview byBusinessSystem 每行携带 system_id（供看板下钻）', async () => {
-    // PrometheusClient 在 getDeps() 构造时即捕获当时的全局 fetch，故必须先覆写 fetch 再重建 deps，
-    // 否则空向量 mock 下 byBusinessSystem 恒为空、断言空转。consumerName 用可变闭包在 seed 后回填。
-    resetDeps()
-    let consumerName = ''
-    globalThis.fetch = (async (url: string) => {
-      const u = typeof url === 'string' ? url : String(url)
-      if (u.includes('/api/v1/query')) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            status: 'success',
-            data: {
-              resultType: 'vector',
-              result: consumerName ? [{ metric: { ai_consumer: consumerName }, value: [0, '100'] }] : [],
-            },
-          }),
-        }
-      }
-      return { ok: true, status: 200, json: async () => ({ success: true, message: '', data: {} }) }
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    }) as any
+  test('overview byBusinessSystem 每行携带 system_id（供看板下钻，读日汇总）', async () => {
     const deps = getDeps()
-    deps.modelCatalog.upsert(
-      { model_key: 'qwen-turbo', display_name: 'Qwen Turbo', route_name: 'ai-route-qwen-turbo', enabled: 1, sort_order: 1 },
-      deps.clock(),
-    )
-
     const tk = await token()
-    // seed 一个系统并审批出 consumer，拿到其网关身份名供 Prometheus 向量对齐。
+    // seed 一个系统并审批出 consumer，把其网关身份名写入日汇总，供按系统聚合对齐。
     const { id, systemId } = seedApplication(deps)
     await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctxId(id))
-    consumerName = deps.consumers.getBySystemId(systemId)?.consumer_name ?? ''
+    const consumerName = deps.consumers.getBySystemId(systemId)?.consumer_name ?? ''
     expect(consumerName).toBeTruthy()
+    deps.dailyUsage.replaceDaily(
+      '2026-10-27',
+      [{ usage_date: '2026-10-27', consumer_name: consumerName, model: 'qwen-turbo', input_tokens: 100, output_tokens: 0, request_count: 0, service_duration_ms: 0, first_token_duration_ms: 0 }],
+      '2026-10-27T23:00:00.000Z',
+    )
 
     const r = await overview(authed('http://x/api/admin/overview?window=30d', 'GET', tk))
     expect(r.status).toBe(200)

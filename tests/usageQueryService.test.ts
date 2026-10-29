@@ -1,9 +1,9 @@
-import { describe, test, expect, vi } from 'vitest'
+import { describe, test, expect } from 'vitest'
 
 import { openDb, type DB } from '../src/lib/db'
 import { DailyUsageRepo, type DailyUsageFact } from '../src/lib/db/dailyUsage.repo'
 import { UsageQueryService } from '../src/lib/services/usageQueryService'
-import type { MetricsService, ConsumersPort, SystemsPort } from '../src/lib/metrics/metricsService'
+import type { ConsumersPort, SystemsPort } from '../src/lib/metrics/metricsService'
 import { dateSeq } from '../src/lib/metrics/usageDates'
 
 const TZ = 'Asia/Shanghai'
@@ -33,36 +33,19 @@ function fact(
   }
 }
 
-/** live（MetricsService）stub：全部 vi.fn，供断言「repo 路径未调用 / live 路径被调用」。 */
-function makeLive() {
-  const summary = { inputToken: 7, outputToken: 3, requests: 5, avgServiceMs: null, avgFirstTokenMs: null }
-  return {
-    globalSummary: vi.fn(async (_w: string, _at?: string) => summary),
-    globalByModel: vi.fn(async () => [{ model: 'live-m', input: 7, output: 3, requests: 5 }]),
-    globalTimeseries: vi.fn(async () => [{ ts: '2026-10-27T00:00:00.000Z', input: 7, output: 3, requests: 5 }]),
-    consumerSummary: vi.fn(async () => summary),
-    consumerByModel: vi.fn(async () => [{ model: 'live-m', input: 7, output: 3, requests: 5 }]),
-    consumerTimeseries: vi.fn(async () => [{ ts: '2026-10-27T00:00:00.000Z', input: 7, output: 3, requests: 5 }]),
-    overviewByBusinessSystem: vi.fn(async () => [{ businessSystem: 'LiveSys', total: 9, system_id: 1 }]),
-    overviewByBusinessSystemRequests: vi.fn(async () => [{ businessSystem: 'LiveSys', total: 4, system_id: 1 }]),
-  }
-}
-
 function makeService() {
   const db: DB = openDb(':memory:')
   const repo = new DailyUsageRepo(db)
-  const live = makeLive()
   const consumers: ConsumersPort = { getByConsumerName: (n) => CONSUMER_MAP[n] }
   const systems: SystemsPort = { getById: (id) => SYSTEM_MAP[id] }
   const svc = new UsageQueryService({
     repo,
-    live: live as unknown as MetricsService,
     consumers,
     systems,
     now: FIXED_NOW,
     tz: TZ,
   })
-  return { db, repo, live, svc }
+  return { db, repo, svc }
 }
 
 /** 物化状态行后局部更新（setState 只 UPDATE id=1，行缺失会静默 0 行）。 */
@@ -88,13 +71,11 @@ function seedSuccessRange(repo: DailyUsageRepo, from: string, to: string) {
   for (const d of dateSeq(from, to)) repo.replaceDaily(d, [], `${d}T23:00:00.000Z`)
 }
 
-describe('UsageQueryService — complete 走 repo（live 不被调用）', () => {
+describe('UsageQueryService — complete 走 repo', () => {
   test('globalView 只读 repo，summary 均值=累计时延÷请求数，freshness=fresh', async () => {
-    const { repo, live, svc } = makeService()
+    const { repo, svc } = makeService()
     seedComplete(repo, [fact('2026-10-27', 'c1', 'm1', { input: 100, output: 50, requests: 10, service: 2000, first: 500 })])
     const view = await svc.globalView('30d', 'day')
-    expect(live.globalSummary).not.toHaveBeenCalled()
-    expect(live.globalTimeseries).not.toHaveBeenCalled()
     expect(view.summary).toEqual({ inputToken: 100, outputToken: 50, requests: 10, avgServiceMs: 200, avgFirstTokenMs: 50 })
     expect(view.byModel).toEqual([{ model: 'm1', input: 100, output: 50, requests: 10 }])
     expect(view.freshness.status).toBe('fresh')
@@ -168,10 +149,9 @@ describe('UsageQueryService — complete 走 repo（live 不被调用）', () =>
   })
 
   test('complete 但无任何台账（data_through=null）→ 空视图 + stale，不抛错', async () => {
-    const { repo, live, svc } = makeService()
+    const { repo, svc } = makeService()
     setState(repo, { bootstrap_status: 'complete', last_success_at: NOW_ISO, last_error: null }) // 无 replaceDaily
     const view = await svc.globalView('30d', 'day')
-    expect(live.globalSummary).not.toHaveBeenCalled()
     expect(view.summary).toEqual({ inputToken: 0, outputToken: 0, requests: 0, avgServiceMs: null, avgFirstTokenMs: null })
     expect(view.timeseries).toEqual([])
     expect(view.monthSeries).toEqual([])
@@ -255,52 +235,55 @@ describe('UsageQueryService — 服务边界校验（granularity/window）', () 
   })
 })
 
-describe('UsageQueryService — 非 complete 委托 live', () => {
-  test('pending：globalView 调用 live，status=live-bootstrap', async () => {
-    const { live, svc } = makeService() // 默认状态 pending
+describe('UsageQueryService — 未 complete 只读归档（读写分离 spec §4.1）', () => {
+  test('pending：globalView 返回已归档部分数据 + status=backfilling（只读 repo，不触 live）', async () => {
+    const { repo, svc } = makeService() // 默认状态 pending
+    repo.replaceDaily('2026-10-20', [fact('2026-10-20', 'c1', 'm1', { input: 42, output: 0, requests: 0 })], '2026-10-20T23:00:00.000Z')
     const view = await svc.globalView('30d', 'day')
-    expect(live.globalSummary).toHaveBeenCalledWith('30d')
-    expect(live.globalByModel).toHaveBeenCalledWith('30d')
-    expect(live.globalTimeseries).toHaveBeenCalled()
-    expect(view.summary.inputToken).toBe(7)
-    expect(view.freshness.status).toBe('live-bootstrap')
+    expect(view.freshness.status).toBe('backfilling')
+    expect(view.summary.inputToken).toBe(42) // 来自 repo.sumWindow 的已归档部分数据
+    expect(view.freshness.dataThrough).toBe('2026-10-20')
+    expect(view.freshness.expectedThrough).toBe('2026-10-27')
   })
 
-  test('live 路径锚定 now：day 趋势回溯 30d、月序列回溯 365d，区间右端=now', async () => {
-    const { live, svc } = makeService()
-    await svc.globalView('30d', 'day')
-    const nowMs = FIXED_NOW().getTime()
-    const end = new Date(nowMs).toISOString()
-    const trendStart = new Date(nowMs - 30 * 86_400_000).toISOString()
-    const monthStart = new Date(nowMs - 365 * 86_400_000).toISOString()
-    expect(live.globalTimeseries).toHaveBeenCalledWith('day', trendStart, end)
-    expect(live.globalTimeseries).toHaveBeenCalledWith('day', monthStart, end)
-  })
-
-  test('blocked：委托 live 且 status=blocked、透出 lastError', async () => {
-    const { repo, live, svc } = makeService()
+  test('blocked：status=blocked 透传 last_error，仍返回归档数据', async () => {
+    const { repo, svc } = makeService()
+    repo.replaceDaily('2026-10-26', [fact('2026-10-26', 'c1', 'm1', { input: 9 })], '2026-10-26T23:00:00.000Z')
     setState(repo, { bootstrap_status: 'blocked', last_error: '影子校验未通过' })
     const view = await svc.globalView('30d', 'day')
-    expect(live.globalSummary).toHaveBeenCalled()
     expect(view.freshness.status).toBe('blocked')
     expect(view.freshness.lastError).toBe('影子校验未通过')
+    expect(view.summary.inputToken).toBe(9) // 已归档数据照常返回
   })
 
-  test('consumerView 非 complete 走 live.consumer* 方法', async () => {
-    const { live, svc } = makeService()
-    await svc.consumerView('c1', '7d', 'day')
-    expect(live.consumerSummary).toHaveBeenCalledWith('c1', '7d')
-    expect(live.consumerByModel).toHaveBeenCalledWith('c1', '7d')
-    expect(live.consumerTimeseries).toHaveBeenCalled()
+  test('dataThrough=null：pending 期返回空 summary/空序列，不伪造零值', async () => {
+    const { svc } = makeService() // 默认 pending，无任何台账
+    const view = await svc.globalView('30d', 'day')
+    expect(view.freshness.status).toBe('backfilling')
+    expect(view.freshness.dataThrough).toBeNull()
+    expect(view.summary).toEqual({ inputToken: 0, outputToken: 0, requests: 0, avgServiceMs: null, avgFirstTokenMs: null })
+    expect(view.timeseries).toEqual([])
+    expect(view.monthSeries).toEqual([])
+  })
+
+  test('pending：consumerView 同样只读归档并按 consumer 过滤', async () => {
+    const { repo, svc } = makeService()
+    repo.replaceDaily(
+      '2026-10-20',
+      [fact('2026-10-20', 'c1', 'm1', { input: 42, output: 0, requests: 0 }), fact('2026-10-20', 'c2', 'm1', { input: 55, output: 0, requests: 0 })],
+      '2026-10-20T23:00:00.000Z',
+    )
+    const view = await svc.consumerView('c1', '30d', 'day')
+    expect(view.summary.inputToken).toBe(42) // c2 的 55 不计入
+    expect(view.freshness.status).toBe('backfilling')
   })
 })
 
 describe('UsageQueryService — Review Focus #5：stale 返回已归档数据', () => {
   test('complete 但 data_through 早于昨日 → stale，仍返回归档数字不抛错', async () => {
-    const { repo, live, svc } = makeService()
+    const { repo, svc } = makeService()
     seedComplete(repo, [fact('2026-10-25', 'c1', 'm1', { input: 77, output: 0, requests: 0 })])
     const view = await svc.globalView('30d', 'day')
-    expect(live.globalSummary).not.toHaveBeenCalled()
     expect(view.freshness.status).toBe('stale')
     expect(view.freshness.dataThrough).toBe('2026-10-25')
     expect(view.summary.inputToken).toBe(77) // 已归档数据照常返回
@@ -322,14 +305,13 @@ describe('UsageQueryService — consumerView 过滤', () => {
 
 describe('UsageQueryService — byBusinessSystem', () => {
   test('complete：repo.byConsumer + consumer→system 映射，未知归 system_id=null 名"未知"，降序', async () => {
-    const { repo, live, svc } = makeService()
+    const { repo, svc } = makeService()
     seedComplete(repo, [
       fact('2026-10-27', 'c1', 'm1', { input: 100, output: 50, requests: 8 }), // SysA token=150 req=8
       fact('2026-10-27', 'c2', 'm1', { input: 10, output: 5, requests: 2 }), // SysB token=15 req=2
       fact('2026-10-27', 'cx', 'm1', { input: 200, output: 0, requests: 3 }), // 未知 token=200 req=3
     ])
     const res = await svc.byBusinessSystem('30d')
-    expect(live.overviewByBusinessSystem).not.toHaveBeenCalled()
     expect(res.byBusinessSystem).toEqual([
       { businessSystem: '未知', total: 200, system_id: null },
       { businessSystem: 'SysA', total: 150, system_id: 10 },
@@ -343,12 +325,20 @@ describe('UsageQueryService — byBusinessSystem', () => {
     expect(res.freshness.status).toBe('fresh')
   })
 
-  test('非 complete：委托 live.overviewByBusinessSystem(Requests)，status=live-bootstrap', async () => {
-    const { live, svc } = makeService()
+  test('pending：through=null → 空数组 + status=backfilling，不伪造', async () => {
+    const { svc } = makeService()
     const res = await svc.byBusinessSystem('30d')
-    expect(live.overviewByBusinessSystem).toHaveBeenCalledWith('30d')
-    expect(live.overviewByBusinessSystemRequests).toHaveBeenCalledWith('30d')
-    expect(res.byBusinessSystem).toEqual([{ businessSystem: 'LiveSys', total: 9, system_id: 1 }])
-    expect(res.freshness.status).toBe('live-bootstrap')
+    expect(res.byBusinessSystem).toEqual([])
+    expect(res.byBusinessSystemRequests).toEqual([])
+    expect(res.freshness.status).toBe('backfilling')
+  })
+
+  test('pending：已归档数据照常按系统聚合（status=backfilling）', async () => {
+    const { repo, svc } = makeService()
+    repo.replaceDaily('2026-10-20', [fact('2026-10-20', 'c1', 'm1', { input: 30, output: 0, requests: 4 })], '2026-10-20T23:00:00.000Z')
+    const res = await svc.byBusinessSystem('30d')
+    expect(res.byBusinessSystem).toEqual([{ businessSystem: 'SysA', total: 30, system_id: 10 }])
+    expect(res.byBusinessSystemRequests).toEqual([{ businessSystem: 'SysA', total: 4, system_id: 10 }])
+    expect(res.freshness.status).toBe('backfilling')
   })
 })
