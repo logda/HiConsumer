@@ -167,3 +167,27 @@ CREATE TABLE IF NOT EXISTS usage_rollup_state (
   validation_detail        TEXT,                    -- JSON 校验摘要，禁止记录凭据/完整 PromQL
   updated_at               TEXT NOT NULL
 );
+
+-- 任务级执行历史（v4）：每次采集任务（bootstrap/scheduled/retry/manual）一行，
+-- 开始插 running、结束 finalize；孤儿 running 行由调度器启动时自愈。
+-- detail 为当次异常日快照 JSON（failedDates/unavailableDates 各 ≤10 + 总数），不被后续重建改写。
+CREATE TABLE IF NOT EXISTS usage_rollup_jobs (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_type    TEXT NOT NULL CHECK (job_type IN ('bootstrap','scheduled','retry','manual')),
+  actor       TEXT NOT NULL,              -- manual=管理员用户名（守卫 sub）；自动任务='system'
+  from_date   TEXT NOT NULL,              -- YYYY-MM-DD（tz 自然日）
+  to_date     TEXT NOT NULL,
+  total_days  INTEGER NOT NULL,
+  status      TEXT NOT NULL CHECK (status IN ('running','success','partial','failed')),
+  succeeded   INTEGER NOT NULL DEFAULT 0,
+  failed      INTEGER NOT NULL DEFAULT 0,
+  unavailable INTEGER NOT NULL DEFAULT 0,
+  error       TEXT,                       -- 终态错误文案（异常/部分失败摘要）
+  detail      TEXT,                       -- JSON 快照：{failedDates[≤10], failedTotal, unavailableDates[≤10], unavailableTotal}
+  started_at  TEXT NOT NULL,              -- UTC ISO
+  finished_at TEXT,                       -- UTC ISO；running 时为 NULL
+  updated_at  TEXT NOT NULL
+);
+
+-- 看板按开始时间倒序分页查询
+CREATE INDEX IF NOT EXISTS idx_rollup_jobs_started ON usage_rollup_jobs(started_at DESC);
