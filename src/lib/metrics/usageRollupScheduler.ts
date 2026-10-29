@@ -481,6 +481,8 @@ export class UsageRollupScheduler {
       // 断点续跑无缺口：区间内全部日已在台账 success，本次无待采日 → 视为回填成功而非「零成功=失败」
       // （否则 blocked 黏住态下每次重启都会累加一条「失败・无错误文案」伪行，与同次写入的状态表直接矛盾）；
       // 该路径 succeeded 记区间已覆盖天数 actualDays，与 total_days 对齐。
+      // 注意：noopResume 只保证本 job 区间内全 success；区间外（早于 start）的残留 failed 台账日仍会令状态表 blocked，
+      // 任务行不反映该成因（状态卡为唯一出口）——任务历史按采集层口径，不耦合影子校验与全局门控。
       const noopResume = hasRange && missingCount === 0 && failed === 0 && unavailable === 0
       this.finalizeJobSafe(jobId, {
         status: noopResume ? 'success' : this.jobStatus(succeeded, failed, unavailable),

@@ -756,8 +756,9 @@ describe('UsageRollupScheduler — 任务历史（usage_rollup_jobs）', () => {
     const { repo, jobs, scheduler } = makeScheduler(collector)
     await scheduler.runBootstrap()
     expect(jobs.countJobs({})).toBe(0)
-    // 正向对照：确认 bootstrap 真的跑完且区间为空（而非提前抛错造成空表假阴性）
+    // 正向对照：确认 bootstrap 真的跑完全程且区间为空（而非提前抛错造成空表假阴性）
     expect(repo.getState().actual_backfill_days).toBe(0)
+    expect(repo.getState().bootstrap_status).toBe('complete') // 默认 'pending'，只有走完正常分支才为 complete
     expect(collector.collectRangeCalls).toEqual([])
   })
 
@@ -787,7 +788,9 @@ describe('UsageRollupScheduler — 任务历史（usage_rollup_jobs）', () => {
     const { repo, jobs, scheduler } = makeScheduler(stubCollector()) // earliest='2026-09-13'
     seedSuccess(repo, dateSeq('2026-09-13', '2026-10-27')) // 区间内无缺口 → missing=[]、本次采集 0 日
     await scheduler.runBootstrap()
-    const row = jobs.listJobs(PAGE)[0]
+    const rows = jobs.listJobs(PAGE)
+    expect(rows).toHaveLength(1)
+    const row = rows[0]
     expect(row.status).toBe('success') // 一日未尝试不属 spec §4.2「全日失败或立即抛错」
     expect(row.error).toBeNull()
     expect(row.succeeded).toBe(45) // 区间已覆盖天数，与 total_days 对齐
