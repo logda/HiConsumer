@@ -215,7 +215,7 @@ export default function RollupJobsPage() {
 
       {runningState?.bootstrap_status === 'blocked' && (
         <div className="alert alert-warn" style={{ marginTop: 12 }}>
-          统计数据状态为 blocked（已禁止自动切换读日汇总，看板仍实时读取 Prometheus）：
+          统计数据状态为 blocked，看板仍实时读取 Prometheus：
           {runningState.last_error ?? '成因见「数据看板」页的统计数据状态卡'}。
           任务行只反映采集层结果，可能与状态表口径不同（如断点续跑无缺口时任务记成功而状态表仍 blocked）。
         </div>
@@ -355,9 +355,9 @@ function FragmentRow({ row, expanded, onToggle }: { row: JobRow; expanded: boole
                 0）。
               </div>
             )}
-            {(row.status === 'partial' || row.status === 'failed') && (
+            {row.job_type === 'manual' && (row.status === 'partial' || row.status === 'failed') && (
               <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
-                注：异常终态的「成功」计数取自采集进度，可能包含已处理的上游过期日（正常终态的三列互斥，不重叠）。
+                注：手工重建异常中断时，「成功」计数取自采集进度，可能包含已处理的上游过期日（正常终态与其余类型的三列互斥，不重叠）。
               </div>
             )}
           </td>
