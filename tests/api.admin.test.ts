@@ -22,6 +22,7 @@ import { GET as listExternalConsumers } from '@/app/api/admin/external-consumers
 import { POST as importExternalConsumer } from '@/app/api/admin/external-consumers/import/route'
 import { GET as publicSystems } from '@/app/api/systems/route'
 import { GET as rollupStatus } from '@/app/api/admin/metrics/rollups/status/route'
+import { GET as rollupJobs } from '@/app/api/admin/metrics/rollups/jobs/route'
 import { POST as rollupRebuild } from '@/app/api/admin/metrics/rollups/rebuild/route'
 import type { DailyUsageFact } from '@/lib/db/dailyUsage.repo'
 
@@ -863,11 +864,11 @@ describe('用量日汇总状态与手工重建（rollups）', () => {
     const deps = getDeps()
     const tk = await token()
     const url = 'http://x/api/admin/metrics/rollups/rebuild'
-    const calls: { from: string; to: string }[] = []
+    const calls: { from: string; to: string; actor: string }[] = []
     const real = deps.usageRollupScheduler.triggerRebuild.bind(deps.usageRollupScheduler)
     try {
-      deps.usageRollupScheduler.triggerRebuild = ((from: string, to: string) => {
-        calls.push({ from, to })
+      deps.usageRollupScheduler.triggerRebuild = ((from: string, to: string, actor: string) => {
+        calls.push({ from, to, actor })
         return { accepted: true }
       }) as typeof real
       const r = await rollupRebuild(authed(url, 'POST', tk, { from: '2026-10-01', to: '2026-10-20' }))
@@ -875,7 +876,8 @@ describe('用量日汇总状态与手工重建（rollups）', () => {
       const body = await r.json()
       expect(body.accepted).toBe(true)
       expect(body.state).toHaveProperty('bootstrap_status')
-      expect(calls).toEqual([{ from: '2026-10-01', to: '2026-10-20' }])
+      // actor 为 admin 守卫返回的用户名（写入任务历史行）
+      expect(calls).toEqual([{ from: '2026-10-01', to: '2026-10-20', actor: 'admin' }])
 
       deps.usageRollupScheduler.triggerRebuild = (() => ({ accepted: false, reason: 'busy' })) as typeof real
       const busy = await rollupRebuild(authed(url, 'POST', tk, { from: '2026-10-01', to: '2026-10-20' }))
@@ -884,5 +886,109 @@ describe('用量日汇总状态与手工重建（rollups）', () => {
     } finally {
       deps.usageRollupScheduler.triggerRebuild = real // 断言失败也不泄漏 stub 给后续用例
     }
+  })
+})
+
+describe('任务历史查询（rollups/jobs）', () => {
+  const url = 'http://x/api/admin/metrics/rollups/jobs'
+
+  /** 种子三行：manual(T01,partial) / manual(T02,running) / scheduled(T03,running)，返回各自 id。 */
+  function seedJobs(deps: Deps) {
+    const a = deps.rollupJobs.insertRunning({
+      jobType: 'manual',
+      actor: 'admin',
+      from: '2026-10-01',
+      to: '2026-10-05',
+      totalDays: 5,
+      startedAt: '2026-10-28T01:00:00.000Z',
+    })
+    const b = deps.rollupJobs.insertRunning({
+      jobType: 'manual',
+      actor: 'admin',
+      from: '2026-10-10',
+      to: '2026-10-12',
+      totalDays: 3,
+      startedAt: '2026-10-28T02:00:00.000Z',
+    })
+    const c = deps.rollupJobs.insertRunning({
+      jobType: 'scheduled',
+      actor: 'system',
+      from: '2026-10-21',
+      to: '2026-10-27',
+      totalDays: 7,
+      startedAt: '2026-10-28T03:00:00.000Z',
+    })
+    deps.rollupJobs.finalize(a, {
+      status: 'partial',
+      succeeded: 3,
+      failed: 2,
+      unavailable: 0,
+      error: '手工重建有 2 日采集失败',
+      detail: { failedDates: ['2026-10-02'], failedTotal: 1, unavailableDates: [], unavailableTotal: 0 },
+      finishedAt: '2026-10-28T01:10:00.000Z',
+    })
+    return { a, b, c }
+  }
+
+  test('GET rollups/jobs：未授权→401', async () => {
+    expect((await rollupJobs(asReq(new Request(url, { method: 'GET' })))).status).toBe(401)
+  })
+
+  test('GET rollups/jobs：种子 3 行 → 200 {items,total,page,pageSize} 按 started_at DESC', async () => {
+    const deps = getDeps()
+    const { a, b, c } = seedJobs(deps)
+    const tk = await token()
+    const r = await rollupJobs(authed(url, 'GET', tk))
+    expect(r.status).toBe(200)
+    const body = await r.json()
+    expect(body.total).toBe(3)
+    expect(body.page).toBe(1)
+    expect(body.pageSize).toBe(20)
+    expect(body.items.map((x: any) => x.id)).toEqual([c, b, a]) // started_at DESC
+    expect(body.items[0].started_at).toBe('2026-10-28T03:00:00.000Z')
+    // detail 保持 JSON 字符串（Task 5 UI 自行 parse）
+    const partial = body.items.find((x: any) => x.id === a)
+    expect(typeof partial.detail).toBe('string')
+    expect(JSON.parse(partial.detail).failedDates).toEqual(['2026-10-02'])
+    expect(partial.status).toBe('partial')
+    expect(partial.error).toBe('手工重建有 2 日采集失败')
+  })
+
+  test('GET rollups/jobs：type/status 过滤', async () => {
+    const deps = getDeps()
+    seedJobs(deps)
+    const tk = await token()
+    const byType = await (await rollupJobs(authed(`${url}?type=manual`, 'GET', tk))).json()
+    expect(byType.total).toBe(2)
+    expect(byType.items.every((x: any) => x.job_type === 'manual')).toBe(true)
+    const byStatus = await (await rollupJobs(authed(`${url}?status=partial`, 'GET', tk))).json()
+    expect(byStatus.total).toBe(1)
+    expect(byStatus.items[0].job_type).toBe('manual')
+    const both = await (await rollupJobs(authed(`${url}?type=scheduled&status=partial`, 'GET', tk))).json()
+    expect(both.total).toBe(0)
+    expect(both.items).toEqual([])
+  })
+
+  test('GET rollups/jobs：非法 type/status/page/pageSize → 400', async () => {
+    const tk = await token()
+    for (const qs of ['?type=xx', '?status=yy', '?page=0', '?page=abc', '?pageSize=0', '?page=1.5']) {
+      const r = await rollupJobs(authed(`${url}${qs}`, 'GET', tk))
+      expect(r.status, qs).toBe(400)
+      expect(await r.json()).toHaveProperty('error')
+    }
+  })
+
+  test('GET rollups/jobs：pageSize>100 夹取；page/pageSize 翻页取第 2 新行', async () => {
+    const deps = getDeps()
+    const { a, b, c } = seedJobs(deps)
+    const tk = await token()
+    const clamped = await (await rollupJobs(authed(`${url}?pageSize=500`, 'GET', tk))).json()
+    expect(clamped.pageSize).toBe(100)
+    expect(clamped.total).toBe(3)
+    const page2 = await (await rollupJobs(authed(`${url}?page=2&pageSize=1`, 'GET', tk))).json()
+    expect(page2.page).toBe(2)
+    expect(page2.pageSize).toBe(1)
+    expect(page2.total).toBe(3)
+    expect(page2.items.map((x: any) => x.id)).toEqual([b]) // 排序 c,b,a 的第 2 行
   })
 })
