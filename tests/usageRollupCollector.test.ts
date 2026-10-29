@@ -181,34 +181,57 @@ describe('UsageRollupCollector', () => {
     expect(await collector.earliestRecoverableDate()).toBe('2026-09-13')
   })
 
-  test('collectRange 分块采集 matrix，桶结束回标为 usage_date，逐日 replaceDaily', async () => {
-    // bucketEnd(usageDate) = 该 usageDate 桶结束时刻 = 次日 tz 零点（Asia/Shanghai=UTC+8 → usageDate T16:00Z）。
-    const bucketEnd = (usageDate: string) => Math.floor(new Date(`${usageDate}T16:00:00.000Z`).getTime() / 1000)
-    const matrix = (vals: [string, string][]) => ({
-      resultType: 'matrix',
-      result: [{ metric: { ai_consumer: 'c1', ai_model: 'm1' }, values: vals.map(([d, v]) => [bucketEnd(d), v] as [number, string]) }],
-    })
-    const prom = fakeProm({
-      // usage_date 10-26 input=10/count=1；usage_date 10-27 input=20/count=2
-      [M_INPUT]: matrix([
-        ['2026-10-26', '10'],
-        ['2026-10-27', '20'],
-      ]),
-      [M_COUNT]: matrix([
-        ['2026-10-26', '1'],
-        ['2026-10-27', '2'],
-      ]),
-    })
+  test('collectRange 逐日即时查询：N 天 × 5 次 query（非 queryRange），逐日 replaceDaily', async () => {
+    const prom = fakeProm({}) // 空 vector → 每日零数据日 success
     const { repo, collector } = makeCollector(prom)
-    const res = await collector.collectRange('2026-10-26', '2026-10-27')
-    expect(res.succeeded).toBe(2)
-    expect(res.failed).toBe(0)
-    expect(res.unavailable).toBe(0)
-    expect(repo.getRun('2026-10-26')!.status).toBe('success')
+    const res = await collector.collectRange('2026-10-20', '2026-10-27')
+    expect(res).toEqual({ succeeded: 8, failed: 0, unavailable: 0 })
+    // 8 天 × 5 指标 = 40 次即时查询；不再发任何 query_range（queryRange 会记录 time 为 'start..end@step' 形态）
+    expect(prom.calls.length).toBe(8 * 5)
+    expect(prom.calls.every((c) => /^\d{4}-\d{2}-\d{2}T16:00:00\.000Z$/.test(c.time ?? ''))).toBe(true)
+    // 每日求值时刻 = 次日 tz 零点（Asia/Shanghai=UTC+8）：首日 10-20 → 2026-10-20T16:00Z（=10-21 零点）
+    expect(prom.calls[0].time).toBe('2026-10-20T16:00:00.000Z')
+    expect(repo.getRun('2026-10-20')!.status).toBe('success')
     expect(repo.getRun('2026-10-27')!.status).toBe('success')
-    // 10-26 input=10, 10-27 input=20
-    expect(repo.sumWindow('2026-10-26', '2026-10-26').input).toBe(10)
-    expect(repo.sumWindow('2026-10-27', '2026-10-27').input).toBe(20)
+  })
+
+  test('Review Focus：单日查询抛错只影响该日，其余日照常成功', async () => {
+    const prom = {
+      calls: [] as { promql: string; time?: string }[],
+      query: async (promql: string, time?: string) => {
+        prom.calls.push({ promql, time })
+        // 10-24 的求值时刻（次日 10-25 tz 零点 = 2026-10-24T16:00Z）抛错，模拟单日超时/故障
+        if (time === '2026-10-24T16:00:00.000Z') throw new Error('boom')
+        return { resultType: 'vector', result: [] } as never
+      },
+      // 逐日化后采集不应再发 query_range
+      queryRange: async () => {
+        throw new Error('queryRange 不应被调用')
+      },
+    }
+    const { repo, collector } = makeCollector(prom)
+    const res = await collector.collectRange('2026-10-20', '2026-10-27')
+    expect(res).toEqual({ succeeded: 7, failed: 1, unavailable: 0 })
+    expect(repo.getRun('2026-10-24')!.status).toBe('failed')
+    expect(repo.getRun('2026-10-24')!.last_error).toContain('boom')
+    expect(repo.getRun('2026-10-23')!.status).toBe('success')
+    expect(repo.getRun('2026-10-27')!.status).toBe('success')
+  })
+
+  test('Review Focus：replaceDaily 自身抛错（DB 故障）→ 该日记 failed、循环不阻断', async () => {
+    const prom = fakeProm({})
+    const { repo, collector } = makeCollector(prom)
+    const orig = repo.replaceDaily.bind(repo)
+    ;(repo as unknown as { replaceDaily: typeof orig }).replaceDaily = (d, facts, at) => {
+      if (d === '2026-10-22') throw new Error('sqlite down')
+      return orig(d, facts, at)
+    }
+    const res = await collector.collectRange('2026-10-20', '2026-10-27')
+    expect(res).toEqual({ succeeded: 7, failed: 1, unavailable: 0 })
+    expect(repo.getRun('2026-10-22')!.status).toBe('failed')
+    expect(repo.getRun('2026-10-22')!.last_error).toContain('sqlite down')
+    expect(repo.getRun('2026-10-21')!.status).toBe('success')
+    expect(repo.getRun('2026-10-27')!.status).toBe('success')
   })
 
   test('collectRange 早于可恢复边界的日期 → source_unavailable，不查询', async () => {

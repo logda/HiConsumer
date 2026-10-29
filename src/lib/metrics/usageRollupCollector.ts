@@ -8,7 +8,7 @@
 import type { PromData } from './prometheusClient'
 import { M_INPUT, M_OUTPUT, M_COUNT, M_SERVICE, M_FIRST, type PromPort } from './metricsService'
 import type { DailyUsageFact, DailyUsageRepo } from '../db/dailyUsage.repo'
-import { DAY_MS, zonedMidnightIso, zonedDateOf, addDays, dateSeq, windowDays } from './usageDates'
+import { zonedMidnightIso, zonedDateOf, addDays, dateSeq, windowDays } from './usageDates'
 
 /** 上游保留期探测器：返回可恢复天数；不可探测（版本不支持/失败）→ null。 */
 export interface RetentionProbe {
@@ -74,7 +74,8 @@ type NumericFields = Pick<
 /** 未知/空白 label 归一桶，与 metricsService.vectorPairs 保持一致口径。 */
 const UNKNOWN = '未知'
 
-const BLOCK_DAYS = 31
+/** 逐日采集的并发上限：即时查询很轻，但避免极端长区间对 Prometheus 瞬时压力过大。 */
+const RANGE_CONCURRENCY = 2
 
 /** 生成单日按 (ai_consumer, ai_model) 分组的 increase[1d] 表达式。 */
 export function buildRollupExpr(metric: string): string {
@@ -166,8 +167,8 @@ export class UsageRollupCollector {
 
   /**
    * 采集闭区间 [fromDate,toDate]：早于可恢复边界的日期直接标记 source_unavailable（不查询、不删除已有事实）；
-   * 其余按 31 天分块，块内 5 指标 queryRange(step='1d') 并行、块间串行；matrix 桶结束回标为 usage_date，
-   * 逐日 replaceDaily（无数据的日期写零数据日 success，保证台账完整）。onProgress 报告已处理天数。
+   * 其余日期限并发逐日 collectDay（即时查询，与 reconcile cron 同形态）——失败隔离到单日、不阻断其余日期
+   * （无数据的日期写零数据日 success，保证台账完整）。onProgress 报告已处理天数（total 含 source_unavailable 日）。
    */
   async collectRange(
     fromDate: string,
@@ -202,65 +203,27 @@ export class UsageRollupCollector {
       }
     }
 
-    for (let i = 0; i < effective.length; i += BLOCK_DAYS) {
-      const block = effective.slice(i, i + BLOCK_DAYS)
-      const d0 = block[0]
-      const d1 = block[block.length - 1]
-      // 桶结束时刻范围：d0 的桶结束=次日零点(d0+1)，d1 的桶结束=d1+1 零点。
-      const startIso = zonedMidnightIso(addDays(d0, 1), this.deps.tz)
-      const endIso = zonedMidnightIso(addDays(d1, 1), this.deps.tz)
-
-      let results: PromData[]
-      try {
-        results = await Promise.all(
-          METRICS.map((mf) => this.deps.prom.queryRange(buildRollupExpr(mf.metric), startIso, endIso, '1d')),
-        )
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e)
-        const nowIso = this.deps.now().toISOString()
-        for (const d of block) {
-          this.deps.repo.markRunFailed(d, 'failed', msg, nowIso)
-          failed++
-          tick()
-        }
-        continue
-      }
-
-      // usageDate → (consumer,model) → 事实
-      const byDate = new Map<string, Map<string, DailyUsageFact>>()
-      results.forEach((data, mi) => {
-        const field = METRICS[mi].field
-        for (const s of data?.result ?? []) {
-          const consumer = s.metric?.ai_consumer || UNKNOWN
-          const model = s.metric?.ai_model || UNKNOWN
-          const key = pairKey(consumer, model)
-          for (const [ts, val] of s.values ?? []) {
-            // ts 为桶结束（次日 tz 零点）→ usage_date = tz(ts - 1d)
-            const usageDate = zonedDateOf(Number(ts) * 1000 - DAY_MS, this.deps.tz)
-            let dayMap = byDate.get(usageDate)
-            if (!dayMap) {
-              dayMap = new Map()
-              byDate.set(usageDate, dayMap)
-            }
-            const f = dayMap.get(key) ?? zeroFact(usageDate, consumer, model)
-            f[field] += toNum(val)
-            dayMap.set(key, f)
-          }
-        }
-      })
-
-      for (const d of block) {
-        const facts = [...(byDate.get(d)?.values() ?? [])]
+    // 限并发逐日采集：worker 从共享游标取下一天；任意单日失败只记该日 failed，绝不阻断其余日期。
+    let cursor = 0
+    const runOne = async (): Promise<void> => {
+      for (let i = cursor; i < effective.length; i = cursor) {
+        cursor++
+        const d = effective[i]
         try {
-          this.deps.repo.replaceDaily(d, facts, this.deps.now().toISOString())
+          await this.collectDay(d) // 查询失败时 collectDay 内部已 markRunFailed 并 rethrow
           succeeded++
         } catch (e) {
+          // collectDay 只在查询失败时记账；replaceDaily 等后续异常由这里补记（覆写同状态，幂等）。
           this.deps.repo.markRunFailed(d, 'failed', e instanceof Error ? e.message : String(e), this.deps.now().toISOString())
           failed++
+        } finally {
+          tick()
         }
-        tick()
       }
     }
+    await Promise.all(
+      Array.from({ length: Math.min(RANGE_CONCURRENCY, effective.length) }, () => runOne()),
+    )
 
     return { succeeded, failed, unavailable }
   }
