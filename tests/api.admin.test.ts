@@ -838,6 +838,8 @@ describe('用量日汇总状态与手工重建（rollups）', () => {
     expect(body.bootstrap_status).toBe('pending') // 新库惰性初始状态
     expect(body.data_through).toBe('2026-10-27')
     expect(body).toHaveProperty('configured_backfill_days')
+    // 「近 N 天」结束日锚点：tz 下昨日（测试用真实时钟，仅断言格式不硬编码日期）
+    expect(body.rebuild_to).toMatch(/^\d{4}-\d{2}-\d{2}$/)
   })
 
   test('POST rollups/rebuild：未授权→401；非法 body/日期/范围→400', async () => {

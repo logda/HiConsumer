@@ -78,6 +78,11 @@ beforeEach(() => {
   scheduleMock.mockClear()
 })
 
+test('rebuildTo：返回 tz 下昨日作为「近 N 天」结束日锚点', () => {
+  const { scheduler } = makeScheduler(stubCollector())
+  expect(scheduler.rebuildTo()).toBe('2026-10-27') // FIXED_NOW 在 tz 下 today=2026-10-28
+})
+
 describe('UsageRollupScheduler — 调度注册', () => {
   test('start() 注册结算与重试两个 cron，均带 timezone', () => {
     const { scheduler } = makeScheduler(stubCollector())

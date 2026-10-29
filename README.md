@@ -227,7 +227,7 @@ kubectl logs -l app=higress-consumer-portal | grep usage-rollup  # 应见 "[usag
 - `POST /api/admin/consumers/[id]/grants/[grantId]/revoke` — 管理员紧急撤销单模型权限 `{reason?}`，走同一授权变更服务生成撤销单+前后快照；无有效权限→409。
 - `GET /api/admin/consumers/[id]/metrics?window=&granularity=` — 单系统用量视图 `{summary, byModel, timeseries, monthSeries, freshness}`（各序列含 Token 与调用量 `requests`；`freshness` 标注数据新鲜度与可归档起始）。`window` 默认 `30d`；`granularity` 仅 `day|week|month`（默认 day，**`hour` 返回 400**）；`start/end` 已废弃忽略。bootstrap complete 后读 SQLite 日汇总，否则回退实时 Prometheus；参数非法→400、live 回退期 Prometheus 异常→502、其余→500。
 - `GET /api/admin/metrics/global?window=&granularity=` — 整体看板用量，契约与单系统一致（`{summary, byModel, timeseries, monthSeries, freshness}`、同 window/granularity/错误码口径）。
-- `GET /api/admin/metrics/rollups/status` — 用量日汇总单行状态（看板「统计数据状态」卡数据源）：`bootstrap_status`（pending/running/blocked/complete）、数据截至/可归档起始、来源保留期+模式、回填配置、当前任务进度、最后成功/错误、校验详情、更新时间。
+- `GET /api/admin/metrics/rollups/status` — 用量日汇总单行状态（看板「统计数据状态」卡数据源）：`bootstrap_status`（pending/running/blocked/complete）、数据截至/可归档起始、来源保留期+模式、回填配置、当前任务进度、最后成功/错误、校验详情、更新时间，另附 `rebuild_to`（tz 下昨日，管理卡「近 N 天」换算 from/to 的结束日锚点）。
 - `POST /api/admin/metrics/rollups/rebuild` — 手工重建指定区间日汇总 `{from,to}`（`YYYY-MM-DD`）：受理→202（fire-and-forget，附当前状态行）、已有任务运行→409、日历日/跨度≤366/结束≤昨日(tz) 校验失败→400。重建成功后重新影子校验、通过则恢复自动读日汇总（含 blocked→complete 恢复）。
 - `GET /api/admin/grants/failed` — 待补偿/失败的同步项（含 consumer_name/model_key/route_name/system）。
 - `POST /api/admin/grants/retry` — 触发统一同步服务处理全部待办，返回 SyncResult。

@@ -2,13 +2,15 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
+import { addDays } from '@/lib/metrics/usageDates'
 import { adminApi, ApiError, clearToken } from './api'
 
 /**
  * 统计数据状态卡（管理端诊断 + 手工重建，spec §8.1/§10/§12.2）：
  * - 读 `GET /api/admin/metrics/rollups/status` 展示 bootstrap 进度、数据截至/可归档起始、来源保留期、
- *   当前任务进度与最后错误；有任务在跑时每 5s 轮询刷新。
- * - 两个日期 input +「开始重建」→ `POST /api/admin/metrics/rollups/rebuild`：受理（202）后刷新并提示，
+ *   当前任务进度（含百分比）与最后错误；有任务在跑时每 5s 轮询刷新。
+ * - 重建表单仅「近 N 天」一种模式：预设 5/15/30 + 自定义天数输入，按 status 带回的 rebuild_to 锚点
+ *   换算为截止昨日的 from/to 区间→ `POST /api/admin/metrics/rollups/rebuild` {from,to}：受理（202）后刷新并提示，
  *   忙（409）提示「已有任务运行中」，其余 400 给出校验规则提示。日期/跨度/tz 昨日校验全在服务端（单一口径）。
  * - 401 复用 adminApi + clearToken + 跳登录（与其余管理端组件一致）。
  */
@@ -34,6 +36,8 @@ interface RollupState {
   last_error: string | null
   validation_detail: string | null
   updated_at: string
+  /** 「近 N 天」换算锚点：tz 下昨日（服务端计算，见 scheduler.rebuildTo）。 */
+  rebuild_to: string
 }
 
 const BOOTSTRAP_LABEL: Record<BootstrapStatus, string> = {
@@ -55,6 +59,10 @@ const JOB_LABEL: Record<JobType, string> = {
   reconcile: '近 7 日重算',
   manual: '手工重建',
 }
+/** 「近 N 天」预设天数：覆盖周/双周/月的常用重建跨度，另可自定义输入。 */
+const RECENT_DAY_PRESETS = [5, 15, 30]
+/** 单次重建天数上限：与服务器 triggerRebuild 跨度校验同口径（客户端仅快速反馈）。 */
+const MAX_REBUILD_DAYS = 366
 /** 重建被拒（400）时的规则提示：服务端 triggerRebuild 的校验口径（日历日/跨度≤366/结束≤昨日/起止顺序）。 */
 const REBUILD_REJECT_HINT = '重建请求被拒绝：日期须为合法日历日、起始不晚于结束、跨度 ≤366 天，且结束日期不晚于昨日。'
 
@@ -79,8 +87,8 @@ export function RollupStatusCard() {
   const router = useRouter()
   const [state, setState] = useState<RollupState | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [from, setFrom] = useState('')
-  const [to, setTo] = useState('')
+  // 重建区间仅「近 N 天」一种选择方式：预设 + 自定义天数，按服务端锚点换算 from/to。
+  const [days, setDays] = useState('30')
   const [submitting, setSubmitting] = useState(false)
   const [notice, setNotice] = useState<Notice | null>(null)
 
@@ -117,18 +125,23 @@ export function RollupStatusCard() {
     return () => clearInterval(t)
   }, [running, load])
 
+  // 「近 N 天」预览区间：结束=服务端锚点（tz 昨日），起始=结束-N+1；天数非法或状态未加载时为 null。
+  const daysNum = Number(days)
+  const daysValid = Number.isInteger(daysNum) && daysNum >= 1 && daysNum <= MAX_REBUILD_DAYS
+  const recentFrom = daysValid && state ? addDays(state.rebuild_to, -(daysNum - 1)) : null
+
   const submitRebuild = useCallback(async () => {
     setNotice(null)
-    if (!from || !to) {
-      setNotice({ level: 'warn', text: '请填写重建的起止日期。' })
+    if (!daysValid) {
+      setNotice({ level: 'warn', text: `天数须为 1~${MAX_REBUILD_DAYS} 的整数。` })
       return
     }
-    // 客户端仅做「起止顺序」快速反馈，与服务端 triggerRebuild 的 invalid_range 同口径；
-    // 日历日/跨度≤366/结束≤昨日等完整校验仍以服务端为准（单一口径，不在此重复实现）。
-    if (from > to) {
-      setNotice({ level: 'warn', text: '起始日期不能晚于结束日期。' })
+    if (!state) {
+      setNotice({ level: 'warn', text: '状态尚未加载，无法换算重建区间，请稍后重试。' })
       return
     }
+    const from = addDays(state.rebuild_to, -(daysNum - 1))
+    const to = state.rebuild_to
     setSubmitting(true)
     try {
       await adminApi<{ accepted: boolean }>('/api/admin/metrics/rollups/rebuild', {
@@ -154,14 +167,15 @@ export function RollupStatusCard() {
     } finally {
       setSubmitting(false)
     }
-  }, [from, to, load, router])
+  }, [daysValid, daysNum, state, load, router])
 
-  // 当前任务进度文案（无任务则 null）：类型 + 已完成/总日数 + 区间。
+  // 当前任务进度文案（无任务则 null）：类型 + 已完成/总日数（含百分比） + 区间。
   let jobText: string | null = null
   if (state?.current_job_type) {
     const parts = [JOB_LABEL[state.current_job_type]]
     if (state.job_completed_days != null && state.job_total_days != null) {
-      parts.push(`${state.job_completed_days}/${state.job_total_days} 日`)
+      const pct = state.job_total_days > 0 ? Math.round((state.job_completed_days / state.job_total_days) * 100) : 0
+      parts.push(`${state.job_completed_days}/${state.job_total_days} 日（${pct}%）`)
     }
     jobText = parts.join(' ')
     if (state.job_from && state.job_to) jobText += `（${state.job_from} ~ ${state.job_to}）`
@@ -249,17 +263,41 @@ export function RollupStatusCard() {
 
           <div style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid #eef0f3' }}>
             <div className="field-hint" style={{ marginBottom: 8 }}>
-              手工重建指定日期区间的日汇总（结束日期不晚于昨日，跨度 ≤366 天）。重建成功后将重新影子校验，通过则恢复自动读取日汇总。
+              手工重建近 N 天的日汇总（截止昨日，跨度 ≤366 天）。重建成功后将重新影子校验，通过则恢复自动读取日汇总。
             </div>
-            <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              {RECENT_DAY_PRESETS.map((n) => (
+                <button
+                  key={n}
+                  className={days === String(n) ? 'btn btn-sm' : 'btn-ghost btn-sm'}
+                  onClick={() => setDays(String(n))}
+                  disabled={submitting}
+                >
+                  近 {n} 天
+                </button>
+              ))}
               <label style={{ margin: 0 }}>
-                起{' '}
-                <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} disabled={submitting} />
+                自定义天数{' '}
+                <input
+                  type="number"
+                  min={1}
+                  max={MAX_REBUILD_DAYS}
+                  step={1}
+                  value={days}
+                  onChange={(e) => setDays(e.target.value)}
+                  disabled={submitting}
+                  style={{ width: 90 }}
+                />
               </label>
-              <label style={{ margin: 0 }}>
-                止{' '}
-                <input type="date" value={to} onChange={(e) => setTo(e.target.value)} disabled={submitting} />
-              </label>
+            </div>
+            <div className="field-hint" style={{ marginTop: 8 }}>
+              {state == null
+                ? '状态加载中…'
+                : daysValid
+                  ? `将重建 ${recentFrom} ~ ${state.rebuild_to}，含两端共 ${daysNum} 个闭合日（结束日为服务器时区昨日）。`
+                  : `天数须为 1~${MAX_REBUILD_DAYS} 的整数。`}
+            </div>
+            <div style={{ marginTop: 8 }}>
               <button className="btn btn-sm" onClick={() => void submitRebuild()} disabled={submitting}>
                 {submitting ? '提交中…' : '开始重建'}
               </button>

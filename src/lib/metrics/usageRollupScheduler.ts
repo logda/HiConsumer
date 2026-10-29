@@ -129,6 +129,15 @@ export class UsageRollupScheduler {
     if (this.rebuildTask) await this.rebuildTask
   }
 
+  /**
+   * 手工重建「近 N 天」的结束日锚点 = tz 下昨日（最近闭合自然日）。
+   * 随 status 一并返回，供管理卡按服务端时区把天数换算为 from/to 区间，
+   * 避免管理员浏览器本地时区与 TIMEZONE 不一致使区间越过「结束≤昨日」校验。
+   */
+  rebuildTo(): string {
+    return addDays(this.today(), -1)
+  }
+
   // ---- 内部日期锚点 ----
 
   private today(): string {
