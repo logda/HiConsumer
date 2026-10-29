@@ -31,12 +31,12 @@
 src/
 ├─ app/                    # Next.js App Router
 │  ├─ (根 page.tsx)         # 申请门户（免登填表 + 公开申请记录看板）
-│  ├─ admin/               # 管理端页面（login / dashboard / systems / models / consumers）
+│  ├─ admin/               # 管理端页面（login / dashboard / rollups / systems / models / consumers）
 │  ├─ api/                 # Route Handlers（薄适配层，共享 Zod schema 前后端一致校验）
 │  └─ components/          # recharts 图表与面板组件
 ├─ lib/
 │  ├─ config.ts            # 环境变量加载 + fail-fast 校验
-│  ├─ db/                  # better-sqlite3 连接、schema.sql、各 *.repo.ts
+│  ├─ db/                  # better-sqlite3 连接、schema.sql、各 *.repo.ts（含 rollupJobs.repo.ts 任务级执行历史）
 │  ├─ auth/                # adminRoute.ts / guard.ts（JWT 守卫）
 │  ├─ services/            # applicationService / routeGrantService / consistencyChecker / identity / authService / usageQueryService（看板用量读取）
 │  ├─ higress/consoleClient.ts  # 封装 /v1/consumers 与 /v1/ai/routes，Basic Auth
@@ -119,11 +119,11 @@ make clean                 # 清理 .next 与 dist
 ## 关键约定与陷阱
 
 - **审批与同步解耦**：审批结果、权限更新、待办标记、审计在同一 SQLite 事务提交；网络请求不在事务内。同步开通失败不退回待审批、不删已批记录，界面提供重试入口（`POST /api/admin/grants/retry`）。
-- **schema 版本守卫**：`openDb` 读 `PRAGMA user_version`（当前要求 `REQUIRED_SCHEMA_VERSION=3`），全新库执行 `schema.sql` 建表并写 `user_version=3`；`user_version=1/2` 的旧库→**自动幂等迁移至 v3**（v1→v2 加 `origin` 列、v2→v3 加 `daily_usage_rollups`/`usage_rollup_runs`/`usage_rollup_state` 三表，数据保留、无需换库）；其余版本不匹配（含 v0 旧库、未来版本 >3）→ **抛「schema 版本不兼容」，不自动清空或破坏性升级**。破坏性迁移须切换新 SQLite 文件并保留备份。
+- **schema 版本守卫**：`openDb` 读 `PRAGMA user_version`（当前要求 `REQUIRED_SCHEMA_VERSION=4`），全新库执行 `schema.sql` 建表并写 `user_version=4`；`user_version=1/2/3` 的旧库→**自动幂等迁移至 v4**（v1→v2 加 `origin` 列、v2→v3 加 `daily_usage_rollups`/`usage_rollup_runs`/`usage_rollup_state` 三表、v3→v4 仅加 `usage_rollup_jobs` 任务历史表，数据保留、无需换库）；其余版本不匹配（含 v0 旧库、未来版本 >4）→ **抛「schema 版本不兼容」，不自动清空或破坏性升级**。破坏性迁移须切换新 SQLite 文件并保留备份。
 - **Key 交付安全**：审批响应与数据库均**不含明文 Key**（DB 仅存掩码）；明文只通过受保护接口 `GET /api/admin/consumers/[id]/credential` 按需揭示。公开看板剔除密钥与内部快照。
 - **一致性巡检**：`ConsistencyScheduler` 每 10 分钟以 DB 有效授权为期望态比对路由 `authConfig` 名单：本地有网关无→自动补写（自愈，失败降级告警）；网关有本地无的**未知身份仅告警不删除**。结果落 `audit_logs` `action='consistency_check'`。
 - **空名单默认拒绝**：`authConfig.enabled=true` 且 `allowedConsumers=[]` 时该模型对所有人 403。
-- **用量统计（T+1 日汇总）**：用量按 **T+1 日汇总落 SQLite**（`daily_usage_rollups`），看板只读日汇总，Prometheus 降为**采集源**；`UsageRollupScheduler`（内嵌单副本 cron）每日结算/近7日重算/缺口重试，首次启动 bootstrap 回填上游可恢复历史并经**影子校验**通过才置 `complete` 切换读源（未通过则 `blocked`、回退实时并告警，绝不静默切换）。可回溯左端（available_from）受上游 retention 限制（`METRICS_SOURCE_RETENTION_DAYS`，探测优先），早于该日不可恢复。管理端「统计数据状态」卡可查进度并对指定区间**手工重建**（结束≤昨日、跨度≤366 天，重建后重新影子校验，含 blocked→complete 恢复）。按**系统 ID** 聚合、用系统名展示；同时统计 Token 与调用量（请求数）；粒度日/周/月（**已移除小时**）。`ai_consumer` 标签值 == 本系统 `consumer_name`。
+- **用量统计（T+1 日汇总）**：用量按 **T+1 日汇总落 SQLite**（`daily_usage_rollups`），看板只读日汇总，Prometheus 降为**采集源**；`UsageRollupScheduler`（内嵌单副本 cron）每日结算/近7日重算/缺口重试，首次启动 bootstrap 回填上游可恢复历史并经**影子校验**通过才置 `complete` 切换读源（未通过则 `blocked`、回退实时并告警，绝不静默切换）。可回溯左端（available_from）受上游 retention 限制（`METRICS_SOURCE_RETENTION_DAYS`，探测优先），早于该日不可恢复。管理端「统计数据状态」卡可查进度并**手工重建**近 N 天（预设 5/15/30 + 自定义天数，服务端校验：结束≤昨日、跨度≤366 天，重建后重新影子校验，含 blocked→complete 恢复）。**任务级历史**见 `/admin/rollups`（`usage_rollup_jobs`：每次 bootstrap/scheduled/retry/manual 一行，含 actor、区间、成功/失败/过期计数、终态与异常日快照；写入 best-effort 不影响采集，孤儿 running 行启动自愈），仅作展示与排查，**不参与权限与读源判定**。按**系统 ID** 聚合、用系统名展示；同时统计 Token 与调用量（请求数）；粒度日/周/月（**已移除小时**）。`ai_consumer` 标签值 == 本系统 `consumer_name`。
 - **登录限流**：`/api/admin/login` 自身不做限流，生产**必须**在 Ingress/Higress 层叠加 TLS、访问控制与登录限流。
 
 ## PR 指南
