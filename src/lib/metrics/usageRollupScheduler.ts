@@ -367,13 +367,15 @@ export class UsageRollupScheduler {
     let hasRange = false
     let start = ''
     let yesterday = ''
+    let actualDays = 0
+    let missingCount = 0
     try {
       yesterday = addDays(this.today(), -1)
       const retention = await this.deps.collector.resolveRetention()
       const earliest = await this.deps.collector.earliestRecoverableDate()
       start = this.computeStart(earliest, yesterday)
       hasRange = start <= yesterday
-      const actualDays = hasRange ? daysInclusive(start, yesterday) : 0
+      actualDays = hasRange ? daysInclusive(start, yesterday) : 0
 
       // 空回填（actualDays=0）不落行；采集/校验/setState 逻辑与埋点无关，全部保持原样
       if (hasRange && actualDays > 0) {
@@ -406,6 +408,7 @@ export class UsageRollupScheduler {
 
       // 断点续跑：只对缺口区间回填，跳过已成功日；进度按整体口径累计（避免 job_completed>job_total）
       const missing = hasRange ? this.deps.repo.missingDates(start, yesterday) : []
+      missingCount = missing.length
       let offset = 0
       for (const run of contiguousRuns(missing)) {
         const base = offset
@@ -474,10 +477,14 @@ export class UsageRollupScheduler {
         )
       }
 
-      // 任务历史终态（采集层口径，不耦合影子校验结果：blocked 但采集全成仍记 success）
+      // 任务历史终态（采集层口径，不耦合影子校验结果：blocked 但采集全成仍记 success）。
+      // 断点续跑无缺口：区间内全部日已在台账 success，本次无待采日 → 视为回填成功而非「零成功=失败」
+      // （否则 blocked 黏住态下每次重启都会累加一条「失败・无错误文案」伪行，与同次写入的状态表直接矛盾）；
+      // 该路径 succeeded 记区间已覆盖天数 actualDays，与 total_days 对齐。
+      const noopResume = hasRange && missingCount === 0 && failed === 0 && unavailable === 0
       this.finalizeJobSafe(jobId, {
-        status: this.jobStatus(succeeded, failed, unavailable),
-        succeeded,
+        status: noopResume ? 'success' : this.jobStatus(succeeded, failed, unavailable),
+        succeeded: noopResume ? actualDays : succeeded,
         failed,
         unavailable,
         error:
@@ -549,17 +556,18 @@ export class UsageRollupScheduler {
    */
   private async runManualRebuild(fromDate: string, toDate: string, actor: string): Promise<void> {
     const nowIso = () => this.deps.now().toISOString()
-    const jobId = this.insertJobSafe({
-      jobType: 'manual',
-      actor,
-      from: fromDate,
-      to: toDate,
-      totalDays: daysInclusive(fromDate, toDate),
-      startedAt: nowIso(),
-    })
-    // 异常路径用：追踪 collectRange 进度回调报告的最后已完成天数
+    // jobId/doneDays 提升到 try 外：catch 也需对已落行的任务写终态（doneDays 为进度回调报告的最后已完成天数）
+    let jobId: number | null = null
     let doneDays = 0
     try {
+      jobId = this.insertJobSafe({
+        jobType: 'manual',
+        actor,
+        from: fromDate,
+        to: toDate,
+        totalDays: daysInclusive(fromDate, toDate),
+        startedAt: nowIso(),
+      })
       const total = daysInclusive(fromDate, toDate)
       this.deps.repo.setState(
         {

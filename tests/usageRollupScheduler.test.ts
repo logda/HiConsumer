@@ -706,10 +706,14 @@ describe('UsageRollupScheduler — 任务历史（usage_rollup_jobs）', () => {
   })
 
   test('5. retry 空转：目标集为空 → 不落行', async () => {
-    const { repo, jobs, scheduler } = makeScheduler(stubCollector())
+    const collector = stubCollector()
+    const { repo, jobs, scheduler } = makeScheduler(collector)
     seedSuccess(repo, dateSeq('2026-09-13', '2026-10-27')) // 覆盖全部潜在目标日
     await scheduler.runReconcile({ recomputeRecent: false })
     expect(jobs.countJobs({})).toBe(0)
+    // 正向对照：确认 reconcile 真的跑完（而非 insert 前提前抛错造成空表假阴性）
+    expect(collector.collectDayDates).toEqual([])
+    expect(repo.getState().last_error).toBeNull()
   })
 
   test('6. bootstrap：runBootstrap 落 bootstrap 行（actor=system，区间=earliest..昨日）', async () => {
@@ -749,9 +753,12 @@ describe('UsageRollupScheduler — 任务历史（usage_rollup_jobs）', () => {
 
   test('8. 空 bootstrap：actualDays=0（earliest>昨日）→ 不落行', async () => {
     const collector = stubCollector({ earliestRecoverableDate: async () => '2026-10-28' }) // =today → hasRange=false
-    const { jobs, scheduler } = makeScheduler(collector)
+    const { repo, jobs, scheduler } = makeScheduler(collector)
     await scheduler.runBootstrap()
     expect(jobs.countJobs({})).toBe(0)
+    // 正向对照：确认 bootstrap 真的跑完且区间为空（而非提前抛错造成空表假阴性）
+    expect(repo.getState().actual_backfill_days).toBe(0)
+    expect(collector.collectRangeCalls).toEqual([])
   })
 
   test('9. jobs 写入抛错不影响任务：throwing jobs stub → rebuild 照常完成、状态表照常', async () => {
@@ -774,5 +781,47 @@ describe('UsageRollupScheduler — 任务历史（usage_rollup_jobs）', () => {
     const st = repo.getState()
     expect(st.current_job_type).toBeNull()
     expect(st.last_error).toBeNull() // 采集成功，jobs 写失败被隔离
+  })
+
+  test('10. bootstrap 断点续跑无缺口（全台账 success）→ success 而非伪 failed（ledger Ruling）', async () => {
+    const { repo, jobs, scheduler } = makeScheduler(stubCollector()) // earliest='2026-09-13'
+    seedSuccess(repo, dateSeq('2026-09-13', '2026-10-27')) // 区间内无缺口 → missing=[]、本次采集 0 日
+    await scheduler.runBootstrap()
+    const row = jobs.listJobs(PAGE)[0]
+    expect(row.status).toBe('success') // 一日未尝试不属 spec §4.2「全日失败或立即抛错」
+    expect(row.error).toBeNull()
+    expect(row.succeeded).toBe(45) // 区间已覆盖天数，与 total_days 对齐
+    expect(row.total_days).toBe(45)
+    expect(repo.getState().bootstrap_status).toBe('complete') // 与状态表一致，不矛盾
+  })
+
+  test('11. finalize 抛错不影响任务：insert 正常、仅 finalize throw → rebuild 照常完成', async () => {
+    const db: DB = openDb(':memory:')
+    const repo = new DailyUsageRepo(db)
+    const real = new RollupJobsRepo(db)
+    // insert 走真仓储（行确实落下），仅 finalize 抛错 → 验证终态写入失败被隔离
+    const halfThrowing = {
+      insertRunning: (input: Parameters<RollupJobsRepo['insertRunning']>[0]) => real.insertRunning(input),
+      finalize: () => {
+        throw new Error('jobs finalize boom')
+      },
+      markOrphansFailed: () => 0,
+    }
+    const scheduler = new UsageRollupScheduler({
+      collector: stubCollector() as unknown as UsageRollupCollector,
+      repo,
+      jobs: halfThrowing as unknown as RollupJobsRepo,
+      tz: TZ,
+      now: FIXED_NOW,
+      configuredBackfillDays: 'auto',
+      live: liveStub,
+      validationWindow: 'month',
+    })
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27', 'admin').accepted).toBe(true)
+    await scheduler.waitIdle()
+    const st = repo.getState()
+    expect(st.current_job_type).toBeNull()
+    expect(st.last_error).toBeNull() // 采集成功，finalize 写失败被隔离
+    expect(real.listJobs(PAGE)[0].status).toBe('running') // 行已落但终态未写入（不报错、不影响任务）
   })
 })

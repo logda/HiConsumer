@@ -150,7 +150,7 @@ export function getDeps(): Deps {
     tz: config.timezone,
     now: () => new Date(),
     configuredBackfillDays: config.usageRollupBackfillDays,
-    live: metricsService, // 影子校验对比端口（R8：SchedulerDeps 七字段）
+    live: metricsService, // 影子校验对比端口
     validationWindow: '30d', // 覆盖看板主口径（dashboard 默认 30 天窗口）
   })
   const usageQueryService = new UsageQueryService({
