@@ -26,10 +26,10 @@ export interface TsPoint {
 /**
  * 数据新鲜度（与后端 usageQueryService.Freshness 同形）：驱动看板「数据截至 / 回填中 / 已阻断」状态条。
  * status：fresh（已归档且追上昨日）/ stale（采集落后，仍展示归档事实）/
- * live-bootstrap（历史回填中，暂展示实时数据）/ blocked（回填受阻、禁止自动切换，展示实时数据）。
+ * backfilling（历史回填中，展示已归档部分数据）/ blocked（回填受阻，展示已归档数据，透出原因）。
  */
 export interface Freshness {
-  status: 'fresh' | 'stale' | 'live-bootstrap' | 'blocked'
+  status: 'fresh' | 'stale' | 'backfilling' | 'blocked'
   dataThrough: string | null
   expectedThrough: string
   availableFrom: string | null
@@ -52,10 +52,10 @@ export function describeFreshness(f: Freshness): { level: FreshnessLevel; text: 
     case 'blocked':
       return {
         level: 'error',
-        text: `历史日汇总回填受阻，当前展示实时数据。${f.lastError ? `原因：${f.lastError}` : ''}`.trim(),
+        text: `历史日汇总回填受阻，当前展示已归档数据（截至 ${through}）。${f.lastError ? `原因：${f.lastError}` : ''}`.trim(),
       }
-    case 'live-bootstrap':
-      return { level: 'warn', text: `历史日汇总回填中，当前展示实时数据（预期截至 ${f.expectedThrough}）。` }
+    case 'backfilling':
+      return { level: 'warn', text: `历史日汇总回填中，当前展示已归档数据（截至 ${f.dataThrough ?? '暂无'}，预期截至 ${f.expectedThrough}）。` }
     case 'stale':
       return { level: 'warn', text: `数据截至 ${through}，落后于预期 ${f.expectedThrough}（采集延迟，展示已归档事实）${archivedTail}。` }
     case 'fresh':

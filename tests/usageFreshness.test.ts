@@ -33,22 +33,32 @@ describe('describeFreshness（看板数据新鲜度提示）', () => {
     expect(r.text).toContain('不可恢复')
   })
 
-  test('live-bootstrap → 黄色警示，标注回填中/展示实时数据', () => {
-    const r = describeFreshness({ ...base, status: 'live-bootstrap', dataThrough: null, availableFrom: null })
+  test('backfilling → 黄色警示，标注回填中/展示已归档数据', () => {
+    const r = describeFreshness({ ...base, status: 'backfilling', dataThrough: '2026-10-20', expectedThrough: '2026-10-28' })
     expect(r.level).toBe('warn')
-    expect(r.text).toContain('回填')
+    expect(r.text).toContain('回填中')
+    expect(r.text).toContain('2026-10-20')
   })
 
-  test('blocked 带 lastError → 红色警示（level error），透出阻断原因', () => {
-    const r = describeFreshness({ ...base, status: 'blocked', lastError: '影子校验未通过' })
+  test('backfilling 且 dataThrough=null → 文案含「暂无」，不出现 undefined', () => {
+    const r = describeFreshness({ ...base, status: 'backfilling', dataThrough: null, availableFrom: null })
+    expect(r.level).toBe('warn')
+    expect(r.text).toContain('暂无')
+    expect(r.text).not.toContain('undefined')
+  })
+
+  test('blocked 带 lastError → 红色警示（level error），透出阻断原因与已归档数据口径', () => {
+    const r = describeFreshness({ ...base, status: 'blocked', dataThrough: '2026-10-25', lastError: '影子校验未通过' })
     expect(r.level).toBe('error')
     expect(r.text).toContain('影子校验未通过')
+    expect(r.text).toContain('已归档数据')
   })
 
-  test('blocked 无 lastError → 仍 error，文案非空不崩溃', () => {
-    const r = describeFreshness({ ...base, status: 'blocked', lastError: null })
+  test('blocked 无 lastError → 仍 error，文案非空且不出现悬空「原因：」', () => {
+    const r = describeFreshness({ ...base, status: 'blocked', dataThrough: '2026-10-25', lastError: null })
     expect(r.level).toBe('error')
     expect(r.text.length).toBeGreaterThan(0)
+    expect(r.text).not.toContain('原因：')
   })
 
   test('stale 且 dataThrough 为 null → 用占位符「—」，不崩溃', () => {
