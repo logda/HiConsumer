@@ -13,6 +13,7 @@ import { ModelCatalogRepo } from './db/modelCatalog.repo'
 import { AuditRepo } from './db/audit.repo'
 import { GrantRepo } from './db/grants.repo'
 import { DailyUsageRepo } from './db/dailyUsage.repo'
+import { RollupJobsRepo } from './db/rollupJobs.repo'
 import { HigressConsoleClient } from './higress/consoleClient'
 import { PrometheusClient } from './metrics/prometheusClient'
 import { CachingPromClient } from './metrics/cachingProm'
@@ -51,6 +52,8 @@ export interface Deps {
   consistencyScheduler: ConsistencyScheduler
   /** 日汇总仓储：稳态看板读取的事实源（T+1 物化的 自然日 × consumer × model）。 */
   dailyUsage: DailyUsageRepo
+  /** 任务级执行历史仓储（usage_rollup_jobs）：重建记录看板读取的事实源。 */
+  rollupJobs: RollupJobsRepo
   /** 日汇总采集器：把 Prometheus 已闭合日 increase() 物化写入 dailyUsage（仅装配，由调度器驱动）。 */
   usageRollupCollector: UsageRollupCollector
   /** 日汇总调度器（仅构造，不启动）；由 instrumentation.register() start，并按 bootstrap_status 分流追赶入口（complete→runReconcile，否则→runBootstrap）。 */
@@ -127,6 +130,7 @@ export function getDeps(): Deps {
 
   // ---- 用量日汇总子系统（T+1 物化 Prometheus 已闭合日 → SQLite；看板稳态只读日汇总）----
   const dailyUsage = new DailyUsageRepo(db)
+  const rollupJobs = new RollupJobsRepo(db)
   // 保留期探测：优先探上游 runtimeinfo（不硬编码 retention，兼容上游后续调整），失败回退配置值。
   const retentionProbe = createPrometheusRetentionProbe(config.prometheusUrl)
   const usageRollupCollector = new UsageRollupCollector({
@@ -142,6 +146,7 @@ export function getDeps(): Deps {
   const usageRollupScheduler = new UsageRollupScheduler({
     collector: usageRollupCollector,
     repo: dailyUsage,
+    jobs: rollupJobs,
     tz: config.timezone,
     now: () => new Date(),
     configuredBackfillDays: config.usageRollupBackfillDays,
@@ -177,6 +182,7 @@ export function getDeps(): Deps {
     reaper,
     consistencyScheduler,
     dailyUsage,
+    rollupJobs,
     usageRollupCollector,
     usageRollupScheduler,
     usageQueryService,

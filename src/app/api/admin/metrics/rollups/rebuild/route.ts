@@ -4,6 +4,7 @@
  * 薄适配层：只做鉴权与 body 解析；日历日/跨度(≤366)/to≤昨日(tz)/并发忙校验全部集中在
  * scheduler.triggerRebuild（单一校验口径），按返回 reason 映射：busy→409，其余→400，受理→202。
  * 重建为 fire-and-forget 后台任务，响应携带当前状态行供管理卡立即展示（spec §10.2）。
+ * 触发者（g.admin 用户名）作为 actor 透传给调度器，记入任务历史行（usage_rollup_jobs）。
  */
 import { NextResponse } from 'next/server'
 import { getDeps } from '@/lib/deps'
@@ -28,7 +29,7 @@ export async function POST(request: Request): Promise<Response> {
     return NextResponse.json({ error: 'from/to 须为 YYYY-MM-DD 字符串' }, { status: 400 })
   }
 
-  const result = deps.usageRollupScheduler.triggerRebuild(from, to)
+  const result = deps.usageRollupScheduler.triggerRebuild(from, to, g.admin)
   if (result.accepted) {
     return NextResponse.json({ accepted: true, state: deps.usageRollupScheduler.status() }, { status: 202 })
   }

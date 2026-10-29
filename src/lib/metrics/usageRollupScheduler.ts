@@ -12,6 +12,7 @@
 import cron, { type ScheduledTask } from 'node-cron'
 import type { UsageRollupCollector, LiveSummaryPort } from './usageRollupCollector'
 import type { DailyUsageRepo, RollupState } from '../db/dailyUsage.repo'
+import type { RollupJobsRepo, RollupJobDetail } from '../db/rollupJobs.repo'
 import { addDays, zonedDateOf, daysInclusive, maxDateStr, contiguousRuns } from './usageDates'
 
 /** 每日 02:10（tz）结算昨日并重算最近闭合日。 */
@@ -34,6 +35,9 @@ function isValidDateStr(s: string): boolean {
 /** 失败日列表最多列出的个数；超出以「…等 N 日」截断，避免 last_error 无限膨胀。 */
 const MAX_LISTED_FAILED_DATES = 10
 
+/** 任务历史 detail 快照中每类异常日最多保存的日期个数（总数另存，spec §5.2）。 */
+const MAX_DETAIL_DATES = 10
+
 /**
  * 失败日列表文案（用于 last_error 诊断）：最多列 MAX_LISTED_FAILED_DATES 个日期，超出则截断并附总数，
  * 避免长期上游故障时单行状态列 / 状态卡整段渲染膨胀到数 KB。空列表返回空串。
@@ -47,6 +51,8 @@ function formatFailedDates(dates: string[]): string {
 export interface SchedulerDeps {
   collector: UsageRollupCollector
   repo: DailyUsageRepo
+  /** 任务级执行历史仓储（usage_rollup_jobs）；写入 best-effort，失败不影响采集任务本身。 */
+  jobs: RollupJobsRepo
   tz: string
   now: () => Date
   /** 回填目标：'auto' 回溯上游全部可恢复历史；N 只维护最近 N 个闭合日。 */
@@ -91,6 +97,8 @@ export class UsageRollupScheduler {
   /** 注册结算与重试两个 cron（均按 tz）；重复调用先停旧任务，避免热重载泄漏。 */
   start(): void {
     this.stop()
+    // 孤儿行自愈：上个进程中途被杀残留的 running 行标为 failed，看板不再永久「进行中」
+    this.finalizeOrphansSafe()
     const opts = { timezone: this.deps.tz }
     this.tasks.push(
       cron.schedule(
@@ -154,6 +162,88 @@ export class UsageRollupScheduler {
     return maxDateStr(earliest, addDays(yesterday, -(bf - 1)))
   }
 
+  // ---- 任务历史（usage_rollup_jobs）写入助手：全部 best-effort，失败只记日志绝不影响采集任务 ----
+
+  /** 插入 running 行；写失败返回 null（后续 finalizeJobSafe 对 null 直接跳过）。 */
+  private insertJobSafe(input: {
+    jobType: 'bootstrap' | 'scheduled' | 'retry' | 'manual'
+    actor: string
+    from: string
+    to: string
+    totalDays: number
+    startedAt: string
+  }): number | null {
+    try {
+      return this.deps.jobs.insertRunning(input)
+    } catch (e) {
+      console.error('[usage-rollup] job row insert failed', e)
+      return null
+    }
+  }
+
+  /** 写终态；id 为 null（未落行或插入失败）直接返回。 */
+  private finalizeJobSafe(
+    id: number | null,
+    patch: {
+      status: 'success' | 'partial' | 'failed'
+      succeeded: number
+      failed: number
+      unavailable: number
+      error: string | null
+      detail: RollupJobDetail | null
+      finishedAt: string
+    },
+  ): void {
+    if (id == null) return
+    try {
+      this.deps.jobs.finalize(id, patch)
+    } catch (e) {
+      console.error('[usage-rollup] job row finalize failed', e)
+    }
+  }
+
+  /**
+   * 当次任务的异常日快照：结束后读台账 [fromDate,toDate] 内的 failed / source_unavailable 日，
+   * 各截断 ≤MAX_DETAIL_DATES 个日期，总数另存（spec §5.2）。不改 collector，台账即事实源。
+   */
+  private buildJobDetail(fromDate: string, toDate: string): RollupJobDetail {
+    const failedDates: string[] = []
+    const unavailableDates: string[] = []
+    try {
+      for (const run of this.deps.repo.listRuns()) {
+        if (run.usage_date < fromDate || run.usage_date > toDate) continue
+        if (run.status === 'failed') failedDates.push(run.usage_date)
+        else if (run.status === 'source_unavailable') unavailableDates.push(run.usage_date)
+      }
+    } catch (e) {
+      // catch 路径也会调用本方法：读台账失败绝不能再抛（否则 fire-and-forget 任务 unhandledRejection 崩单副本进程）
+      console.error('[usage-rollup] build job detail failed', e)
+    }
+    return {
+      failedDates: failedDates.slice(0, MAX_DETAIL_DATES),
+      failedTotal: failedDates.length,
+      unavailableDates: unavailableDates.slice(0, MAX_DETAIL_DATES),
+      unavailableTotal: unavailableDates.length,
+    }
+  }
+
+  /** 终态判定（spec §4.2）：零成功→failed；无失败且无过期→success；否则 partial。异常路径不用它（显式按已成功数判 partial/failed）。 */
+  private jobStatus(succeeded: number, failed: number, unavailable: number): 'success' | 'partial' | 'failed' {
+    if (succeeded === 0) return 'failed'
+    if (failed === 0 && unavailable === 0) return 'success'
+    return 'partial'
+  }
+
+  /** 启动自愈：残留 running 行标为 failed；写失败只记日志，不阻断 cron 注册。 */
+  private finalizeOrphansSafe(): void {
+    try {
+      const n = this.deps.jobs.markOrphansFailed('进程重启中断（自动标记）', this.deps.now().toISOString())
+      if (n > 0) console.log(`[usage-rollup] marked ${n} orphan job row(s) failed`)
+    } catch (e) {
+      console.error('[usage-rollup] orphan job cleanup failed', e)
+    }
+  }
+
   /**
    * 日常结算 + 启动追赶 + 缺口重试：重算最近 7 个闭合日（recomputeRecent），并补齐目标范围内的缺失日。
    * recomputeRecent=false（小时级 retry cron）时只补缺口/重试失败日，不重算最近 7 日（降噪、省查询）。
@@ -163,6 +253,11 @@ export class UsageRollupScheduler {
     if (this.inFlight) return
     this.inFlight = true
     const recomputeRecent = opts.recomputeRecent ?? true
+    // 任务历史埋点：jobId/okDays/min/max 提升到 try 外，外层 catch 也能对已落行的任务写终态
+    let jobId: number | null = null
+    let okDays = 0
+    let min = ''
+    let max = ''
     try {
       const today = this.today()
       const yesterday = addDays(today, -1)
@@ -182,7 +277,20 @@ export class UsageRollupScheduler {
         for (const d of this.deps.repo.missingDates(start, yesterday)) dates.add(d)
       }
 
-      let okDays = 0
+      // 空转不落行（spec §4.1：无目标日的小时级 retry 不产生历史记录）
+      if (dates.size > 0) {
+        min = [...dates].sort()[0]
+        max = [...dates].sort()[dates.size - 1]
+        jobId = this.insertJobSafe({
+          jobType: recomputeRecent ? 'scheduled' : 'retry',
+          actor: 'system',
+          from: min,
+          to: max,
+          totalDays: dates.size,
+          startedAt: this.deps.now().toISOString(),
+        })
+      }
+
       for (const d of [...dates].sort()) {
         try {
           await this.deps.collector.collectDay(d)
@@ -207,9 +315,31 @@ export class UsageRollupScheduler {
         patch.last_error = `结算失败：${dates.size} 个目标日全部采集失败`
       }
       this.deps.repo.setState(patch, nowIso)
+      if (jobId != null) {
+        const failedDays = dates.size - okDays
+        this.finalizeJobSafe(jobId, {
+          status: this.jobStatus(okDays, failedDays, 0),
+          succeeded: okDays,
+          failed: failedDays,
+          unavailable: 0,
+          error: failedDays > 0 ? `${failedDays} 个目标日采集失败` : null,
+          detail: this.buildJobDetail(min, max),
+          finishedAt: nowIso,
+        })
+      }
       console.log(`[usage-rollup] reconcile done recomputeRecent=${recomputeRecent} targets=${dates.size} ok=${okDays}`)
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
+      // 异常发生在目标集算出前（如 earliestRecoverableDate 抛错）时 jobId==null，不落行
+      this.finalizeJobSafe(jobId, {
+        status: okDays > 0 ? 'partial' : 'failed',
+        succeeded: okDays,
+        failed: 0,
+        unavailable: 0,
+        error: `结算异常：${msg}`,
+        detail: null,
+        finishedAt: this.deps.now().toISOString(),
+      })
       try {
         this.deps.repo.setState({ last_error: `结算异常：${msg}` }, this.deps.now().toISOString())
       } catch {
@@ -229,13 +359,33 @@ export class UsageRollupScheduler {
     if (this.inFlight) return
     this.inFlight = true
     const nowIso = () => this.deps.now().toISOString()
+    // 任务历史埋点：提升到 try 外，catch 也能对已落行的任务写终态
+    let jobId: number | null = null
+    let succeeded = 0
+    let failed = 0
+    let unavailable = 0
+    let hasRange = false
+    let start = ''
+    let yesterday = ''
     try {
-      const yesterday = addDays(this.today(), -1)
+      yesterday = addDays(this.today(), -1)
       const retention = await this.deps.collector.resolveRetention()
       const earliest = await this.deps.collector.earliestRecoverableDate()
-      const start = this.computeStart(earliest, yesterday)
-      const hasRange = start <= yesterday
+      start = this.computeStart(earliest, yesterday)
+      hasRange = start <= yesterday
       const actualDays = hasRange ? daysInclusive(start, yesterday) : 0
+
+      // 空回填（actualDays=0）不落行；采集/校验/setState 逻辑与埋点无关，全部保持原样
+      if (hasRange && actualDays > 0) {
+        jobId = this.insertJobSafe({
+          jobType: 'bootstrap',
+          actor: 'system',
+          from: start,
+          to: yesterday,
+          totalDays: actualDays,
+          startedAt: nowIso(),
+        })
+      }
 
       this.deps.repo.setState(
         {
@@ -256,9 +406,6 @@ export class UsageRollupScheduler {
 
       // 断点续跑：只对缺口区间回填，跳过已成功日；进度按整体口径累计（避免 job_completed>job_total）
       const missing = hasRange ? this.deps.repo.missingDates(start, yesterday) : []
-      let succeeded = 0
-      let failed = 0
-      let unavailable = 0
       let offset = 0
       for (const run of contiguousRuns(missing)) {
         const base = offset
@@ -326,8 +473,33 @@ export class UsageRollupScheduler {
           nowIso(),
         )
       }
+
+      // 任务历史终态（采集层口径，不耦合影子校验结果：blocked 但采集全成仍记 success）
+      this.finalizeJobSafe(jobId, {
+        status: this.jobStatus(succeeded, failed, unavailable),
+        succeeded,
+        failed,
+        unavailable,
+        error:
+          failed > 0
+            ? `回填有 ${failed} 日采集失败`
+            : unavailable > 0
+              ? `回填有 ${unavailable} 日上游过期`
+              : null,
+        detail: hasRange ? this.buildJobDetail(start, yesterday) : null,
+        finishedAt: nowIso(),
+      })
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
+      this.finalizeJobSafe(jobId, {
+        status: succeeded > 0 ? 'partial' : 'failed',
+        succeeded,
+        failed,
+        unavailable,
+        error: msg,
+        detail: hasRange ? this.buildJobDetail(start, yesterday) : null,
+        finishedAt: nowIso(),
+      })
       try {
         this.deps.repo.setState(
           {
@@ -351,8 +523,9 @@ export class UsageRollupScheduler {
   /**
    * 手工重建指定日期范围：参数校验 + 并发校验通过后 fire-and-forget 后台执行，立即返回受理结果。
    * 超范围/源头过期日由 collector.collectRange 标记 source_unavailable，绝不删除已有事实（spec §10.3）。
+   * actor 为触发者（admin 守卫返回的用户名），写入任务历史行。
    */
-  triggerRebuild(fromDate: string, toDate: string): { accepted: boolean; reason?: string } {
+  triggerRebuild(fromDate: string, toDate: string, actor: string): { accepted: boolean; reason?: string } {
     if (!isValidDateStr(fromDate) || !isValidDateStr(toDate)) return { accepted: false, reason: 'invalid_date' }
     const yesterday = addDays(this.today(), -1)
     if (fromDate > toDate) return { accepted: false, reason: 'invalid_range' }
@@ -360,7 +533,7 @@ export class UsageRollupScheduler {
     if (toDate > yesterday) return { accepted: false, reason: 'end_after_yesterday' }
     if (this.inFlight) return { accepted: false, reason: 'busy' }
     this.inFlight = true
-    this.rebuildTask = this.runManualRebuild(fromDate, toDate)
+    this.rebuildTask = this.runManualRebuild(fromDate, toDate, actor)
     return { accepted: true }
   }
 
@@ -374,8 +547,18 @@ export class UsageRollupScheduler {
    * 校验不通过/校验查询自身失败 → 不升级、落 last_error（后者不丢弃已成功的重建成果）；
    * complete 稳态重建不重跑校验也绝不降级；有失败日 → 不推进 last_success_at（与 reconcile/bootstrap 口径一致）。
    */
-  private async runManualRebuild(fromDate: string, toDate: string): Promise<void> {
+  private async runManualRebuild(fromDate: string, toDate: string, actor: string): Promise<void> {
     const nowIso = () => this.deps.now().toISOString()
+    const jobId = this.insertJobSafe({
+      jobType: 'manual',
+      actor,
+      from: fromDate,
+      to: toDate,
+      totalDays: daysInclusive(fromDate, toDate),
+      startedAt: nowIso(),
+    })
+    // 异常路径用：追踪 collectRange 进度回调报告的最后已完成天数
+    let doneDays = 0
     try {
       const total = daysInclusive(fromDate, toDate)
       this.deps.repo.setState(
@@ -390,6 +573,7 @@ export class UsageRollupScheduler {
         nowIso(),
       )
       const r = await this.deps.collector.collectRange(fromDate, toDate, (done, tot) => {
+        doneDays = done
         this.deps.repo.setState({ job_completed_days: done, job_total_days: tot }, nowIso())
       })
       console.log(
@@ -432,8 +616,31 @@ export class UsageRollupScheduler {
         }
       }
       this.deps.repo.setState(patch, nowIso())
+      this.finalizeJobSafe(jobId, {
+        status: this.jobStatus(r.succeeded, r.failed, r.unavailable),
+        succeeded: r.succeeded,
+        failed: r.failed,
+        unavailable: r.unavailable,
+        error:
+          r.failed > 0
+            ? `手工重建有 ${r.failed} 日采集失败`
+            : r.unavailable > 0
+              ? `手工重建有 ${r.unavailable} 日上游过期`
+              : null,
+        detail: this.buildJobDetail(fromDate, toDate),
+        finishedAt: nowIso(),
+      })
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
+      this.finalizeJobSafe(jobId, {
+        status: doneDays > 0 ? 'partial' : 'failed',
+        succeeded: doneDays,
+        failed: 0,
+        unavailable: 0,
+        error: msg,
+        detail: this.buildJobDetail(fromDate, toDate),
+        finishedAt: nowIso(),
+      })
       try {
         this.deps.repo.setState({ current_job_type: null, last_error: msg }, nowIso())
       } catch {

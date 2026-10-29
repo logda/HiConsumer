@@ -8,6 +8,7 @@ vi.mock('node-cron', () => ({ default: { schedule: scheduleMock } }))
 
 import { openDb, type DB } from '../src/lib/db'
 import { DailyUsageRepo } from '../src/lib/db/dailyUsage.repo'
+import { RollupJobsRepo } from '../src/lib/db/rollupJobs.repo'
 import {
   UsageRollupScheduler,
   ROLLUP_SETTLE_CRON,
@@ -56,9 +57,11 @@ const liveStub: LiveSummaryPort = {
 function makeScheduler(collector: unknown, over: Partial<SchedulerDeps> = {}) {
   const db: DB = openDb(':memory:')
   const repo = new DailyUsageRepo(db)
+  const jobs = new RollupJobsRepo(db)
   const scheduler = new UsageRollupScheduler({
     collector: collector as UsageRollupCollector,
     repo,
+    jobs,
     tz: TZ,
     now: FIXED_NOW,
     configuredBackfillDays: 'auto',
@@ -66,7 +69,7 @@ function makeScheduler(collector: unknown, over: Partial<SchedulerDeps> = {}) {
     validationWindow: 'month',
     ...over,
   })
-  return { db, repo, scheduler }
+  return { db, repo, jobs, scheduler }
 }
 
 /** 写入 success 台账（空事实），使 missingDates 跳过这些日期。 */
@@ -222,25 +225,25 @@ describe('UsageRollupScheduler — runBootstrap', () => {
 describe('UsageRollupScheduler — triggerRebuild', () => {
   test('超过 366 天 → accepted:false', () => {
     const { scheduler } = makeScheduler(stubCollector())
-    const res = scheduler.triggerRebuild('2024-01-01', '2026-10-27')
+    const res = scheduler.triggerRebuild('2024-01-01', '2026-10-27', 'admin')
     expect(res.accepted).toBe(false)
   })
 
   test('结束日期晚于昨日 → accepted:false', () => {
     const { scheduler } = makeScheduler(stubCollector())
-    const res = scheduler.triggerRebuild('2026-10-20', '2026-10-28') // 今日，未闭合
+    const res = scheduler.triggerRebuild('2026-10-20', '2026-10-28', 'admin') // 今日，未闭合
     expect(res.accepted).toBe(false)
   })
 
   test('from>to → accepted:false', () => {
     const { scheduler } = makeScheduler(stubCollector())
-    expect(scheduler.triggerRebuild('2026-10-27', '2026-10-20').accepted).toBe(false)
+    expect(scheduler.triggerRebuild('2026-10-27', '2026-10-20', 'admin').accepted).toBe(false)
   })
 
   test('合法范围 → accepted:true，后台 collectRange 委托该范围', async () => {
     const collector = stubCollector()
     const { scheduler } = makeScheduler(collector)
-    const res = scheduler.triggerRebuild('2026-10-20', '2026-10-27')
+    const res = scheduler.triggerRebuild('2026-10-20', '2026-10-27', 'admin')
     expect(res).toEqual({ accepted: true })
     await scheduler.waitIdle()
     expect(collector.collectRangeCalls).toEqual([{ from: '2026-10-20', to: '2026-10-27' }])
@@ -259,7 +262,7 @@ describe('UsageRollupScheduler — triggerRebuild', () => {
     })
     const { scheduler } = makeScheduler(collector)
     const running = scheduler.runReconcile() // 同步置 inFlight，随后挂起于 earliestRecoverableDate
-    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27')).toEqual({ accepted: false, reason: 'busy' })
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27', 'admin')).toEqual({ accepted: false, reason: 'busy' })
     release()
     await running
   })
@@ -300,16 +303,18 @@ describe('UsageRollupScheduler — triggerRebuild', () => {
       configuredRetentionDays: 2,
       now: FIXED_NOW,
     })
+    const jobs = new RollupJobsRepo(db)
     const scheduler = new UsageRollupScheduler({
       collector,
       repo,
+      jobs,
       tz: TZ,
       now: FIXED_NOW,
       configuredBackfillDays: 'auto',
       live: liveStub,
       validationWindow: 'month',
     })
-    const res = scheduler.triggerRebuild('2026-10-20', '2026-10-27')
+    const res = scheduler.triggerRebuild('2026-10-20', '2026-10-27', 'admin')
     expect(res.accepted).toBe(true)
     await scheduler.waitIdle()
     // 已有事实未被删除
@@ -325,7 +330,7 @@ describe('UsageRollupScheduler — triggerRebuild', () => {
     const collector = stubCollector()
     const { repo, scheduler } = makeScheduler(collector)
     repo.setState({ bootstrap_status: 'blocked', last_error: '影子校验未通过，已禁止自动切换读日汇总' }, '2026-10-28T00:00:00.000Z')
-    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27').accepted).toBe(true)
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27', 'admin').accepted).toBe(true)
     await scheduler.waitIdle()
     const st = repo.getState()
     expect(collector.validateCalls).toEqual([{ window: 'month' }]) // 重建后重新影子校验
@@ -342,7 +347,7 @@ describe('UsageRollupScheduler — triggerRebuild', () => {
     })
     const { repo, scheduler } = makeScheduler(collector)
     repo.setState({ bootstrap_status: 'blocked', last_error: '旧错误' }, '2026-10-28T00:00:00.000Z')
-    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27').accepted).toBe(true)
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27', 'admin').accepted).toBe(true)
     await scheduler.waitIdle()
     const st = repo.getState()
     expect(st.bootstrap_status).toBe('blocked') // 仍禁止自动切换
@@ -359,7 +364,7 @@ describe('UsageRollupScheduler — triggerRebuild', () => {
     })
     const { repo, scheduler } = makeScheduler(collector)
     repo.setState({ bootstrap_status: 'complete', last_success_at: '2026-10-27T02:10:00.000Z' }, '2026-10-28T00:00:00.000Z')
-    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27').accepted).toBe(true)
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27', 'admin').accepted).toBe(true)
     await scheduler.waitIdle()
     const st = repo.getState()
     expect(st.bootstrap_status).toBe('complete') // 绝不因重建降级
@@ -373,7 +378,7 @@ describe('UsageRollupScheduler — triggerRebuild', () => {
     const collector = stubCollector() // collectRange failed:0、validateAgainstLive ok:true
     const { repo, scheduler } = makeScheduler(collector)
     repo.setState({ bootstrap_status: 'complete', last_success_at: '2026-10-27T02:10:00.000Z' }, '2026-10-28T00:00:00.000Z')
-    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27').accepted).toBe(true)
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27', 'admin').accepted).toBe(true)
     await scheduler.waitIdle()
     expect(collector.validateCalls).toEqual([]) // 若删掉 status!=='complete' 守卫，此断言必红
     const st = repo.getState()
@@ -387,7 +392,7 @@ describe('UsageRollupScheduler — triggerRebuild', () => {
     const { repo, scheduler } = makeScheduler(collector)
     repo.setState({ bootstrap_status: 'blocked', last_error: '回填有 1 日采集失败' }, '2026-10-28T00:00:00.000Z')
     repo.markRunFailed('2026-09-05', 'failed', 'prom down', '2026-10-28T00:00:00.000Z') // 区间外残留缺口
-    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27').accepted).toBe(true)
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27', 'admin').accepted).toBe(true)
     await scheduler.waitIdle()
     let st = repo.getState()
     expect(st.bootstrap_status).toBe('blocked') // 窄范围重建不得翻全局读闸门
@@ -398,7 +403,7 @@ describe('UsageRollupScheduler — triggerRebuild', () => {
       for (const d of dateSeq(from, to)) repo.replaceDaily(d, [], '2026-10-28T00:00:00.000Z')
       return { succeeded: 1, failed: 0, unavailable: 0 }
     }
-    expect(scheduler.triggerRebuild('2026-09-05', '2026-09-05').accepted).toBe(true)
+    expect(scheduler.triggerRebuild('2026-09-05', '2026-09-05', 'admin').accepted).toBe(true)
     await scheduler.waitIdle()
     st = repo.getState()
     expect(st.bootstrap_status).toBe('complete')
@@ -413,7 +418,7 @@ describe('UsageRollupScheduler — triggerRebuild', () => {
     })
     const { repo, scheduler } = makeScheduler(collector)
     repo.setState({ bootstrap_status: 'blocked', last_error: '旧错误' }, '2026-10-28T00:00:00.000Z')
-    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27').accepted).toBe(true)
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27', 'admin').accepted).toBe(true)
     await scheduler.waitIdle()
     const st = repo.getState()
     expect(st.bootstrap_status).toBe('blocked') // 无法判定 → 不升级
@@ -514,8 +519,8 @@ describe('UsageRollupScheduler — fix round 回归', () => {
 
   test('Issue#6：非法日期串 → accepted:false reason=invalid_date', () => {
     const { scheduler } = makeScheduler(stubCollector())
-    expect(scheduler.triggerRebuild('2026-02-30', '2026-03-05')).toEqual({ accepted: false, reason: 'invalid_date' })
-    expect(scheduler.triggerRebuild('bogus', '2026-10-27')).toEqual({ accepted: false, reason: 'invalid_date' })
+    expect(scheduler.triggerRebuild('2026-02-30', '2026-03-05', 'admin')).toEqual({ accepted: false, reason: 'invalid_date' })
+    expect(scheduler.triggerRebuild('bogus', '2026-10-27', 'admin')).toEqual({ accepted: false, reason: 'invalid_date' })
   })
 
   test('Issue#7 + cron 接线：retry 回调 recomputeRecent=false（无缺口不采），settle 回调仍重算最近7日', async () => {
@@ -595,6 +600,7 @@ describe('UsageRollupScheduler — 最终整分支评审回归（OOS-1 / OOS-3�
     new UsageRollupScheduler({
       collector: stubCollector() as unknown as UsageRollupCollector,
       repo,
+      jobs: new RollupJobsRepo(db),
       tz: TZ,
       now: FIXED_NOW,
       configuredBackfillDays: 'auto',
@@ -607,5 +613,166 @@ describe('UsageRollupScheduler — 最终整分支评审回归（OOS-1 / OOS-3�
     expect(st.job_from).toBeNull()
     expect(st.job_to).toBeNull()
     expect(st.job_completed_days).toBeNull()
+  })
+})
+
+describe('UsageRollupScheduler — 任务历史（usage_rollup_jobs）', () => {
+  const PAGE = { limit: 20, offset: 0 }
+
+  test('1. manual：triggerRebuild(from,to,actor) → running→success 行，字段齐备', async () => {
+    const { jobs, scheduler } = makeScheduler(stubCollector())
+    expect(scheduler.triggerRebuild('2026-10-23', '2026-10-27', 'admin').accepted).toBe(true)
+    await scheduler.waitIdle()
+    const rows = jobs.listJobs(PAGE)
+    expect(rows).toHaveLength(1)
+    const row = rows[0]
+    expect(row.job_type).toBe('manual')
+    expect(row.actor).toBe('admin')
+    expect(row.from_date).toBe('2026-10-23')
+    expect(row.to_date).toBe('2026-10-27')
+    expect(row.total_days).toBe(5)
+    expect(row.status).toBe('success')
+    expect(row.succeeded).toBe(1) // stub collectRange 固定返回 succeeded:1
+    expect(row.failed).toBe(0)
+    expect(row.unavailable).toBe(0)
+    expect(row.error).toBeNull()
+    expect(row.finished_at).not.toBeNull()
+    expect(JSON.parse(row.detail!).failedTotal).toBe(0)
+  })
+
+  test('2. manual 异常：collectRange 抛错 → failed 行且 error 含原文案', async () => {
+    const collector = stubCollector({
+      collectRange: async () => {
+        throw new Error('prom down')
+      },
+    })
+    const { jobs, scheduler } = makeScheduler(collector)
+    expect(scheduler.triggerRebuild('2026-10-23', '2026-10-27', 'admin').accepted).toBe(true)
+    await scheduler.waitIdle()
+    const rows = jobs.listJobs(PAGE)
+    expect(rows).toHaveLength(1)
+    expect(rows[0].status).toBe('failed')
+    expect(rows[0].succeeded).toBe(0)
+    expect(rows[0].error).toContain('prom down')
+    expect(rows[0].finished_at).not.toBeNull()
+  })
+
+  test('3. manual 部分失败：{succeeded:3,failed:2} → partial + error 摘要 + 异常日快照', async () => {
+    const collector = stubCollector({
+      collectRange: async (_from: string, _to: string, onProgress?: (d: number, t: number) => void) => {
+        onProgress?.(1, 1)
+        return { succeeded: 3, failed: 2, unavailable: 0 }
+      },
+    })
+    const { repo, jobs, scheduler } = makeScheduler(collector)
+    // 预置区间内一条 failed 台账，验证 detail 快照来自台账而非 collector 返回值
+    repo.markRunFailed('2026-10-24', 'failed', 'x', '2026-10-28T00:00:00.000Z')
+    expect(scheduler.triggerRebuild('2026-10-23', '2026-10-27', 'admin').accepted).toBe(true)
+    await scheduler.waitIdle()
+    const row = jobs.listJobs(PAGE)[0]
+    expect(row.status).toBe('partial')
+    expect(row.succeeded).toBe(3)
+    expect(row.failed).toBe(2)
+    expect(row.error).toBe('手工重建有 2 日采集失败')
+    const detail = JSON.parse(row.detail!)
+    expect(detail.failedDates).toContain('2026-10-24')
+    expect(detail.failedTotal).toBe(1)
+    expect(detail.unavailableTotal).toBe(0)
+  })
+
+  test('4. scheduled：reconcile 有目标日落 scheduled 行；单日 collectDay 抛错 → partial', async () => {
+    const collector = stubCollector()
+    collector.collectDay = async (d: string) => {
+      collector.collectDayDates.push(d)
+      if (d === '2026-10-25') throw new Error('boom')
+      return 0
+    }
+    const { repo, jobs, scheduler } = makeScheduler(collector)
+    // 堵住最近 7 闭合日之外的全部缺口，使目标集恰为 10-21..10-27（FIXED_NOW 口径）
+    seedSuccess(repo, dateSeq('2026-09-13', '2026-10-20'))
+    await scheduler.runReconcile()
+    const rows = jobs.listJobs(PAGE)
+    expect(rows).toHaveLength(1)
+    const row = rows[0]
+    expect(row.job_type).toBe('scheduled')
+    expect(row.actor).toBe('system')
+    expect(row.from_date).toBe('2026-10-21')
+    expect(row.to_date).toBe('2026-10-27')
+    expect(row.total_days).toBe(7)
+    expect(row.succeeded).toBe(6)
+    expect(row.failed).toBe(1)
+    expect(row.status).toBe('partial')
+    expect(row.error).toBe('1 个目标日采集失败')
+  })
+
+  test('5. retry 空转：目标集为空 → 不落行', async () => {
+    const { repo, jobs, scheduler } = makeScheduler(stubCollector())
+    seedSuccess(repo, dateSeq('2026-09-13', '2026-10-27')) // 覆盖全部潜在目标日
+    await scheduler.runReconcile({ recomputeRecent: false })
+    expect(jobs.countJobs({})).toBe(0)
+  })
+
+  test('6. bootstrap：runBootstrap 落 bootstrap 行（actor=system，区间=earliest..昨日）', async () => {
+    const { jobs, scheduler } = makeScheduler(stubCollector()) // earliest='2026-09-13'
+    await scheduler.runBootstrap()
+    const rows = jobs.listJobs(PAGE)
+    expect(rows).toHaveLength(1)
+    const row = rows[0]
+    expect(row.job_type).toBe('bootstrap')
+    expect(row.actor).toBe('system')
+    expect(row.from_date).toBe('2026-09-13')
+    expect(row.to_date).toBe('2026-10-27')
+    expect(row.total_days).toBe(45)
+    expect(row.status).toBe('success') // stub 全成功且影子校验通过 → complete
+    expect(row.error).toBeNull()
+    expect(row.finished_at).not.toBeNull()
+  })
+
+  test('7. 孤儿行：预置 running 行 → start() 标记 failed（固定文案）', () => {
+    const { jobs, scheduler } = makeScheduler(stubCollector())
+    // 模拟上个进程中途被杀的残留 running 行
+    jobs.insertRunning({
+      jobType: 'manual',
+      actor: 'admin',
+      from: '2026-10-20',
+      to: '2026-10-27',
+      totalDays: 8,
+      startedAt: '2026-10-28T01:00:00.000Z',
+    })
+    scheduler.start()
+    const row = jobs.listJobs(PAGE)[0]
+    expect(row.status).toBe('failed')
+    expect(row.error).toBe('进程重启中断（自动标记）')
+    expect(row.finished_at).not.toBeNull()
+    scheduler.stop()
+  })
+
+  test('8. 空 bootstrap：actualDays=0（earliest>昨日）→ 不落行', async () => {
+    const collector = stubCollector({ earliestRecoverableDate: async () => '2026-10-28' }) // =today → hasRange=false
+    const { jobs, scheduler } = makeScheduler(collector)
+    await scheduler.runBootstrap()
+    expect(jobs.countJobs({})).toBe(0)
+  })
+
+  test('9. jobs 写入抛错不影响任务：throwing jobs stub → rebuild 照常完成、状态表照常', async () => {
+    const throwing = {
+      insertRunning: () => {
+        throw new Error('jobs insert boom')
+      },
+      finalize: () => {
+        throw new Error('jobs finalize boom')
+      },
+      markOrphansFailed: () => {
+        throw new Error('jobs orphans boom')
+      },
+    }
+    const { repo, scheduler } = makeScheduler(stubCollector(), {
+      jobs: throwing as unknown as RollupJobsRepo,
+    })
+    expect(scheduler.triggerRebuild('2026-10-20', '2026-10-27', 'admin').accepted).toBe(true)
+    await scheduler.waitIdle()
+    const st = repo.getState()
+    expect(st.current_job_type).toBeNull()
+    expect(st.last_error).toBeNull() // 采集成功，jobs 写失败被隔离
   })
 })
