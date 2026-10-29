@@ -4,6 +4,8 @@ export interface AppConfig {
   consoleAdminUser: string
   consoleAdminPassword: string
   prometheusUrl: string
+  /** Prometheus 出站查询超时（毫秒），默认 30000；慢环境可调大（如 120000）。 */
+  promTimeoutMs: number
   adminUsername: string
   adminPassword: string
   jwtSecret: string
@@ -54,6 +56,19 @@ function parseTtl(raw: string | undefined): number {
 }
 
 /**
+ * 解析并校验 Prometheus 出站超时（毫秒），缺省 30000。必须为正整数：
+ * 0/负数/非整数为配置笔误，fail-fast 让其在启动即暴露（风格与 parseTtl 一致）。
+ */
+function parseTimeoutMs(raw: string | undefined): number {
+  if (raw === undefined || raw === '') return 30_000
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < 1) {
+    throw new Error(`PROM_TIMEOUT_MS 必须是正整数，收到: ${raw}`)
+  }
+  return n
+}
+
+/**
  * 解析并校验日汇总回填范围，缺省 'auto'。
  * 'auto' 表示回填上游当前可恢复的全部历史；否则须为正整数 N（只回填最近 N 个闭合日）。
  * 非法值 fail-fast，风格与 parseScanInterval/parseTtl 一致。
@@ -87,6 +102,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     consoleAdminUser: required(env, 'CONSOLE_ADMIN_USER'),
     consoleAdminPassword: required(env, 'CONSOLE_ADMIN_PASSWORD'),
     prometheusUrl: required(env, 'PROMETHEUS_URL'),
+    promTimeoutMs: parseTimeoutMs(env.PROM_TIMEOUT_MS),
     adminUsername: required(env, 'ADMIN_USERNAME'),
     adminPassword: required(env, 'ADMIN_PASSWORD'),
     jwtSecret: required(env, 'JWT_SECRET'),

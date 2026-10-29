@@ -18,18 +18,19 @@ export class PrometheusError extends Error {
 export interface PrometheusClientOptions {
   baseUrl: string
   fetchImpl?: typeof fetch
+  /** 出站超时（毫秒，I2）：缺省 30s；慢环境可经 PROM_TIMEOUT_MS 调大。超时抛错 → 路由 502 分支接管。 */
+  timeoutMs?: number
 }
-
-/** 出站超时（I2）：Prometheus range 查询可较重，给 30s；超时抛错 → 路由 502 分支接管。 */
-const PROM_TIMEOUT_MS = 30_000
 
 export class PrometheusClient {
   private readonly baseUrl: string
   private readonly fetchImpl: typeof fetch
+  private readonly timeoutMs: number
 
   constructor(opts: PrometheusClientOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, '')
     this.fetchImpl = opts.fetchImpl ?? fetch
+    this.timeoutMs = opts.timeoutMs ?? 30_000
   }
 
   /** 即时查询。time 可选（RFC3339 或 unix 秒）。返回解包后的 data。 */
@@ -47,7 +48,7 @@ export class PrometheusClient {
 
   private async get(path: string, params: URLSearchParams): Promise<PromData> {
     const url = `${this.baseUrl}${path}?${params.toString()}`
-    const res = await this.fetchImpl(url, { signal: AbortSignal.timeout(PROM_TIMEOUT_MS) })
+    const res = await this.fetchImpl(url, { signal: AbortSignal.timeout(this.timeoutMs) })
     // 网关/LB 可能返回 502/504 HTML 或空体，json() 会抛 SyntaxError；
     // 兑底后统一按 HTTP 状态/信封判错，避免裸 SyntaxError 洄没真实原因。
     let body: Partial<PromEnvelope> = {}

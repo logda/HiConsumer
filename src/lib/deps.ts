@@ -86,7 +86,7 @@ export function getDeps(): Deps {
     username: config.consoleAdminUser,
     password: config.consoleAdminPassword,
   })
-  const prom = new PrometheusClient({ baseUrl: config.prometheusUrl })
+  const prom = new PrometheusClient({ baseUrl: config.prometheusUrl, timeoutMs: config.promTimeoutMs })
   // 用量查询走进程内短 TTL 缓存装饰器（单副本，看板高频重复查询）；ttl<=0 时直通。
   const cachingProm = new CachingPromClient(prom, config.metricsCacheTtlSec)
 

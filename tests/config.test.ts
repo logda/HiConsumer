@@ -51,6 +51,16 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ ...base, METRICS_CACHE_TTL_SEC: 'abc' } as any)).toThrow()
   })
 
+  test('PROM_TIMEOUT_MS 默认 30000 / 正整数通过 / 0、负、非整数 fail-fast', () => {
+    expect(loadConfig(base as any).promTimeoutMs).toBe(30000) // 缺省
+    expect(loadConfig({ ...base, PROM_TIMEOUT_MS: '120000' } as any).promTimeoutMs).toBe(120000)
+    expect(loadConfig({ ...base, PROM_TIMEOUT_MS: '1' } as any).promTimeoutMs).toBe(1)
+    expect(() => loadConfig({ ...base, PROM_TIMEOUT_MS: '0' } as any)).toThrow(/PROM_TIMEOUT_MS/)
+    expect(() => loadConfig({ ...base, PROM_TIMEOUT_MS: '-1' } as any)).toThrow(/PROM_TIMEOUT_MS/)
+    expect(() => loadConfig({ ...base, PROM_TIMEOUT_MS: '3.5' } as any)).toThrow(/PROM_TIMEOUT_MS/)
+    expect(() => loadConfig({ ...base, PROM_TIMEOUT_MS: 'abc' } as any)).toThrow(/PROM_TIMEOUT_MS/)
+  })
+
   test('USAGE_ROLLUP_BACKFILL_DAYS 默认 auto', () => {
     expect(loadConfig(base as any).usageRollupBackfillDays).toBe('auto')
   })
