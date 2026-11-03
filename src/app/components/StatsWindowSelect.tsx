@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 
 /**
  * 统计窗口选择器（spec 2026-11-03 §5）：预设（近 1/7/30/90/180/365 天）+ 自定义天数（1–366）。
@@ -38,19 +38,27 @@ export function StatsWindowSelect({ value, onChange }: { value: string; onChange
   // 自定义输入框初值：预设时空、自定义时去掉 d 后缀的天数。
   const [customRaw, setCustomRaw] = useState(isPreset ? '' : value.replace(/d$/, ''))
 
-  // 父级外部改写 value 时（如 URL 驱动/重置）重派生内部 state，避免 select 显示与实际窗口失同步。
+  // 记录本组件最后向父级发出的值：区分「自身 onChange 回流」与「父级外部改写」。
+  const emittedRef = useRef(value)
+  // 父级外部改写 value 时（如 URL 驱动/重置）重派生内部 state，避免 select 显示与实际窗口失同步；
+  // 自身回调回流不重派生，否则输入以预设值为前缀的中间态（如想输 15 先敲 1）会被强制切回预设。
   const [prevValue, setPrevValue] = useState(value)
   if (value !== prevValue) {
     setPrevValue(value)
-    const p = PRESET_VALUES.has(value)
-    setMode(p ? 'preset' : 'custom')
-    setCustomRaw(p ? '' : value.replace(/d$/, ''))
+    if (value !== emittedRef.current) {
+      const p = PRESET_VALUES.has(value)
+      setMode(p ? 'preset' : 'custom')
+      setCustomRaw(p ? '' : value.replace(/d$/, ''))
+    }
   }
 
   const onCustomInput = (v: string) => {
     setCustomRaw(v)
     const parsed = parseCustomWindow(v)
-    if (parsed !== null) onChange(parsed)
+    if (parsed !== null) {
+      emittedRef.current = parsed
+      onChange(parsed)
+    }
   }
 
   return (
@@ -64,6 +72,7 @@ export function StatsWindowSelect({ value, onChange }: { value: string; onChange
             return
           }
           setMode('preset')
+          emittedRef.current = v
           onChange(v)
         }}
       >
