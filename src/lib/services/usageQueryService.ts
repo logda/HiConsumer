@@ -256,7 +256,9 @@ export class UsageQueryService {
     const availMonth = availableFrom ? availableFrom.slice(0, 7) : null
     const monthIndex = (m: string) => Number(m.slice(0, 4)) * 12 + Number(m.slice(5, 7))
     const count = monthIndex(endMonth) - monthIndex(startMonth) + 1
-    const queryFrom = availableFrom ? maxDateStr(`${startMonth}-01`, availableFrom) : `${startMonth}-01`
+    // 首月只累加窗口内（[from, 月末]）的已归档日：queryFrom 同时夹取 from 与 availableFrom，
+    // 保证趋势桶求和与 summary 窗口合计同口径（spec 目标 1）；整月早于归档区间的仍由下方 continue 跳过。
+    const queryFrom = maxDateStr(from, availableFrom ?? from)
     const rows = this.deps.repo.monthSeries(queryFrom, through, consumerName)
     const byMonth = new Map(rows.map((r) => [r.usage_date.slice(0, 7), r]))
     const out: TsPoint[] = []

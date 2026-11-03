@@ -184,7 +184,7 @@ describe('UsageQueryService — 趋势跟随窗口（spec 2026-11-03 §4）', ()
     expect(view.timeseries[1]).toEqual({ ts: '2026-10-21T00:00:00.000Z', input: 100, output: 0, requests: 0 })
   })
 
-  test('window=180d month → 6 个自然月桶（2026-05..10，首月部分）；monthSeries 仍固定 12 月', async () => {
+  test('window=180d month → 6 个自然月桶（2026-05..10，首月=2026-05，from 恰为月初）；monthSeries 仍固定 12 月', async () => {
     const { repo, svc } = makeService()
     // 种子从 2025-11-01 起（非 2026-05-01）：否则 availableFrom=2026-05 会让固定 12 月视图跳过前 6 个月，断言变 6。
     seedSuccessRange(repo, '2025-11-01', '2026-10-27') // availableFrom=2025-11-01，12 月全部已归档；窗口 from=2026-05-01（through-179）
@@ -195,6 +195,25 @@ describe('UsageQueryService — 趋势跟随窗口（spec 2026-11-03 §4）', ()
     expect(view.timeseries[4]).toEqual({ ts: '2026-09-01T00:00:00.000Z', input: 40, output: 0, requests: 0 })
     expect(view.timeseries[5]).toEqual({ ts: '2026-10-01T00:00:00.000Z', input: 100, output: 0, requests: 0 })
     expect(view.monthSeries).toHaveLength(12) // 固定 12 自然月视图不受窗口影响
+    // spec §7 示例：同窗口下 week 粒度 → ceil(180/7)=26 桶
+    expect((await svc.globalView('180d', 'week')).timeseries).toHaveLength(26)
+  })
+
+  test('month 首月只累加窗口内已归档日（availableFrom 早于 from 且 from 非月初，口径自洽）', async () => {
+    const { repo, svc } = makeService()
+    seedSuccessRange(repo, '2026-08-01', '2026-10-27') // availableFrom=08-01，早于窗口起点
+    seedComplete(repo, [
+      fact('2026-09-05', 'c1', 'm1', { input: 999 }), // 09 月内但早于 from=09-13，不得计入首月桶
+      fact('2026-09-20', 'c1', 'm1', { input: 30 }),
+      fact('2026-10-05', 'c1', 'm1', { input: 8 }),
+    ])
+    const view = await svc.globalView('45d', 'month')
+    expect(view.timeseries).toHaveLength(2)
+    expect(view.timeseries[0]).toEqual({ ts: '2026-09-01T00:00:00.000Z', input: 30, output: 0, requests: 0 })
+    expect(view.timeseries[1]).toEqual({ ts: '2026-10-01T00:00:00.000Z', input: 8, output: 0, requests: 0 })
+    // 趋势桶求和 == 窗口 summary 合计（38），口径自洽
+    expect(view.timeseries.reduce((s, p) => s + p.input, 0)).toBe(view.summary.inputToken)
+    expect(view.summary.inputToken).toBe(38)
   })
 
   test('window=45d month → 2 桶（09/10 均部分月）', async () => {
