@@ -30,7 +30,7 @@ interface DetailResp {
 export function SystemUsagePanel({ systemId, window }: { systemId: number; window: string }) {
   const router = useRouter()
   const [consumerId, setConsumerId] = useState<number | null>(null)
-  // 系统名：导出 CSV 文件名 scope 用；解析前回退「系统{id」，与面板空态共存。
+  // 系统名：导出 CSV 文件名 scope 用；解析前回退「系统${id}」，与面板空态共存。
   const [systemName, setSystemName] = useState<string | null>(null)
   const [resolved, setResolved] = useState(false)
   const [metrics, setMetrics] = useState<MetricsResp | null>(null)
