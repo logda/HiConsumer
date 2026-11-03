@@ -38,6 +38,15 @@ export function StatsWindowSelect({ value, onChange }: { value: string; onChange
   // 自定义输入框初值：预设时空、自定义时去掉 d 后缀的天数。
   const [customRaw, setCustomRaw] = useState(isPreset ? '' : value.replace(/d$/, ''))
 
+  // 父级外部改写 value 时（如 URL 驱动/重置）重派生内部 state，避免 select 显示与实际窗口失同步。
+  const [prevValue, setPrevValue] = useState(value)
+  if (value !== prevValue) {
+    setPrevValue(value)
+    const p = PRESET_VALUES.has(value)
+    setMode(p ? 'preset' : 'custom')
+    setCustomRaw(p ? '' : value.replace(/d$/, ''))
+  }
+
   const onCustomInput = (v: string) => {
     setCustomRaw(v)
     const parsed = parseCustomWindow(v)
