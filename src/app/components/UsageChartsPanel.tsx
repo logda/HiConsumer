@@ -100,9 +100,13 @@ export function UsageChartsPanel({
               <option value="month">月</option>
             </select>
           </label>
-          {/* 导出当前窗口+粒度的趋势序列 CSV；空数据/加载中/重拉在途禁用（数据与趋势图同源，
-              在途期间旧数据与新文件名错位，待新响应到达后再可导）。 */}
-          <button className="btn btn-ghost btn-sm" disabled={!hasTs || loading || refreshing} onClick={onExportCsv}>
+          {/* 导出当前窗口+粒度的趋势序列 CSV；空数据/加载中/重拉在途/拉取失败后禁用
+              （数据与趋势图同源；在途或失败期间旧数据与新文件名错位，待新响应到达后再可导）。 */}
+          <button
+            className="btn btn-ghost btn-sm"
+            disabled={!hasTs || loading || refreshing || !!metricsError}
+            onClick={onExportCsv}
+          >
             导出 CSV
           </button>
         </div>
