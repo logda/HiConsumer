@@ -5,6 +5,7 @@ import { useParams, useRouter } from 'next/navigation'
 import { adminApi, ApiError, clearToken } from '../../../components/api'
 import { StatusBadge, SystemStatusBadge, requestTypeLabel } from '../../../components/StatusBadge'
 import { SummaryStats, type UsageSummary } from '../../../components/UsageCharts'
+import { StatsWindowSelect } from '../../../components/StatsWindowSelect'
 
 interface SystemRow {
   id: number
@@ -635,11 +636,7 @@ export default function SystemDetailPage() {
           <div className="actions" style={{ marginTop: 0 }}>
             <label style={{ margin: 0 }}>
               窗口{' '}
-              <select value={statsWindow} onChange={(e) => setStatsWindow(e.target.value)}>
-                <option value="1d">近 1 天</option>
-                <option value="7d">近 7 天</option>
-                <option value="30d">近 30 天</option>
-              </select>
+              <StatsWindowSelect value={statsWindow} onChange={setStatsWindow} />
             </label>
             <a className="btn btn-ghost btn-sm" href={`/admin/dashboard?system=${id}`}>
               查看完整看板

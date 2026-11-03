@@ -6,6 +6,7 @@ import { adminApi, ApiError, clearToken } from '../../components/api'
 import { SystemUsagePanel } from '../../components/SystemUsagePanel'
 import { GlobalUsagePanel } from '../../components/GlobalUsagePanel'
 import { RollupStatusCard } from '../../components/RollupStatusCard'
+import { StatsWindowSelect } from '../../components/StatsWindowSelect'
 
 /**
  * 数据看板（方案§5）：单页整合全局总览 + 单系统下钻。
@@ -176,11 +177,7 @@ function DashboardInner() {
           {/* 统计窗口：两个视图共享。整体视图驱动总览查询，单系统视图驱动 SystemUsagePanel。 */}
           <label style={{ margin: 0 }}>
             统计窗口{' '}
-            <select value={statsWindow} onChange={(e) => setStatsWindow(e.target.value)}>
-              <option value="1d">近 1 天</option>
-              <option value="7d">近 7 天</option>
-              <option value="30d">近 30 天</option>
-            </select>
+            <StatsWindowSelect value={statsWindow} onChange={setStatsWindow} />
           </label>
           {/* 系统选择器仅单系统视图展示。 */}
           {view === 'system' && (
