@@ -14,9 +14,10 @@ import {
 } from './UsageCharts'
 import { describeFreshness, type Freshness } from './usage'
 import { ChartCard } from './ChartCard'
+import { trendToCsv, trendCsvFilename } from './usageCsv'
 
 /**
- * 用量图表展示块（纯展示）：概览卡（含趋势粒度选择器 + 数据新鲜度提示 + 错误重试）+ 6 张 ChartCard
+ * 用量图表展示块（纯展示）：概览卡（含趋势粒度选择器 + 数据新鲜度提示 + 错误重试 + 导出 CSV 按钮）+ 6 张 ChartCard
  * （Token/调用量 × 趋势/自然月/按模型）。由 SystemUsagePanel（单系统）与
  * GlobalUsagePanel（整体）复用，二者只负责各自的数据获取，渲染逻辑集中在此避免重复。
  */
@@ -41,6 +42,10 @@ export interface UsageChartsPanelProps {
   onRetry: () => void
   /** 初次拉取在途且尚无数据：驱动 ChartCard loading 与概览"加载中…"。 */
   loading: boolean
+  /** 当前统计窗口（如 '30d'）：与取数同源，导出文件名用。 */
+  window: string
+  /** 导出范围标识（整体='整体'，单系统=系统名）：导出文件名用。 */
+  scope: string
 }
 
 export function UsageChartsPanel({
@@ -54,12 +59,30 @@ export function UsageChartsPanel({
   metricsError,
   onRetry,
   loading,
+  window,
+  scope,
   freshness = null,
 }: UsageChartsPanelProps) {
   const hasTs = timeseries.length > 0
   const hasMonth = monthSeries.length > 0
   const hasByModel = byModel.length > 0
   const hint = freshness ? describeFreshness(freshness) : null
+
+  // 导出趋势 CSV（spec §6）：纯前端拼接已加载的 timeseries，与图表同源；失败仅 console.error，不打断页面。
+  const onExportCsv = () => {
+    try {
+      const csv = trendToCsv(timeseries)
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = trendCsvFilename(scope, window, granularity)
+      a.click()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      console.error('[usage] export csv failed', err)
+    }
+  }
 
   return (
     <>
@@ -74,6 +97,10 @@ export function UsageChartsPanel({
               <option value="month">月</option>
             </select>
           </label>
+          {/* 导出当前窗口+粒度的趋势序列 CSV；空数据/加载中禁用（数据与趋势图同源）。 */}
+          <button className="btn btn-ghost btn-sm" disabled={!hasTs || loading} onClick={onExportCsv}>
+            导出 CSV
+          </button>
         </div>
         {hint && hint.level !== 'none' && (
           <div className={`alert ${hint.level === 'error' ? 'alert-error' : 'alert-warn'}`} style={{ marginTop: 12 }}>

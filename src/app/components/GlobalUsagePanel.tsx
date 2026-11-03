@@ -69,6 +69,8 @@ export function GlobalUsagePanel({ window }: { window: string }) {
       metricsError={metricsError}
       onRetry={() => void loadMetrics()}
       loading={loading}
+      window={window}
+      scope="整体"
     />
   )
 }

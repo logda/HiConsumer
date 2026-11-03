@@ -23,12 +23,15 @@ interface ConsumerRef {
   id: number
 }
 interface DetailResp {
+  system: { name: string }
   consumer: ConsumerRef | null
 }
 
 export function SystemUsagePanel({ systemId, window }: { systemId: number; window: string }) {
   const router = useRouter()
   const [consumerId, setConsumerId] = useState<number | null>(null)
+  // 系统名：导出 CSV 文件名 scope 用；解析前回退「系统{id」，与面板空态共存。
+  const [systemName, setSystemName] = useState<string | null>(null)
   const [resolved, setResolved] = useState(false)
   const [metrics, setMetrics] = useState<MetricsResp | null>(null)
   const [granularity, setGranularity] = useState<Granularity>('day')
@@ -49,15 +52,17 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
     [router],
   )
 
-  // 解析系统的网关身份（consumer id）；系统不存在（404）等异常走 error 提示。
+  // 解析系统的网关身份（consumer id）与系统名（导出文件名 scope）；系统不存在（404）等异常走 error 提示。
   const loadConsumer = useCallback(async () => {
     setResolved(false)
     setError(null)
     try {
       const d = await adminApi<DetailResp>(`/api/admin/systems/${systemId}`)
       setConsumerId(d.consumer?.id ?? null)
+      setSystemName(d.system?.name ?? null)
     } catch (err) {
       setConsumerId(null)
+      setSystemName(null)
       handleErr(err, setError)
     } finally {
       setResolved(true)
@@ -108,6 +113,8 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
       metricsError={metricsError}
       onRetry={() => void loadMetrics()}
       loading={loading}
+      window={window}
+      scope={systemName ?? `系统${systemId}`}
     />
   )
 }
