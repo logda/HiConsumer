@@ -107,18 +107,18 @@ describe('UsageQueryService — complete 走 repo', () => {
     expect(view.timeseries[0]).toEqual({ ts: '2026-09-28T00:00:00.000Z', input: 0, output: 0, requests: 0 })
   })
 
-  test('timeseries week=最近12个七日桶（末桶含 through）', async () => {
+  test('timeseries week 跟随窗口：30d → 5 桶（末桶含 through）', async () => {
     const { repo, svc } = makeService()
-    seedSuccessRange(repo, '2026-08-05', '2026-10-27') // availableFrom=08-05，12 桶全部已归档
+    seedSuccessRange(repo, '2026-09-28', '2026-10-27') // availableFrom=09-28=窗口起点，5 桶全部已归档
     seedComplete(repo, [fact('2026-10-27', 'c1', 'm1', { input: 100, output: 0, requests: 0 })])
     const view = await svc.globalView('30d', 'week')
-    expect(view.timeseries).toHaveLength(12)
-    // 末桶=[10-21,10-27]，起点 10-21，含 10-27 的 100
-    expect(view.timeseries[11]).toEqual({ ts: '2026-10-21T00:00:00.000Z', input: 100, output: 0, requests: 0 })
-    expect(view.timeseries[0]).toEqual({ ts: '2026-08-05T00:00:00.000Z', input: 0, output: 0, requests: 0 })
+    expect(view.timeseries).toHaveLength(5)
+    // 末桶=[10-21,10-27]，起点 10-21，含 10-27 的 100；首桶=[09-28,09-29]（窗口起点起切的部分桶）
+    expect(view.timeseries[4]).toEqual({ ts: '2026-10-21T00:00:00.000Z', input: 100, output: 0, requests: 0 })
+    expect(view.timeseries[0]).toEqual({ ts: '2026-09-28T00:00:00.000Z', input: 0, output: 0, requests: 0 })
   })
 
-  test('timeseries month 与 monthSeries 均为最近12自然月', async () => {
+  test('timeseries month 跟随窗口（30d → 09/10 两桶）；monthSeries 仍固定 12 自然月', async () => {
     const { repo, svc } = makeService()
     seedSuccessRange(repo, '2025-11-01', '2026-10-27') // availableFrom=2025-11-01，12 月全部已归档
     seedComplete(repo, [
@@ -126,9 +126,12 @@ describe('UsageQueryService — complete 走 repo', () => {
       fact('2026-09-30', 'c1', 'm1', { input: 40, output: 0, requests: 0 }),
     ])
     const view = await svc.globalView('30d', 'month')
-    expect(view.timeseries).toHaveLength(12)
+    // 窗口 [09-28,10-27] → 仅 2026-09（含 40）与 2026-10（含 100）两个部分月桶
+    expect(view.timeseries).toHaveLength(2)
+    expect(view.timeseries[0]).toEqual({ ts: '2026-09-01T00:00:00.000Z', input: 40, output: 0, requests: 0 })
+    expect(view.timeseries[1]).toEqual({ ts: '2026-10-01T00:00:00.000Z', input: 100, output: 0, requests: 0 })
+    // 固定 12 自然月视图不受窗口影响：末月=2026-10（含 100），倒数第二=2026-09（含 40）
     expect(view.monthSeries).toHaveLength(12)
-    // 末月=2026-10（含 100），倒数第二=2026-09（含 40）
     expect(view.monthSeries[11]).toEqual({ ts: '2026-10-01T00:00:00.000Z', input: 100, output: 0, requests: 0 })
     expect(view.monthSeries[10]).toEqual({ ts: '2026-09-01T00:00:00.000Z', input: 40, output: 0, requests: 0 })
     expect(view.monthSeries[0].ts).toBe('2025-11-01T00:00:00.000Z')
@@ -136,16 +139,16 @@ describe('UsageQueryService — complete 走 repo', () => {
 
   test('week 多桶各得其所：10-14 落桶[10-14,10-20]、10-27 落末桶[10-21,10-27]', async () => {
     const { repo, svc } = makeService()
-    seedSuccessRange(repo, '2026-08-05', '2026-10-27') // availableFrom=08-05，12 桶齐全
+    seedSuccessRange(repo, '2026-08-05', '2026-10-27') // availableFrom=08-05，早于窗口起点，不夹取
     seedComplete(repo, [
       fact('2026-10-27', 'c1', 'm1', { input: 100, output: 0, requests: 0 }),
       fact('2026-10-14', 'c1', 'm1', { input: 40, output: 0, requests: 0 }),
     ])
     const view = await svc.globalView('30d', 'week')
-    expect(view.timeseries).toHaveLength(12)
-    expect(view.timeseries[11]).toEqual({ ts: '2026-10-21T00:00:00.000Z', input: 100, output: 0, requests: 0 })
-    expect(view.timeseries[10]).toEqual({ ts: '2026-10-14T00:00:00.000Z', input: 40, output: 0, requests: 0 })
-    expect(view.timeseries[0]).toEqual({ ts: '2026-08-05T00:00:00.000Z', input: 0, output: 0, requests: 0 })
+    expect(view.timeseries).toHaveLength(5)
+    expect(view.timeseries[4]).toEqual({ ts: '2026-10-21T00:00:00.000Z', input: 100, output: 0, requests: 0 })
+    expect(view.timeseries[3]).toEqual({ ts: '2026-10-14T00:00:00.000Z', input: 40, output: 0, requests: 0 })
+    expect(view.timeseries[0]).toEqual({ ts: '2026-09-28T00:00:00.000Z', input: 0, output: 0, requests: 0 })
   })
 
   test('complete 但无任何台账（data_through=null）→ 空视图 + stale，不抛错', async () => {
@@ -157,6 +160,61 @@ describe('UsageQueryService — complete 走 repo', () => {
     expect(view.monthSeries).toEqual([])
     expect(view.freshness.status).toBe('stale')
     expect(view.freshness.dataThrough).toBeNull()
+  })
+})
+
+describe('UsageQueryService — 趋势跟随窗口（spec 2026-11-03 §4）', () => {
+  test('window=90d day → 90 点，首点=from', async () => {
+    const { repo, svc } = makeService()
+    seedSuccessRange(repo, '2026-07-30', '2026-10-27') // 90 个闭合日全部已归档
+    seedComplete(repo, [fact('2026-10-27', 'c1', 'm1', { input: 100 })])
+    const view = await svc.globalView('90d', 'day')
+    expect(view.timeseries).toHaveLength(90)
+    expect(view.timeseries[0]).toEqual({ ts: '2026-07-30T00:00:00.000Z', input: 0, output: 0, requests: 0 })
+    expect(view.timeseries[89]).toEqual({ ts: '2026-10-27T00:00:00.000Z', input: 100, output: 0, requests: 0 })
+  })
+
+  test('window=10d week → 2 桶：首桶 [10-18,10-20] 部分桶、末桶 [10-21,10-27]', async () => {
+    const { repo, svc } = makeService()
+    seedSuccessRange(repo, '2026-10-18', '2026-10-27')
+    seedComplete(repo, [fact('2026-10-19', 'c1', 'm1', { input: 40 }), fact('2026-10-27', 'c1', 'm1', { input: 100 })])
+    const view = await svc.globalView('10d', 'week')
+    expect(view.timeseries).toHaveLength(2)
+    expect(view.timeseries[0]).toEqual({ ts: '2026-10-18T00:00:00.000Z', input: 40, output: 0, requests: 0 })
+    expect(view.timeseries[1]).toEqual({ ts: '2026-10-21T00:00:00.000Z', input: 100, output: 0, requests: 0 })
+  })
+
+  test('window=180d month → 6 个自然月桶（2026-05..10，首月部分）；monthSeries 仍固定 12 月', async () => {
+    const { repo, svc } = makeService()
+    // 种子从 2025-11-01 起（非 2026-05-01）：否则 availableFrom=2026-05 会让固定 12 月视图跳过前 6 个月，断言变 6。
+    seedSuccessRange(repo, '2025-11-01', '2026-10-27') // availableFrom=2025-11-01，12 月全部已归档；窗口 from=2026-05-01（through-179）
+    seedComplete(repo, [fact('2026-09-30', 'c1', 'm1', { input: 40 }), fact('2026-10-27', 'c1', 'm1', { input: 100 })])
+    const view = await svc.globalView('180d', 'month')
+    expect(view.timeseries).toHaveLength(6)
+    expect(view.timeseries[0]).toEqual({ ts: '2026-05-01T00:00:00.000Z', input: 0, output: 0, requests: 0 })
+    expect(view.timeseries[4]).toEqual({ ts: '2026-09-01T00:00:00.000Z', input: 40, output: 0, requests: 0 })
+    expect(view.timeseries[5]).toEqual({ ts: '2026-10-01T00:00:00.000Z', input: 100, output: 0, requests: 0 })
+    expect(view.monthSeries).toHaveLength(12) // 固定 12 自然月视图不受窗口影响
+  })
+
+  test('window=45d month → 2 桶（09/10 均部分月）', async () => {
+    const { repo, svc } = makeService()
+    seedSuccessRange(repo, '2026-09-13', '2026-10-27') // from=09-13
+    seedComplete(repo, [fact('2026-09-20', 'c1', 'm1', { input: 30 }), fact('2026-10-05', 'c1', 'm1', { input: 8 })])
+    const view = await svc.globalView('45d', 'month')
+    expect(view.timeseries).toHaveLength(2)
+    expect(view.timeseries[0]).toEqual({ ts: '2026-09-01T00:00:00.000Z', input: 30, output: 0, requests: 0 })
+    expect(view.timeseries[1]).toEqual({ ts: '2026-10-01T00:00:00.000Z', input: 8, output: 0, requests: 0 })
+  })
+
+  test('window=1d 三粒度均 1 点/1 桶', async () => {
+    const { repo, svc } = makeService()
+    seedComplete(repo, [fact('2026-10-27', 'c1', 'm1', { input: 7 })])
+    expect((await svc.globalView('1d', 'day')).timeseries).toEqual([
+      { ts: '2026-10-27T00:00:00.000Z', input: 7, output: 0, requests: 0 },
+    ])
+    expect((await svc.globalView('1d', 'week')).timeseries).toHaveLength(1)
+    expect((await svc.globalView('1d', 'month')).timeseries).toHaveLength(1)
   })
 })
 
@@ -185,6 +243,9 @@ describe('UsageQueryService — §12.3 不伪造零值（序列起点夹取 avai
     const view = await svc.globalView('30d', 'month')
     expect(view.monthSeries).toHaveLength(1)
     expect(view.monthSeries[0]).toEqual({ ts: '2026-10-01T00:00:00.000Z', input: 100, output: 0, requests: 0 })
+    // 趋势（month 粒度，窗口 30d）：09 月整月早于 availableFrom 所在月 → 跳过，仅 10 月部分桶
+    expect(view.timeseries).toHaveLength(1)
+    expect(view.timeseries[0]).toEqual({ ts: '2026-10-01T00:00:00.000Z', input: 100, output: 0, requests: 0 })
   })
 
   test('week：availableFrom 落末桶内 → 仅末桶（部分桶）输出，整桶早于归档的全跳过', async () => {
