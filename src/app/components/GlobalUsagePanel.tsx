@@ -25,6 +25,8 @@ export function GlobalUsagePanel({ window }: { window: string }) {
   const [metrics, setMetrics] = useState<MetricsResp | null>(null)
   const [granularity, setGranularity] = useState<Granularity>('day')
   const [metricsError, setMetricsError] = useState<string | null>(null)
+  // 重拉在途：切窗口/粒度后旧数据仍在展示，仅用于禁用导出（防 CSV 内容与文件名窗口错位）。
+  const [fetching, setFetching] = useState(false)
 
   const handleErr = useCallback(
     (err: unknown) => {
@@ -40,12 +42,15 @@ export function GlobalUsagePanel({ window }: { window: string }) {
 
   const loadMetrics = useCallback(async () => {
     setMetricsError(null)
+    setFetching(true)
     try {
       // 单次取数：窗口/粒度由服务端按日汇总口径解析（不再拼 start/end，monthSeries 同响应返回）。
       const base = `/api/admin/metrics/global?window=${encodeURIComponent(window)}&granularity=${granularity}`
       setMetrics(await adminApi<MetricsResp>(base))
     } catch (err) {
       handleErr(err)
+    } finally {
+      setFetching(false)
     }
   }, [window, granularity, handleErr])
 
@@ -69,6 +74,7 @@ export function GlobalUsagePanel({ window }: { window: string }) {
       metricsError={metricsError}
       onRetry={() => void loadMetrics()}
       loading={loading}
+      refreshing={fetching}
       window={window}
       scope="整体"
     />

@@ -42,6 +42,8 @@ export interface UsageChartsPanelProps {
   onRetry: () => void
   /** 初次拉取在途且尚无数据：驱动 ChartCard loading 与概览"加载中…"。 */
   loading: boolean
+  /** 重拉在途（切窗口/粒度后旧数据仍在展示）：仅禁用导出，避免 CSV 内容与文件名窗口错位。 */
+  refreshing?: boolean
   /** 当前统计窗口（如 '30d'）：与取数同源，导出文件名用。 */
   window: string
   /** 导出范围标识（整体='整体'，单系统=系统名）：导出文件名用。 */
@@ -59,6 +61,7 @@ export function UsageChartsPanel({
   metricsError,
   onRetry,
   loading,
+  refreshing = false,
   window,
   scope,
   freshness = null,
@@ -97,8 +100,9 @@ export function UsageChartsPanel({
               <option value="month">月</option>
             </select>
           </label>
-          {/* 导出当前窗口+粒度的趋势序列 CSV；空数据/加载中禁用（数据与趋势图同源）。 */}
-          <button className="btn btn-ghost btn-sm" disabled={!hasTs || loading} onClick={onExportCsv}>
+          {/* 导出当前窗口+粒度的趋势序列 CSV；空数据/加载中/重拉在途禁用（数据与趋势图同源，
+              在途期间旧数据与新文件名错位，待新响应到达后再可导）。 */}
+          <button className="btn btn-ghost btn-sm" disabled={!hasTs || loading || refreshing} onClick={onExportCsv}>
             导出 CSV
           </button>
         </div>

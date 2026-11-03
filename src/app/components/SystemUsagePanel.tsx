@@ -39,6 +39,8 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
   // （仅在概览卡内提示，保留粒度选择器与图表骨架，可点重试清除，避免一次 502 后死局）。
   const [error, setError] = useState<string | null>(null)
   const [metricsError, setMetricsError] = useState<string | null>(null)
+  // 重拉在途：切窗口/粒度后旧数据仍在展示，仅用于禁用导出（防 CSV 内容与文件名窗口错位）。
+  const [fetching, setFetching] = useState(false)
 
   const handleErr = useCallback(
     (err: unknown, set: (m: string | null) => void) => {
@@ -80,11 +82,14 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
       return
     }
     setMetricsError(null)
+    setFetching(true)
     try {
       const base = `/api/admin/consumers/${consumerId}/metrics?window=${encodeURIComponent(window)}&granularity=${granularity}`
       setMetrics(await adminApi<MetricsResp>(base))
     } catch (err) {
       handleErr(err, setMetricsError)
+    } finally {
+      setFetching(false)
     }
   }, [consumerId, window, granularity, handleErr])
 
@@ -113,6 +118,7 @@ export function SystemUsagePanel({ systemId, window }: { systemId: number; windo
       metricsError={metricsError}
       onRetry={() => void loadMetrics()}
       loading={loading}
+      refreshing={fetching}
       window={window}
       scope={systemName ?? `系统${systemId}`}
     />
