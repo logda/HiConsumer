@@ -174,6 +174,24 @@ button:disabled {
   flex-wrap: wrap;
   margin-top: 20px;
 }
+/* 加载/状态切换文案时保持按钮宽度稳定：各文案叠放在同一网格单元，宽度取最宽者；
+   隐藏面用 visibility 而非 display，既保留占位又不进入可访问性树 */
+.btn-stable {
+  display: inline-grid;
+  justify-items: center;
+}
+.btn-stable > .btn-face {
+  grid-area: 1 / 1;
+}
+.btn-stable > .btn-face[data-hidden='true'] {
+  visibility: hidden;
+}
+/* 键盘焦点环：与输入框的品牌色焦点样式保持一致 */
+button:focus-visible,
+.btn:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
 
 /* 表格 */
 table {

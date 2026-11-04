@@ -39,8 +39,9 @@ export default function AdminLogin() {
           <label>密码</label>
           <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
           <div className="actions">
-            <button type="submit" disabled={busy}>
-              {busy ? '登录中…' : '登录'}
+            <button type="submit" disabled={busy} className="btn-stable">
+              <span className="btn-face" data-hidden={busy}>登录</span>
+              <span className="btn-face" data-hidden={!busy}>登录中…</span>
             </button>
             <a className="btn btn-ghost" href="/">
               返回申请门户

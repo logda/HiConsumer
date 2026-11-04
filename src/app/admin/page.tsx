@@ -174,8 +174,9 @@ export default function AdminHome() {
         <div className="row-between">
           <h2 style={{ margin: 0 }}>授权同步异常</h2>
           <div className="actions" style={{ marginTop: 0 }}>
-            <button className="btn-ghost btn-sm" disabled={retryBusy} onClick={() => void onRetrySync()}>
-              {retryBusy ? '重试中…' : '重试同步'}
+            <button className="btn-ghost btn-sm btn-stable" disabled={retryBusy} onClick={() => void onRetrySync()}>
+              <span className="btn-face" data-hidden={retryBusy}>重试同步</span>
+              <span className="btn-face" data-hidden={!retryBusy}>重试中…</span>
             </button>
             {failedGrants.length > 0 && (
               <button className="btn-ghost btn-sm" onClick={() => setFailedExpanded((v) => !v)}>

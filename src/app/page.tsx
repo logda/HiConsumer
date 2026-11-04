@@ -248,8 +248,9 @@ export default function ApplicantPortal() {
           <textarea value={form.remark} onChange={set('remark')} />
 
           <div className="actions">
-            <button type="submit" disabled={submitting}>
-              {submitting ? '提交中…' : '提交申请'}
+            <button type="submit" disabled={submitting} className="btn-stable">
+              <span className="btn-face" data-hidden={submitting}>提交申请</span>
+              <span className="btn-face" data-hidden={!submitting}>提交中…</span>
             </button>
           </div>
         </form>

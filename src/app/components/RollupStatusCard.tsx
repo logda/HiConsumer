@@ -303,8 +303,9 @@ export function RollupStatusCard() {
                   : `天数须为 1~${MAX_REBUILD_DAYS} 的整数。`}
             </div>
             <div style={{ marginTop: 8 }}>
-              <button className="btn btn-sm" onClick={() => void submitRebuild()} disabled={submitting}>
-                {submitting ? '提交中…' : '开始重建'}
+              <button className="btn btn-sm btn-stable" onClick={() => void submitRebuild()} disabled={submitting}>
+                <span className="btn-face" data-hidden={submitting}>开始重建</span>
+                <span className="btn-face" data-hidden={!submitting}>提交中…</span>
               </button>
             </div>
             {notice && (

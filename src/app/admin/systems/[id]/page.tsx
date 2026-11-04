@@ -420,11 +420,13 @@ export default function SystemDetailPage() {
             <div className="actions" style={{ marginTop: 8 }}>
               {revealState !== 'shown' && (
                 <button
-                  className="btn-ghost btn-sm"
+                  className="btn-ghost btn-sm btn-stable"
                   disabled={revealState === 'loading' || revealState === 'unavailable' || consumer.status === 'reserved'}
                   onClick={() => void onReveal()}
                 >
-                  {revealState === 'loading' ? '读取中…' : revealState === 'unavailable' ? '明文不可用' : '显示明文 Key'}
+                  <span className="btn-face" data-hidden={revealState !== 'idle'}>显示明文 Key</span>
+                  <span className="btn-face" data-hidden={revealState !== 'loading'}>读取中…</span>
+                  <span className="btn-face" data-hidden={revealState !== 'unavailable'}>明文不可用</span>
                 </button>
               )}
               {revealState === 'shown' && plainCred && (
@@ -502,8 +504,9 @@ export default function SystemDetailPage() {
               />
             </label>
             <div className="actions" style={{ marginTop: 8 }}>
-              <button className="btn-sm" disabled={grantBusy} onClick={() => void onSubmitGrant()}>
-                {grantBusy ? '提交中…' : '授权'}
+              <button className="btn-sm btn-stable" disabled={grantBusy} onClick={() => void onSubmitGrant()}>
+                <span className="btn-face" data-hidden={grantBusy}>授权</span>
+                <span className="btn-face" data-hidden={!grantBusy}>提交中…</span>
               </button>
             </div>
           </>

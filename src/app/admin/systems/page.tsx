@@ -219,8 +219,9 @@ export default function SystemsPage() {
               </div>
             </div>
             <div className="actions">
-              <button type="submit" disabled={submitting}>
-                {submitting ? '创建中…' : '创建'}
+              <button type="submit" disabled={submitting} className="btn-stable">
+                <span className="btn-face" data-hidden={submitting}>创建</span>
+                <span className="btn-face" data-hidden={!submitting}>创建中…</span>
               </button>
               <button
                 type="button"
@@ -286,8 +287,9 @@ export default function SystemsPage() {
                 </div>
               </div>
               <div className="actions">
-                <button type="submit" disabled={importing}>
-                  {importing ? '导入中…' : '导入'}
+                <button type="submit" disabled={importing} className="btn-stable">
+                  <span className="btn-face" data-hidden={importing}>导入</span>
+                  <span className="btn-face" data-hidden={!importing}>导入中…</span>
                 </button>
                 <button
                   type="button"
