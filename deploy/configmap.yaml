@@ -24,3 +24,11 @@ data:
   METRICS_SOURCE_RETENTION_DAYS: "45"
   # 可选：审批/到期通知 webhook（留空则不通知）
   # NOTIFY_WEBHOOK_URL: ""
+  # ---- 统一应用网关接入 ----
+  # 生产恒为 gateway：用户身份由网关注入 X-Employeenum 头（无头请求=绕过网关直连，一律 401）
+  AUTH_MODE: "gateway"
+  # 统一应用网关按 /{应用ID}/... 前缀路由：示例值 /myapp1，部署时替换为 AIP 应用 ID。
+  # 必须与镜像构建时的 BASE_PATH 一致（Next basePath 同时作用于页面与 /api/health 探针路径）。
+  BASE_PATH: "/myapp1"
+  # DEV_USER_EMPNO 仅限本地 dev 模式模拟登录工号，禁止在生产设置
+  # DEV_USER_EMPNO: ""

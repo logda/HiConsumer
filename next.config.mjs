@@ -9,6 +9,10 @@ const isNodeBuiltin = (request) =>
 const nextConfig = {
   output: 'standalone',
   reactStrictMode: true,
+  // 统一应用网关按 /{应用ID}/... 前缀路由（应用 ID 即 AIP 平台应用 ID）：
+  // 构建时置 BASE_PATH=/<应用ID>，Next 会给页面与 API 路由统一加前缀；
+  // 不带该变量构建 = 现状无前缀，本地开发不变。注意构建期与运行期 BASE_PATH 必须一致。
+  basePath: process.env.BASE_PATH || undefined,
   experimental: {
     // 启用 instrumentation.ts 的 register() 服务启动钩子（Next 14 需显式开启），
     // 用于拉起内嵌的到期回收器 Reaper。
