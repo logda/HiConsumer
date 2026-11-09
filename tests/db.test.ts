@@ -188,19 +188,19 @@ describe('openDb v1→v2→v3→v4 迁移', () => {
   test('全新库：user_version=REQUIRED 且两表含 origin 列', () => {
     const db = openDb(':memory:')
     expect(db.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
-    expect(REQUIRED_SCHEMA_VERSION).toBe(5)
+    expect(REQUIRED_SCHEMA_VERSION).toBe(6)
     expect(columnNames(db, 'business_systems')).toContain('origin')
     expect(columnNames(db, 'consumers')).toContain('origin')
     db.close()
   })
 
-  test('fail-fast 保持：user_version=6 未知版本 → 抛版本不兼容', () => {
+  test('fail-fast 保持：user_version=7 未知版本 → 抛版本不兼容', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'future.sqlite')
     try {
       makeV1Db(file)
       const raw = new Database(file)
-      raw.pragma('user_version = 6')
+      raw.pragma('user_version = 7')
       raw.close()
       expect(() => openDb(file)).toThrow(/版本不兼容/)
     } finally {
@@ -388,5 +388,100 @@ describe('openDb v4→v5 存量取整迁移', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('openDb v5→v6 system_owners 迁移', () => {
+  /** 构造真实 v5 库：v5 fixture（无 system_owners 表）+ user_version=5 + 存量负责人（含空工号）。 */
+  function makeV5Db(file: string): void {
+    const raw = new Database(file)
+    raw.exec(readFileSync(join(process.cwd(), 'tests/fixtures/schema-v5.sql'), 'utf8'))
+    raw.pragma('user_version = 5')
+    raw
+      .prepare(
+        `INSERT INTO business_systems (system_code,name,owner_name,owner_empno,status,origin,created_at,updated_at)
+         VALUES ('S1','系统一','张三','E1','active','platform','t','t')`,
+      )
+      .run()
+    raw
+      .prepare(
+        `INSERT INTO business_systems (system_code,name,owner_name,owner_empno,status,origin,created_at,updated_at)
+         VALUES ('S2','系统二','李四','E2','active','platform','t','t')`,
+      )
+      .run()
+    raw
+      .prepare(
+        `INSERT INTO business_systems (system_code,name,owner_name,owner_empno,status,origin,created_at,updated_at)
+         VALUES ('S3','系统三','王五','','active','platform','t','t')`,
+      )
+      .run()
+    raw.close()
+  }
+
+  test('v5 库自动升 v6：system_owners 建表 + 存量 owner 迁入（空工号除外）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
+    const file = join(dir, 'v5.sqlite')
+    try {
+      makeV5Db(file)
+      const db = openDb(file)
+      expect(db.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
+      expect(tableNames(db)).toContain('system_owners')
+      expect(db.prepare(`SELECT system_id, owner_empno FROM system_owners ORDER BY id`).all()).toEqual([
+        { system_id: 1, owner_empno: 'E1' },
+        { system_id: 2, owner_empno: 'E2' },
+      ])
+      db.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('v5→v6 幂等重开：版本仍为 6、owner 不重复', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
+    const file = join(dir, 'v5.sqlite')
+    try {
+      makeV5Db(file)
+      openDb(file).close()
+      const db2 = openDb(file)
+      expect(db2.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
+      expect(db2.prepare(`SELECT COUNT(*) AS n FROM system_owners`).get()).toEqual({ n: 2 })
+      db2.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('v1 旧库一次 openDb 直达 v6（逐级链路贯通，负责人随迁）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
+    const file = join(dir, 'v1.sqlite')
+    try {
+      const raw = new Database(file)
+      raw.exec(readFileSync(join(process.cwd(), 'tests/fixtures/schema-v1.sql'), 'utf8'))
+      raw.pragma('user_version = 1')
+      raw
+        .prepare(
+          `INSERT INTO business_systems (system_code,name,owner_name,owner_empno,status,created_at,updated_at)
+           VALUES ('S1','系统一','张三','E1','active','t','t')`,
+        )
+        .run()
+      raw.close()
+
+      const db = openDb(file)
+      expect(db.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
+      expect(tableNames(db)).toContain('system_owners')
+      expect(db.prepare(`SELECT owner_empno FROM system_owners WHERE system_id=1`).get()).toEqual({
+        owner_empno: 'E1',
+      })
+      db.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('全新库含 system_owners 表且版本=REQUIRED', () => {
+    const db = openDb(':memory:')
+    expect(REQUIRED_SCHEMA_VERSION).toBe(6)
+    expect(tableNames(db)).toContain('system_owners')
+    db.close()
   })
 })

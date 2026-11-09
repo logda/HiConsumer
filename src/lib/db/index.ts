@@ -9,11 +9,12 @@ export type DB = Database.Database
  * v1→v2 为仅加列的兼容迁移（business_systems/consumers 各加 origin）；
  * v2→v3 为仅加表的兼容迁移（daily_usage_rollups/usage_rollup_runs/usage_rollup_state）；
  * v3→v4 为仅加表的兼容迁移（usage_rollup_jobs 任务历史）；
- * v4→v5 为仅改数据的兼容迁移（daily_usage_rollups 存量小数取整，对齐采集器落库取整口径），
- * 均自动升级、数据保留；更早的旧库（user_version=0 且已含旧结构）与未来版本（>5）
+ * v4→v5 为仅改数据的兼容迁移（daily_usage_rollups 存量小数取整，对齐采集器落库取整口径）；
+ * v5→v6 为仅加表的兼容迁移（system_owners 多负责人，存量单负责人自动迁入），
+ * 均自动升级、数据保留；更早的旧库（user_version=0 且已含旧结构）与未来版本（>6）
  * 启动时明确报版本不兼容，不自动清空或破坏性升级；开发环境应改用新的 SQLite 文件，旧文件保留备份。
  */
-export const REQUIRED_SCHEMA_VERSION = 5
+export const REQUIRED_SCHEMA_VERSION = 6
 
 /**
  * 定位 schema.sql（bundler 安全）：不使用 `import.meta.url` —— Next 的 webpack 打包会注入
@@ -61,7 +62,13 @@ export function openDb(path: string): DB {
   }
 
   if (currentVersion === REQUIRED_SCHEMA_VERSION) return db
-  if (currentVersion === 1 || currentVersion === 2 || currentVersion === 3 || currentVersion === 4) {
+  if (
+    currentVersion === 1 ||
+    currentVersion === 2 ||
+    currentVersion === 3 ||
+    currentVersion === 4 ||
+    currentVersion === 5
+  ) {
     migrate(db, currentVersion)
     return db
   }
@@ -120,6 +127,19 @@ function migrate(db: DB, from: number): void {
            request_count = round(request_count),
            service_duration_ms = round(service_duration_ms),
            first_token_duration_ms = round(first_token_duration_ms)`,
+    )
+    db.pragma('user_version = 5')
+    from = 5
+  }
+  if (from === 5) {
+    // v5→v6：仅加表（system_owners 多负责人）+ 存量数据迁移。schema.sql 为
+    // CREATE ... IF NOT EXISTS，对已存在表是幂等 no-op；存量单负责人从
+    // business_systems.owner_empno 迁入（INSERT OR IGNORE 幂等，UNIQUE 防重；空工号除外）。
+    // business_systems 旧列保留不删（历史快照仍依赖），v6 起新代码写入路径不再使用。
+    db.exec(readFileSync(resolveSchemaPath(), 'utf8'))
+    db.exec(
+      `INSERT OR IGNORE INTO system_owners (system_id, owner_empno, created_at)
+       SELECT id, owner_empno, created_at FROM business_systems WHERE owner_empno <> ''`,
     )
     db.pragma(`user_version = ${REQUIRED_SCHEMA_VERSION}`)
     return

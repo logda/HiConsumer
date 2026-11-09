@@ -191,3 +191,14 @@ CREATE TABLE IF NOT EXISTS usage_rollup_jobs (
 
 -- 看板按开始时间倒序分页查询
 CREATE INDEX IF NOT EXISTS idx_rollup_jobs_started ON usage_rollup_jobs(started_at DESC);
+
+-- 系统负责人多对多（v6）：全链路只用工号（姓名退场）；工号 trim 后入库，(system_id, owner_empno) 唯一。
+-- 存量单负责人由 v5→v6 迁移从 business_systems.owner_empno 自动迁入（空工号除外）。
+CREATE TABLE IF NOT EXISTS system_owners (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  system_id   INTEGER NOT NULL REFERENCES business_systems(id),
+  owner_empno TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  UNIQUE(system_id, owner_empno)
+);
+CREATE INDEX IF NOT EXISTS idx_system_owners_empno ON system_owners(owner_empno);
