@@ -27,8 +27,12 @@ export async function GET(request: Request): Promise<Response> {
     return NextResponse.json({ error: 'status 须为 pending|active|disabled' }, { status: 400 })
   }
   const systems = deps.systems.list(raw ? (raw as SystemStatus) : undefined)
-  // 多负责人：每行附负责人工号数组（权威数据源 system_owners）。
-  const rows = systems.map((s) => ({ ...s, owner_empnos: deps.systemOwners.listBySystem(s.id) }))
+  // 多负责人：每行附负责人工号数组（权威数据源 system_owners）；
+  // 姓名退场：owner_name 列保留在库但不再透出（方案§6，全链路仅工号）。
+  const rows = systems.map(({ owner_name: _ownerName, ...rest }) => ({
+    ...rest,
+    owner_empnos: deps.systemOwners.listBySystem(rest.id),
+  }))
   return NextResponse.json({ systems: rows })
 }
 

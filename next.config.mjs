@@ -13,6 +13,10 @@ const nextConfig = {
   // 构建时置 BASE_PATH=/<应用ID>，Next 会给页面与 API 路由统一加前缀；
   // 不带该变量构建 = 现状无前缀，本地开发不变。注意构建期与运行期 BASE_PATH 必须一致。
   basePath: process.env.BASE_PATH || undefined,
+  // basePath 只改写页面/路由 URL，不改写运行时 fetch()：前端代码里的 `/api/...`
+  // 根相对路径不会自动带前缀。构建期把 BASE_PATH 透传给浏览器代码，由前端
+  // fetch 助手（components/api.ts）统一拼接；须与上方 basePath 同时设置。
+  env: { NEXT_PUBLIC_BASE_PATH: process.env.BASE_PATH ?? '' },
   experimental: {
     // 启用 instrumentation.ts 的 register() 服务启动钩子（Next 14 需显式开启），
     // 用于拉起内嵌的到期回收器 Reaper。

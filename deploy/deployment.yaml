@@ -59,10 +59,12 @@ spec:
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10
-          # 存活探针打门户首页（客户端组件，恒 200）
+          # 存活探针同打免鉴权健康端点：basePath 部署形态下门户首页 `/` 会 404，
+          # 不能作为存活依据（否则 CrashLoopBackOff）。与前缀部署相关的注意事项同上。
           livenessProbe:
             httpGet:
-              path: /
+              # 部署时按 AIP 应用 ID 替换前缀：/<应用ID>/api/health（与 readinessProbe 同步修改）
+              path: /api/health
               port: http
             initialDelaySeconds: 15
             periodSeconds: 20

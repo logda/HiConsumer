@@ -193,7 +193,7 @@ kubectl logs -l app=higress-consumer-portal | grep usage-rollup  # 应见 "[usag
 
 - Deployment `replicas: 1` + `strategy: Recreate`（ReadWriteOnce PVC 同一时刻只能被一个 Pod 挂载，滚动更新会因卷独占而死锁）。
 - Service 为 ClusterIP:80 → 容器 3000。对外发布请自行叠加 Ingress / Higress 路由（含 TLS 与访问控制）。
-- 就绪探针打 `/<应用ID>/api/health`（免鉴权健康端点：验证 config 已加载、SQLite 可打开；带 basePath 前缀，见 deployment.yaml 注释）；存活探针打 `/`。
+- 就绪/存活探针均打 `/<应用ID>/api/health`（免鉴权健康端点：验证 config 已加载、SQLite 可打开；basePath 部署下首页 `/` 会 404，不能作存活依据，见 deployment.yaml 注释）。
 
 ---
 

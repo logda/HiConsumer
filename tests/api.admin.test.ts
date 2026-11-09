@@ -133,6 +133,8 @@ describe('审批', () => {
     expect(r.status).toBe(200)
     const body = await r.json()
     expect(body.applications.length).toBe(1)
+    // 姓名退场：管理端 API 契约不得透出姓名键（历史行可能含真名）。
+    expect(JSON.stringify(body)).not.toContain('"applicant_name"')
   })
 
   test('GET applications?status=pending 内嵌 items/current_grants/system_status（审批预览，方案§7）', async () => {
@@ -218,6 +220,8 @@ describe('系统管理', () => {
     const row = body.systems.find((s: { id: number }) => s.id === systemId)
     expect(row).toBeTruthy()
     expect(row.owner_empnos).toEqual(['E1']) // 多负责人数组透出
+    // 姓名退场：列表不得透出 owner_name 键。
+    expect(JSON.stringify(body)).not.toContain('"owner_name"')
   })
 
   test('GET systems/[id] 详情→200 {system, consumer(掩码不含明文), grants, applications}', async () => {
@@ -231,6 +235,9 @@ describe('系统管理', () => {
     const body = await r.json()
     expect(body.system.id).toBe(systemId)
     expect(body.system.owner_empnos).toEqual(['E1']) // 多负责人数组透出
+    // 姓名退场：system 与内嵌 applications 均不得透出姓名键。
+    expect(JSON.stringify(body)).not.toContain('"owner_name"')
+    expect(JSON.stringify(body)).not.toContain('"applicant_name"')
     expect(body.consumer).toBeTruthy()
     expect(body.consumer).not.toHaveProperty('credential') // 明文绝不进详情
     expect(body.consumer.credential_mask).toMatch(/^sk-\*\*\*\*/)

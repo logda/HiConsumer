@@ -24,9 +24,11 @@ export async function GET(request: Request): Promise<Response> {
   }
 
   const applications = deps.applications.listPending().map((r) => {
+    // 姓名退场：applicant_name 列保留在库但不再透出（方案§6，全链路仅工号）。
+    const { applicant_name: _applicantName, ...rest } = r
     const consumer = deps.consumers.getBySystemId(r.system_id)
     return {
-      ...r,
+      ...rest,
       system_status: deps.systems.getById(r.system_id)?.status ?? null,
       items: deps.items.listByApplication(r.id).map((it) => {
         const m = deps.modelCatalog.getById(it.model_id)

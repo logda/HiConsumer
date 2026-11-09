@@ -51,13 +51,19 @@ export async function GET(request: Request, { params }: { params: { id: string }
     ? deps.grants.listAllWithRoute().filter((gr) => gr.consumer_id === consumerRow.id)
     : []
 
-  const applications = deps.applications.listBySystem(id).map((app) => ({
-    ...app,
-    items: deps.items.listByApplication(app.id),
-  }))
+  // 姓名退场：申请历史不再透出 applicant_name（方案§6，全链路仅工号）。
+  const applications = deps.applications.listBySystem(id).map((app) => {
+    const { applicant_name: _applicantName, ...appRest } = app
+    return {
+      ...appRest,
+      items: deps.items.listByApplication(app.id),
+    }
+  })
 
-  // 多负责人：负责人工号数组随详情透出（权威数据源 system_owners）。
-  return NextResponse.json({ system: { ...system, owner_empnos: deps.systemOwners.listBySystem(id) }, consumer, grants, applications })
+  // 多负责人：负责人工号数组随详情透出（权威数据源 system_owners）；
+  // 姓名退场：owner_name 列保留在库但不再透出（方案§6）。
+  const { owner_name: _ownerName, ...systemRest } = system
+  return NextResponse.json({ system: { ...systemRest, owner_empnos: deps.systemOwners.listBySystem(id) }, consumer, grants, applications })
 }
 
 /** PATCH 入参：改名与/或整体替换负责人（口径与 newSystemSchema 一致：工号 trim 有界，数组 1..20）。 */
@@ -93,8 +99,9 @@ export async function PATCH(request: Request, { params }: { params: { id: string
   }
   try {
     deps.applicationService.updateSystemProfile(id, parsed.data, g.admin)
-    const system = deps.systems.getById(id)!
-    return NextResponse.json({ system: { ...system, owner_empnos: deps.systemOwners.listBySystem(id) } })
+    const updated = deps.systems.getById(id)!
+    const { owner_name: _updatedOwnerName, ...updatedRest } = updated
+    return NextResponse.json({ system: { ...updatedRest, owner_empnos: deps.systemOwners.listBySystem(id) } })
   } catch (err) {
     // 业务规则冲突 → 400，透出可读原因（跨 webpack 层须用 err.name 判定）。
     if (isBusinessRuleError(err)) {

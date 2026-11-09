@@ -40,7 +40,11 @@ export async function api<T>(path: string, opts: CallOpts = {}): Promise<T> {
     const t = getToken()
     if (t) headers.Authorization = `Bearer ${t}`
   }
-  const res = await fetch(path, {
+  // basePath 部署形态：调用点 path 均为根相对路径（`/api/...` 相对站点根解析、
+  // 不继承页面前缀，Next basePath 不改写运行时 fetch），须显式拼上构建期
+  // 由 BASE_PATH 注入的前缀；无前缀时为空串，本地开发行为不变。
+  const base = process.env.NEXT_PUBLIC_BASE_PATH ?? ''
+  const res = await fetch(base + path, {
     method: opts.method ?? 'GET',
     headers,
     body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
