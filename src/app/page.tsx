@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import Link from 'next/link'
 import { api, ApiError } from './components/api'
 import { StatusBadge, requestTypeLabel } from './components/StatusBadge'
 import { submitApplicationSchema, type SubmitApplicationInput } from '@/lib/validation/applicationSchema'
@@ -25,7 +26,6 @@ interface ItemView {
 }
 interface ApplicationRowView {
   id: number
-  applicant_name: string
   applicant_empno: string
   request_type: 'add' | 'renew' | 'revoke'
   status: string
@@ -68,7 +68,10 @@ export default function ApplicantPortal() {
   // 归属系统：从管理端已建档的系统中选择（system_id 必填；建档已收归管理端，门户不再随单建档）。
   const [systemId, setSystemId] = useState<string>('')
   const [requestType, setRequestType] = useState<'add' | 'renew' | 'revoke'>('add')
-  const [form, setForm] = useState({ applicant_name: '', applicant_empno: '', scenario: '', remark: '' })
+  // 网关注入身份（方案§5.2）：工号由 /api/me 获取；401 = 绕过网关直连，隐藏表单只留提示。
+  const [empno, setEmpno] = useState('')
+  const [authFailed, setAuthFailed] = useState(false)
+  const [form, setForm] = useState({ scenario: '', remark: '' })
   const [selected, setSelected] = useState<number[]>([])
   // 每个已选模型的申请到期日（'' = 长期）；撤销不看期限。
   const [expiry, setExpiry] = useState<Record<number, string>>({})
@@ -87,6 +90,9 @@ export default function ApplicantPortal() {
 
   useEffect(() => {
     setToday(new Date().toISOString().slice(0, 10))
+    api<{ empno: string }>('/api/me')
+      .then((r) => setEmpno(r.empno))
+      .catch(() => setAuthFailed(true))
     api<{ models: ModelOption[] }>('/api/models?enabled=1')
       .then((r) => setModels(r.models))
       .catch(() => setFormError('模型目录加载失败，请稍后重试'))
@@ -104,7 +110,13 @@ export default function ApplicantPortal() {
       setRows(r.applications)
       setTotal(r.total)
     } catch (err) {
-      setListError(err instanceof ApiError ? err.message : '加载失败，请稍后重试')
+      setListError(
+        err instanceof ApiError && err.status === 401
+          ? '请通过统一应用网关访问本系统'
+          : err instanceof ApiError
+            ? err.message
+            : '加载失败，请稍后重试',
+      )
     } finally {
       setListLoading(false)
     }
@@ -127,11 +139,10 @@ export default function ApplicantPortal() {
       requested_expires_at: requestType === 'revoke' ? null : expiry[id] ? expiry[id] : null,
     }))
     // system_id 恒取所选系统（未选时 Number('')=0，交由下方共享 schema 的 positive 校验拦截）。
+    // 身份（工号）由网关注入、服务端从可信头取，payload 不再携带任何身份字段。
     return {
       system_id: Number(systemId),
       request_type: requestType,
-      applicant_name: form.applicant_name,
-      applicant_empno: form.applicant_empno,
       scenario: form.scenario,
       remark: form.remark || undefined,
       items,
@@ -168,13 +179,27 @@ export default function ApplicantPortal() {
   return (
     <div className="container">
       <h1>大模型 APIKEY 申请门户</h1>
+      <div className="row-between" style={{ marginBottom: 8 }}>
+        {authFailed ? (
+          <span className="muted">未识别到登录身份</span>
+        ) : (
+          <span>
+            当前身份：工号 <strong>{empno}</strong>
+          </span>
+        )}
+        <span>
+          <Link href="/my-systems" style={{ marginRight: 16 }}>
+            我的系统 →
+          </Link>
+          <Link href="/admin/login">管理员登录 →</Link>
+        </span>
+      </div>
+      {authFailed && <div className="alert alert-error">请通过统一应用网关访问本系统（未检测到登录身份）。</div>}
       <p className="subtitle">
         一个业务系统对应一份长期网关身份与 Key；后续模型新增/续期/撤销都不会产生新的 Key。提交后由管理员审批。
-        <a href="/admin/login" style={{ marginLeft: 8 }}>
-          管理员登录 →
-        </a>
       </p>
 
+      {!authFailed && (
       <div className="card">
         <h2>填写申请</h2>
         {formError && <div className="alert alert-error">{formError}</div>}
@@ -192,7 +217,7 @@ export default function ApplicantPortal() {
             ))}
           </select>
           {systems.length === 0 && (
-            <div className="muted">暂无可选系统，请联系管理员在后台建档。</div>
+            <div className="muted">暂无你负责的系统，请联系管理员将你添加为系统负责人。</div>
           )}
 
           <label>申请类型</label>
@@ -208,10 +233,6 @@ export default function ApplicantPortal() {
             新增：当前无有效权限时申请；续期：延长现有限期权限（不可缩短）；撤销：提前收回权限。
           </div>
 
-          <label>申请人名称</label>
-          <input type="text" value={form.applicant_name} onChange={set('applicant_name')} />
-          <label>申请人工号</label>
-          <input type="text" value={form.applicant_empno} onChange={set('applicant_empno')} />
           <label>业务场景简述</label>
           <textarea value={form.scenario} onChange={set('scenario')} />
 
@@ -255,6 +276,7 @@ export default function ApplicantPortal() {
           </div>
         </form>
       </div>
+      )}
 
       <div className="card">
         <div className="row-between" style={{ marginBottom: 8 }}>
@@ -299,10 +321,7 @@ export default function ApplicantPortal() {
             <tbody>
               {rows.map((a) => (
                 <tr key={a.id}>
-                  <td>
-                    {a.applicant_name}
-                    <div className="muted">{a.applicant_empno}</div>
-                  </td>
+                  <td>{a.applicant_empno}</td>
                   <td>
                     {a.system.name}
                     <div className="muted">{a.system.system_code}</div>
