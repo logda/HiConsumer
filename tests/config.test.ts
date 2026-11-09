@@ -9,6 +9,9 @@ const base = {
   ADMIN_USERNAME: 'a',
   ADMIN_PASSWORD: 'b',
   JWT_SECRET: 's',
+  // 身份默认（T1 起）：dev 模式 + 模拟工号；loadConfig 缺省 dev 需要配套 DEV_USER_EMPNO。
+  AUTH_MODE: 'dev',
+  DEV_USER_EMPNO: 'DEV001',
 }
 
 describe('loadConfig', () => {
@@ -74,5 +77,36 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ ...base, METRICS_SOURCE_RETENTION_DAYS: '0' } as any)).toThrow(/METRICS_SOURCE_RETENTION_DAYS/)
     expect(() => loadConfig({ ...base, METRICS_SOURCE_RETENTION_DAYS: '5.5' } as any)).toThrow(/METRICS_SOURCE_RETENTION_DAYS/)
     expect(() => loadConfig({ ...base, METRICS_SOURCE_RETENTION_DAYS: 'abc' } as any)).toThrow(/METRICS_SOURCE_RETENTION_DAYS/)
+  })
+
+  test('AUTH_MODE 非法值 → 启动报错', () => {
+    expect(() => loadConfig({ ...base, AUTH_MODE: 'sso' } as any)).toThrow(/AUTH_MODE/)
+  })
+
+  test('dev 模式缺 DEV_USER_EMPNO → 报错', () => {
+    expect(() => loadConfig({ ...base, DEV_USER_EMPNO: '' } as any)).toThrow(/DEV_USER_EMPNO/)
+    expect(() => loadConfig({ ...base, DEV_USER_EMPNO: undefined } as any)).toThrow(/DEV_USER_EMPNO/)
+  })
+
+  test('gateway 模式配置 DEV_USER_EMPNO → 报错（防生产误用模拟身份）', () => {
+    expect(() => loadConfig({ ...base, AUTH_MODE: 'gateway', DEV_USER_EMPNO: 'X' } as any)).toThrow(/DEV_USER_EMPNO/)
+  })
+
+  test('BASE_PATH 非法（缺前导斜杠/多段/含空格）→ 报错', () => {
+    expect(() => loadConfig({ ...base, BASE_PATH: 'myapp1' } as any)).toThrow(/BASE_PATH/)
+    expect(() => loadConfig({ ...base, BASE_PATH: '/a/b' } as any)).toThrow(/BASE_PATH/)
+    expect(() => loadConfig({ ...base, BASE_PATH: '/app 1' } as any)).toThrow(/BASE_PATH/)
+  })
+
+  test('合法 gateway 配置 → authMode=gateway、basePath 生效；缺省 dev + 空 basePath', () => {
+    // base 自带 dev 身份，切 gateway 时必须显式清掉 DEV_USER_EMPNO（否则命中组合校验）。
+    const gw = loadConfig({ ...base, AUTH_MODE: 'gateway', DEV_USER_EMPNO: undefined, BASE_PATH: '/myapp1' } as any)
+    expect(gw.authMode).toBe('gateway')
+    expect(gw.basePath).toBe('/myapp1')
+    expect(gw.devUserEmpno).toBe('')
+    const dev = loadConfig(base as any)
+    expect(dev.authMode).toBe('dev')
+    expect(dev.devUserEmpno).toBe('DEV001')
+    expect(dev.basePath).toBe('')
   })
 })

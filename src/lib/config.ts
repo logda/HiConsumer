@@ -15,6 +15,12 @@ export interface AppConfig {
   usageRollupBackfillDays: 'auto' | number
   /** 上游指标保留期（天），用于计算可恢复边界；未设时 undefined，由 RetentionProbe 探测优先。 */
   metricsSourceRetentionDays: number | undefined
+  /** 用户认证模式：gateway=生产，信任网关注入的 X-Employeenum；dev=本地开发模拟工号。 */
+  authMode: 'gateway' | 'dev'
+  /** dev 模式模拟工号（必填非空）；gateway 模式下恒为空串且配置即报错。 */
+  devUserEmpno: string
+  /** 统一应用网关要求的 API 统一前缀（如 /myapp1）；缺省 '' = 无前缀（现状行为）。 */
+  basePath: string
   notifyWebhookUrl?: string
 }
 
@@ -79,7 +85,50 @@ function parseRetentionDays(raw: string | undefined): number | undefined {
   return n
 }
 
+/**
+ * 解析并校验用户认证模式，缺省 dev（本地友好；生产漏配由部署清单强制 gateway）。
+ * 只接受 gateway / dev，非法值 fail-fast，风格与 parseScanInterval 一致。
+ */
+function parseAuthMode(raw: string | undefined): 'gateway' | 'dev' {
+  if (raw === undefined || raw === '') return 'dev'
+  if (raw !== 'gateway' && raw !== 'dev') {
+    throw new Error(`AUTH_MODE 必须是 gateway 或 dev，收到: ${raw}`)
+  }
+  return raw
+}
+
+/**
+ * 解析并校验统一应用网关前缀，缺省 ''（无前缀，本地开发行为不变）。
+ * 非空时必须为单段前缀（/^\/[A-Za-z0-9._-]+$/，如 /myapp1），多段/缺斜杠/含空格 fail-fast。
+ */
+function parseBasePath(raw: string | undefined): string {
+  if (raw === undefined || raw === '') return ''
+  if (!/^\/[A-Za-z0-9._-]+$/.test(raw)) {
+    throw new Error(
+      `BASE_PATH 必须是单段路径（如 /myapp1，仅字母/数字与 . _ -），收到: ${raw}`,
+    )
+  }
+  return raw
+}
+
+/**
+ * 组合校验身份配置：
+ *  - dev 模式必须配 DEV_USER_EMPNO（非空），否则无身份可用；
+ *  - gateway 模式禁止配置 DEV_USER_EMPNO（非空即报错），防止生产误用模拟身份绕过网关。
+ */
+function validateAuthCombo(authMode: 'gateway' | 'dev', devUserEmpnoRaw: string | undefined): string {
+  const empno = (devUserEmpnoRaw ?? '').trim()
+  if (authMode === 'dev') {
+    if (!empno) throw new Error('DEV_USER_EMPNO 必须配置（dev 模式需模拟工号；生产请设 AUTH_MODE=gateway）')
+    return empno
+  }
+  if (empno) throw new Error('DEV_USER_EMPNO 仅 dev 模式可用，gateway 模式禁止配置（防生产误用模拟身份）')
+  return ''
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const authMode = parseAuthMode(env.AUTH_MODE)
+  const devUserEmpno = validateAuthCombo(authMode, env.DEV_USER_EMPNO)
   const cfg: AppConfig = {
     sqlitePath: env.SQLITE_PATH || './data/app.sqlite',
     consoleUrl: required(env, 'CONSOLE_URL'),
@@ -94,6 +143,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     timezone: env.TIMEZONE || 'Asia/Shanghai',
     usageRollupBackfillDays: parseBackfillDays(env.USAGE_ROLLUP_BACKFILL_DAYS),
     metricsSourceRetentionDays: parseRetentionDays(env.METRICS_SOURCE_RETENTION_DAYS),
+    authMode,
+    devUserEmpno,
+    basePath: parseBasePath(env.BASE_PATH),
   }
   if (env.NOTIFY_WEBHOOK_URL) cfg.notifyWebhookUrl = env.NOTIFY_WEBHOOK_URL
   return cfg
