@@ -7,6 +7,7 @@ import { ApplicationItemsRepo } from '../src/lib/db/applicationItems.repo'
 import { GrantRepo } from '../src/lib/db/grants.repo'
 import { ModelCatalogRepo } from '../src/lib/db/modelCatalog.repo'
 import { AuditRepo } from '../src/lib/db/audit.repo'
+import { SystemOwnersRepo } from '../src/lib/db/systemOwners.repo'
 import {
   ApplicationService,
   InvalidStateError,
@@ -31,6 +32,7 @@ interface Ctx {
   grants: GrantRepo
   models: ModelCatalogRepo
   audit: AuditRepo
+  systemOwners: SystemOwnersRepo
   syncCalls: string[]
   turbo: number
   max: number
@@ -46,6 +48,7 @@ function mk(syncImpl: (actor: string) => Promise<void> = async () => {}): Ctx {
   const grants = new GrantRepo(db)
   const models = new ModelCatalogRepo(db)
   const audit = new AuditRepo(db)
+  const systemOwners = new SystemOwnersRepo(db)
   models.upsert({ model_key: 'qwen-turbo', display_name: 'Turbo', route_name: 'r-turbo', enabled: 1, sort_order: 1 }, NOW)
   models.upsert({ model_key: 'qwen-max', display_name: 'Max', route_name: 'r-max', enabled: 1, sort_order: 2 }, NOW)
   models.upsert({ model_key: 'no-route', display_name: 'NoRoute', route_name: null, enabled: 1, sort_order: 3 }, NOW)
@@ -59,6 +62,7 @@ function mk(syncImpl: (actor: string) => Promise<void> = async () => {}): Ctx {
     grants,
     modelCatalog: models,
     audit,
+    systemOwners,
     sync: {
       trigger: async (actor: string) => {
         syncCalls.push(actor)
@@ -70,7 +74,7 @@ function mk(syncImpl: (actor: string) => Promise<void> = async () => {}): Ctx {
     genCredential: () => 'sk-DETERMINISTIC-KEY-0001',
   })
   return {
-    svc, db, systems, consumers, applications, items, grants, models, audit, syncCalls,
+    svc, db, systems, consumers, applications, items, grants, models, audit, systemOwners, syncCalls,
     turbo: models.getByKey('qwen-turbo')!.id,
     max: models.getByKey('qwen-max')!.id,
     noroute: models.getByKey('no-route')!.id,
@@ -78,7 +82,7 @@ function mk(syncImpl: (actor: string) => Promise<void> = async () => {}): Ctx {
 }
 
 function seedSystem(c: Ctx, code = 'ORDER-HELPER'): number {
-  return c.svc.adminCreateSystem({ system_code: code, name: '订单助手', owner_name: '张三', owner_empno: 'E1' }, 'root').id
+  return c.svc.adminCreateSystem({ system_code: code, name: '订单助手', owner_empnos: ['E1'] }, 'root').id
 }
 function submitInput(system_id: number, over: Partial<SubmitInput> = {}): SubmitInput {
   return {
@@ -108,7 +112,8 @@ describe('ApplicationService.submit', () => {
     expect(consumer.consumer_name).toBe('agent-order-helper')
     const app = c.applications.getById(r.id)!
     expect(app.status).toBe('pending')
-    expect(app.system_snapshot).toEqual({ system_code: 'ORDER-HELPER', name: '订单助手', owner_name: '张三', owner_empno: 'E1' })
+    // Task 3 口径：建档 owner_name 恒空串（姓名退场）；快照形状退 owner_empnos 属 Task 4。
+    expect(app.system_snapshot).toEqual({ system_code: 'ORDER-HELPER', name: '订单助手', owner_name: '', owner_empno: 'E1' })
     const its = c.items.listByApplication(r.id)
     expect(its).toHaveLength(1)
     expect(its[0].model_id).toBe(c.turbo)
@@ -415,7 +420,7 @@ describe('错误类型守卫（跨模块身份稳健）', () => {
 describe('ApplicationService.adminCreateSystem', () => {
   test('建 active 系统 + 审计, 不预建消费者, 编码归一化', () => {
     const c = mk()
-    const r = c.svc.adminCreateSystem({ system_code: ' order-helper ', name: '订单助手', owner_name: '张三', owner_empno: 'E1' }, 'root')
+    const r = c.svc.adminCreateSystem({ system_code: ' order-helper ', name: '订单助手', owner_empnos: ['E1'] }, 'root')
     const sys = c.systems.getById(r.id)!
     expect(sys.status).toBe('active')
     expect(sys.system_code).toBe('ORDER-HELPER')
@@ -424,19 +429,51 @@ describe('ApplicationService.adminCreateSystem', () => {
   })
   test('重复编码(大小写归一后) → BusinessRuleError', () => {
     const c = mk()
-    c.svc.adminCreateSystem({ system_code: 'DUP', name: 'x', owner_name: 'y', owner_empno: 'z' }, 'root')
-    expect(() => c.svc.adminCreateSystem({ system_code: 'dup', name: 'x2', owner_name: 'y', owner_empno: 'z' }, 'root')).toThrow(BusinessRuleError)
+    c.svc.adminCreateSystem({ system_code: 'DUP', name: 'x', owner_empnos: ['z'] }, 'root')
+    expect(() => c.svc.adminCreateSystem({ system_code: 'dup', name: 'x2', owner_empnos: ['z'] }, 'root')).toThrow(BusinessRuleError)
   })
   test('非法编码 → BusinessRuleError', () => {
     const c = mk()
-    expect(() => c.svc.adminCreateSystem({ system_code: '订单', name: 'x', owner_name: 'y', owner_empno: 'z' }, 'root')).toThrow(BusinessRuleError)
+    expect(() => c.svc.adminCreateSystem({ system_code: '订单', name: 'x', owner_empnos: ['z'] }, 'root')).toThrow(BusinessRuleError)
+  })
+  test('多负责人: system_owners 落全量, business_systems.owner_name 为空串/首工号', () => {
+    const c = mk()
+    const { id } = c.svc.adminCreateSystem({ system_code: 'MULTI', name: '多负责人系统', owner_empnos: ['20801', '20802'] }, 'root')
+    expect(c.systemOwners.listBySystem(id)).toEqual(['20801', '20802'])
+    const sys = c.systems.getById(id)!
+    expect(sys.owner_name).toBe('')
+    expect(sys.owner_empno).toBe('20801')
+  })
+})
+
+describe('ApplicationService.updateSystemProfile', () => {
+  test('改名 + 换负责人数组（整体替换）+ 审计落库', () => {
+    const c = mk()
+    const sid = seedSystem(c)
+    c.svc.updateSystemProfile(sid, { name: '订单助手Pro', owner_empnos: ['20801', '20802'] }, 'root')
+    expect(c.systems.getById(sid)!.name).toBe('订单助手Pro')
+    expect(c.systemOwners.listBySystem(sid)).toEqual(['20801', '20802'])
+    const audits = c.audit.listFor('system', sid)
+    expect(audits.some((a) => a.action === 'update_system')).toBe(true)
+    expect(audits.find((a) => a.action === 'update_system')!.actor).toBe('root')
+  })
+  test('只改名: 未传 owner_empnos 时负责人集合保持不变', () => {
+    const c = mk()
+    const sid = seedSystem(c)
+    c.svc.updateSystemProfile(sid, { name: '仅改名' }, 'root')
+    expect(c.systems.getById(sid)!.name).toBe('仅改名')
+    expect(c.systemOwners.listBySystem(sid)).toEqual(['E1'])
+  })
+  test('系统不存在 → BusinessRuleError', () => {
+    const c = mk()
+    expect(() => c.svc.updateSystemProfile(999999, { name: 'x' }, 'root')).toThrow(BusinessRuleError)
   })
 })
 
 describe('ApplicationService.adminUpsertGrant', () => {
   test('无消费者的 active 系统直接授权: 懒开通生成 Key + grant active + admin add 单', async () => {
     const c = mk()
-    const sid = c.svc.adminCreateSystem({ system_code: 'ORDER-HELPER', name: '订单助手', owner_name: '张三', owner_empno: 'E1' }, 'root')
+    const sid = c.svc.adminCreateSystem({ system_code: 'ORDER-HELPER', name: '订单助手', owner_empnos: ['E1'] }, 'root')
     const res = await c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.turbo, requested_expires_at: '2026-12-31', admin: 'root' })
     expect(res.firstActivated).toBe(true)
     const consumer = c.consumers.getBySystemId(sid.id)!
@@ -450,7 +487,7 @@ describe('ApplicationService.adminUpsertGrant', () => {
   })
   test('对已有 active 权限改期(缩短也允许): request_type=renew, version+1, 前快照 active', async () => {
     const c = mk()
-    const sid = c.svc.adminCreateSystem({ system_code: 'S1', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'root')
+    const sid = c.svc.adminCreateSystem({ system_code: 'S1', name: 'n', owner_empnos: ['e'] }, 'root')
     await c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.turbo, requested_expires_at: '2026-12-31', admin: 'root' })
     const res = await c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.turbo, requested_expires_at: '2026-11-01', admin: 'root' })
     const consumer = c.consumers.getBySystemId(sid.id)!
@@ -463,7 +500,7 @@ describe('ApplicationService.adminUpsertGrant', () => {
   })
   test('转长期(null): expires_at 置空', async () => {
     const c = mk()
-    const sid = c.svc.adminCreateSystem({ system_code: 'S2', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'root')
+    const sid = c.svc.adminCreateSystem({ system_code: 'S2', name: 'n', owner_empnos: ['e'] }, 'root')
     await c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.turbo, requested_expires_at: '2026-12-31', admin: 'root' })
     await c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.turbo, requested_expires_at: null, admin: 'root' })
     const consumer = c.consumers.getBySystemId(sid.id)!
@@ -471,18 +508,18 @@ describe('ApplicationService.adminUpsertGrant', () => {
   })
   test('停用系统授权 → BusinessRuleError', async () => {
     const c = mk()
-    const sid = c.svc.adminCreateSystem({ system_code: 'S3', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'root')
+    const sid = c.svc.adminCreateSystem({ system_code: 'S3', name: 'n', owner_empnos: ['e'] }, 'root')
     c.systems.setStatus(sid.id, 'disabled', NOW, 'x')
     await expect(c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.turbo, admin: 'root' })).rejects.toThrow(BusinessRuleError)
   })
   test('过期到期日(<=now) → BusinessRuleError', async () => {
     const c = mk()
-    const sid = c.svc.adminCreateSystem({ system_code: 'S4', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'root')
+    const sid = c.svc.adminCreateSystem({ system_code: 'S4', name: 'n', owner_empnos: ['e'] }, 'root')
     await expect(c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.turbo, requested_expires_at: '2020-01-01', admin: 'root' })).rejects.toThrow(BusinessRuleError)
   })
   test('模型未绑定路由 → BusinessRuleError', async () => {
     const c = mk()
-    const sid = c.svc.adminCreateSystem({ system_code: 'S5', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'root')
+    const sid = c.svc.adminCreateSystem({ system_code: 'S5', name: 'n', owner_empnos: ['e'] }, 'root')
     await expect(c.svc.adminUpsertGrant({ systemId: sid.id, model_id: c.noroute, admin: 'root' })).rejects.toThrow(BusinessRuleError)
   })
   test('pending 系统手动授权: 提升为 active(对齐 approve, 避免 grantPresence 判 absent 的死授权)', async () => {
@@ -504,7 +541,7 @@ describe('ApplicationService.adminUpsertGrant', () => {
 })
 
 describe('ApplicationService.importExternalConsumer 与外部系统只读守卫', () => {
-  const EXT = { consumer_name: 'ext-agent', system_code: ' ext1 ', name: '外部系统', owner_name: '王', owner_empno: 'E1' }
+  const EXT = { consumer_name: 'ext-agent', system_code: ' ext1 ', name: '外部系统', owner_empnos: ['E1'] }
 
   test('导入成功: 系统 external/active + 消费者 external/active/synced/无凭证 + 审计, 不触发同步', () => {
     const c = mk()
@@ -524,6 +561,18 @@ describe('ApplicationService.importExternalConsumer 与外部系统只读守卫'
     expect(consumer.synced_version).toBe(0)
     expect(c.audit.listFor('system', id).some((a) => a.action === 'import_external_consumer')).toBe(true)
     expect(c.syncCalls).toHaveLength(0)
+  })
+
+  test('多负责人导入: system_owners 落全量, owner_name 为空串/首工号', () => {
+    const c = mk()
+    const { id } = c.svc.importExternalConsumer(
+      { consumer_name: 'ext-multi', system_code: 'EXTM', name: '外部多负责人', owner_empnos: ['20801', '20802'] },
+      'admin',
+    )
+    expect(c.systemOwners.listBySystem(id)).toEqual(['20801', '20802'])
+    const sys = c.systems.getById(id)!
+    expect(sys.owner_name).toBe('')
+    expect(sys.owner_empno).toBe('20801')
   })
 
   test('重复认领同名消费者 → BusinessRuleError（消息含「已接入」）', () => {

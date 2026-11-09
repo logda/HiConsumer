@@ -13,7 +13,7 @@ import { GET as listModels, POST as createModel } from '@/app/api/admin/models/r
 import { PATCH as patchModel } from '@/app/api/admin/models/[id]/route'
 import { GET as overview } from '@/app/api/admin/overview/route'
 import { GET as listSystems, POST as createSystem } from '@/app/api/admin/systems/route'
-import { GET as systemDetail } from '@/app/api/admin/systems/[id]/route'
+import { GET as systemDetail, PATCH as patchSystem } from '@/app/api/admin/systems/[id]/route'
 import { POST as systemStatus } from '@/app/api/admin/systems/[id]/status/route'
 import { POST as upsertGrant } from '@/app/api/admin/systems/[id]/grants/route'
 import { GET as failedGrants } from '@/app/api/admin/grants/failed/route'
@@ -73,7 +73,7 @@ let codeSeq = 0
 function seedApplication(deps: Deps, expiresIn = '2099-12-10') {
   const modelId = deps.modelCatalog.getByKey('qwen-turbo')!.id
   const { id: systemId } = deps.applicationService.adminCreateSystem(
-    { system_code: `SYS${++codeSeq}`, name: '客服助手', owner_name: '张', owner_empno: 'E1' },
+    { system_code: `SYS${++codeSeq}`, name: '客服助手', owner_empnos: ['E1'] },
     'admin',
   )
   return deps.applicationService.submit({
@@ -214,7 +214,9 @@ describe('系统管理', () => {
     const r = await listSystems(authed('http://x/api/admin/systems', 'GET', tk))
     expect(r.status).toBe(200)
     const body = await r.json()
-    expect(body.systems.some((s: { id: number }) => s.id === systemId)).toBe(true)
+    const row = body.systems.find((s: { id: number }) => s.id === systemId)
+    expect(row).toBeTruthy()
+    expect(row.owner_empnos).toEqual(['E1']) // 多负责人数组透出
   })
 
   test('GET systems/[id] 详情→200 {system, consumer(掩码不含明文), grants, applications}', async () => {
@@ -227,6 +229,7 @@ describe('系统管理', () => {
     expect(r.status).toBe(200)
     const body = await r.json()
     expect(body.system.id).toBe(systemId)
+    expect(body.system.owner_empnos).toEqual(['E1']) // 多负责人数组透出
     expect(body.consumer).toBeTruthy()
     expect(body.consumer).not.toHaveProperty('credential') // 明文绝不进详情
     expect(body.consumer.credential_mask).toMatch(/^sk-\*\*\*\*/)
@@ -244,6 +247,21 @@ describe('系统管理', () => {
   test('GET systems/[id] 不存在→404', async () => {
     const tk = await token()
     expect((await systemDetail(authed('http://x/api/admin/systems/999999', 'GET', tk), ctxId(999999))).status).toBe(404)
+  })
+
+  test('PATCH systems/[id] 改名+换负责人→200 且整体替换; 不存在→404; 空负责人→400; 未授权→401', async () => {
+    const deps = getDeps()
+    const { systemId } = seedApplication(deps)
+    const tk = await token()
+
+    const r = await patchSystem(authed(`http://x/api/admin/systems/${systemId}`, 'PATCH', tk, { name: '新名字', owner_empnos: ['E2', 'E3'] }), ctxId(systemId))
+    expect(r.status).toBe(200)
+    expect(deps.systems.getById(systemId)!.name).toBe('新名字')
+    expect(deps.systemOwners.listBySystem(systemId)).toEqual(['E2', 'E3']) // 整体替换：原 E1 移除
+
+    expect((await patchSystem(authed('http://x/api/admin/systems/999999', 'PATCH', tk, { name: 'x' }), ctxId(999999))).status).toBe(404)
+    expect((await patchSystem(authed(`http://x/api/admin/systems/${systemId}`, 'PATCH', tk, { owner_empnos: [] }), ctxId(systemId))).status).toBe(400)
+    expect((await patchSystem(asReq(new Request(`http://x/api/admin/systems/${systemId}`, { method: 'PATCH' })), ctxId(systemId))).status).toBe(401)
   })
 
   test('停用系统：缺原因→400; 有原因→200+disabled; 再停→409', async () => {
@@ -376,7 +394,8 @@ describe('消费者', () => {
     const deps = getDeps()
     const tk = await token()
     const systemId = deps.systems.insert(
-      { system_code: 'NOCRED', name: '未开通', owner_name: '王', owner_empno: 'E9', status: 'pending' },
+      // repo 层签名不变：仍用 owner_name/owner_empno 两列（姓名退场写空串）。
+      { system_code: 'NOCRED', name: '未开通', owner_name: '', owner_empno: 'E9', status: 'pending' },
       deps.clock(),
     )
     const consumerId = deps.consumers.reserve({ system_id: systemId, consumer_name: 'agent-nocred', created_at: deps.clock() })
@@ -645,15 +664,15 @@ describe('总览', () => {
 describe('POST /api/admin/systems', () => {
   test('建档成功 → 201 {id}, 系统 active', async () => {
     const tk = await token()
-    const r = await createSystem(authed('http://x/api/admin/systems', 'POST', tk, { system_code: 'NEWSYS', name: '新系统', owner_name: '王', owner_empno: 'W1' }))
+    const r = await createSystem(authed('http://x/api/admin/systems', 'POST', tk, { system_code: 'NEWSYS', name: '新系统', owner_empnos: ['W1'] }))
     expect(r.status).toBe(201)
     const { id } = await r.json()
     expect(getDeps().systems.getById(id)!.status).toBe('active')
   })
   test('重复编码 → 400', async () => {
     const tk = await token()
-    await createSystem(authed('http://x/api/admin/systems', 'POST', tk, { system_code: 'DUP', name: 'a', owner_name: 'b', owner_empno: 'c' }))
-    const r = await createSystem(authed('http://x/api/admin/systems', 'POST', tk, { system_code: 'dup', name: 'a2', owner_name: 'b', owner_empno: 'c' }))
+    await createSystem(authed('http://x/api/admin/systems', 'POST', tk, { system_code: 'DUP', name: 'a', owner_empnos: ['c'] }))
+    const r = await createSystem(authed('http://x/api/admin/systems', 'POST', tk, { system_code: 'dup', name: 'a2', owner_empnos: ['c'] }))
     expect(r.status).toBe(400)
   })
   test('缺字段 → 400', async () => {
@@ -662,7 +681,7 @@ describe('POST /api/admin/systems', () => {
     expect(r.status).toBe(400)
   })
   test('未授权 → 401', async () => {
-    const r = await createSystem(asReq(new Request('http://x/api/admin/systems', { method: 'POST', body: JSON.stringify({ system_code: 'Y', name: 'y', owner_name: 'o', owner_empno: 'e' }) })))
+    const r = await createSystem(asReq(new Request('http://x/api/admin/systems', { method: 'POST', body: JSON.stringify({ system_code: 'Y', name: 'y', owner_empnos: ['e'] }) })))
     expect(r.status).toBe(401)
   })
 })
@@ -671,7 +690,7 @@ describe('POST /api/admin/systems/[id]/grants', () => {
   test('管理员直接授权 → 200 firstActivated', async () => {
     const tk = await token()
     const deps = getDeps()
-    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT1', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT1', name: 'n', owner_empnos: ['e'] }, 'admin')
     const modelId = deps.modelCatalog.getByKey('qwen-turbo')!.id
     const r = await upsertGrant(authed(`http://x/api/admin/systems/${sid}/grants`, 'POST', tk, { model_id: modelId, requested_expires_at: '2099-12-31' }), ctxId(sid))
     expect(r.status).toBe(200)
@@ -685,7 +704,7 @@ describe('POST /api/admin/systems/[id]/grants', () => {
   test('过期到期日 → 409', async () => {
     const tk = await token()
     const deps = getDeps()
-    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT2', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT2', name: 'n', owner_empnos: ['e'] }, 'admin')
     const modelId = deps.modelCatalog.getByKey('qwen-turbo')!.id
     const r = await upsertGrant(authed(`http://x/api/admin/systems/${sid}/grants`, 'POST', tk, { model_id: modelId, requested_expires_at: '2000-01-01' }), ctxId(sid))
     expect(r.status).toBe(409)
@@ -693,7 +712,7 @@ describe('POST /api/admin/systems/[id]/grants', () => {
   test('缺 model_id → 400', async () => {
     const tk = await token()
     const deps = getDeps()
-    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT3', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT3', name: 'n', owner_empnos: ['e'] }, 'admin')
     const r = await upsertGrant(authed(`http://x/api/admin/systems/${sid}/grants`, 'POST', tk, {}), ctxId(sid))
     expect(r.status).toBe(400)
   })
@@ -704,7 +723,7 @@ describe('POST /api/admin/systems/[id]/grants', () => {
   test('畸形到期日(非严格 YYYY-MM-DD) → 400(不再 500 或静默错误语义)', async () => {
     const tk = await token()
     const deps = getDeps()
-    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT4', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT4', name: 'n', owner_empnos: ['e'] }, 'admin')
     const modelId = deps.modelCatalog.getByKey('qwen-turbo')!.id
     // 'abc' 不可解析; '2026-1-5' 非零填充(旧路径会静默当本地午夜); '2027-02-30' 伪日期
     for (const bad of ['abc', '2026-1-5', '2027-02-30']) {
@@ -715,7 +734,7 @@ describe('POST /api/admin/systems/[id]/grants', () => {
   test('reason 超长(>2000) → 400', async () => {
     const tk = await token()
     const deps = getDeps()
-    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT5', name: 'n', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    const { id: sid } = deps.applicationService.adminCreateSystem({ system_code: 'GRANT5', name: 'n', owner_empnos: ['e'] }, 'admin')
     const modelId = deps.modelCatalog.getByKey('qwen-turbo')!.id
     const r = await upsertGrant(authed(`http://x/api/admin/systems/${sid}/grants`, 'POST', tk, { model_id: modelId, reason: 'x'.repeat(2001) }), ctxId(sid))
     expect(r.status).toBe(400)
@@ -731,7 +750,7 @@ describe('外部消费者导入接口', () => {
   test('GET 成功过滤：已入库/缺 name/非对象/空 name 条目均剔除', async () => {
     const deps = getDeps()
     // 先平台建档一个系统并预留 agent-x，确保它作为已入库被过滤
-    deps.applicationService.adminCreateSystem({ system_code: 'PLAT1', name: 'p', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    deps.applicationService.adminCreateSystem({ system_code: 'PLAT1', name: 'p', owner_empnos: ['e'] }, 'admin')
     const sysId = deps.systems.getByCode('PLAT1')!.id
     deps.consumers.reserve({ system_id: sysId, consumer_name: 'agent-x', created_at: deps.clock() })
     ;(deps.console as any).listConsumers = async () => [
@@ -777,7 +796,7 @@ describe('外部消费者导入接口', () => {
     const deps = getDeps()
     const tk = await token()
     const r = await importExternalConsumer(authed('http://x/api/admin/external-consumers/import', 'POST', tk, {
-      consumer_name: 'ext-a', system_code: 'EXTA', name: '外部A', owner_name: 'o', owner_empno: 'e',
+      consumer_name: 'ext-a', system_code: 'EXTA', name: '外部A', owner_empnos: ['e'],
     }))
     expect(r.status).toBe(201)
     const { id } = await r.json()
@@ -789,7 +808,7 @@ describe('外部消费者导入接口', () => {
 
   test('POST 重复认领同名消费者 → 409', async () => {
     const tk = await token()
-    const body = { consumer_name: 'ext-dup', system_code: 'EXTDUP', name: 'n', owner_name: 'o', owner_empno: 'e' }
+    const body = { consumer_name: 'ext-dup', system_code: 'EXTDUP', name: 'n', owner_empnos: ['e'] }
     const r1 = await importExternalConsumer(authed('http://x/api/admin/external-consumers/import', 'POST', tk, body))
     expect(r1.status).toBe(201)
     const r2 = await importExternalConsumer(authed('http://x/api/admin/external-consumers/import', 'POST', tk, { ...body, system_code: 'EXTDUP2' }))
@@ -798,15 +817,15 @@ describe('外部消费者导入接口', () => {
 
   test('POST 系统编码冲突 → 409', async () => {
     const tk = await token()
-    await importExternalConsumer(authed('http://x/api/admin/external-consumers/import', 'POST', tk, { consumer_name: 'ext-c1', system_code: 'EXTC', name: 'n', owner_name: 'o', owner_empno: 'e' }))
-    const r = await importExternalConsumer(authed('http://x/api/admin/external-consumers/import', 'POST', tk, { consumer_name: 'ext-c2', system_code: 'EXTC', name: 'n', owner_name: 'o', owner_empno: 'e' }))
+    await importExternalConsumer(authed('http://x/api/admin/external-consumers/import', 'POST', tk, { consumer_name: 'ext-c1', system_code: 'EXTC', name: 'n', owner_empnos: ['e'] }))
+    const r = await importExternalConsumer(authed('http://x/api/admin/external-consumers/import', 'POST', tk, { consumer_name: 'ext-c2', system_code: 'EXTC', name: 'n', owner_empnos: ['e'] }))
     expect(r.status).toBe(409)
   })
 
   test('GET /api/systems（公开门户）不含外部系统', async () => {
     const deps = getDeps()
-    deps.applicationService.adminCreateSystem({ system_code: 'PLATPUB', name: '平台系统', owner_name: 'o', owner_empno: 'e' }, 'admin')
-    deps.applicationService.importExternalConsumer({ consumer_name: 'ext-pub', system_code: 'EXTPUB', name: '外部系统', owner_name: 'o', owner_empno: 'e' }, 'admin')
+    deps.applicationService.adminCreateSystem({ system_code: 'PLATPUB', name: '平台系统', owner_empnos: ['e'] }, 'admin')
+    deps.applicationService.importExternalConsumer({ consumer_name: 'ext-pub', system_code: 'EXTPUB', name: '外部系统', owner_empnos: ['e'] }, 'admin')
     const r = await publicSystems()
     const { systems } = await r.json()
     expect(systems.some((s: any) => s.system_code === 'PLATPUB')).toBe(true)

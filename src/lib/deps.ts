@@ -6,6 +6,7 @@
 import { loadConfig, type AppConfig } from './config'
 import { openDb, type DB } from './db'
 import { SystemsRepo } from './db/systems.repo'
+import { SystemOwnersRepo } from './db/systemOwners.repo'
 import { ApplicationsRepo } from './db/applications.repo'
 import { ApplicationItemsRepo } from './db/applicationItems.repo'
 import { ConsumersRepo } from './db/consumers.repo'
@@ -31,6 +32,8 @@ export interface Deps {
   config: AppConfig
   db: DB
   systems: SystemsRepo
+  /** 多负责人（v6）：system_owners 表仓储，负责人权威数据源。 */
+  systemOwners: SystemOwnersRepo
   applications: ApplicationsRepo
   items: ApplicationItemsRepo
   consumers: ConsumersRepo
@@ -73,6 +76,7 @@ export function getDeps(): Deps {
   const clock = () => new Date().toISOString()
 
   const systems = new SystemsRepo(db)
+  const systemOwners = new SystemOwnersRepo(db)
   const applications = new ApplicationsRepo(db)
   const items = new ApplicationItemsRepo(db)
   const consumers = new ConsumersRepo(db)
@@ -100,6 +104,7 @@ export function getDeps(): Deps {
   const applicationService = new ApplicationService({
     db,
     systems,
+    systemOwners,
     consumers,
     applications,
     items,
@@ -162,6 +167,7 @@ export function getDeps(): Deps {
     config,
     db,
     systems,
+    systemOwners,
     applications,
     items,
     consumers,

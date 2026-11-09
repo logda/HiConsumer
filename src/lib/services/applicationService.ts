@@ -6,6 +6,7 @@ import type { ApplicationItemsRepo, ApplicationItemRow, GrantSnapshot } from '..
 import type { GrantRepo, GrantRow } from '../db/grants.repo'
 import type { ModelCatalogRepo, ModelRow } from '../db/modelCatalog.repo'
 import type { AuditRepo } from '../db/audit.repo'
+import type { SystemOwnersRepo } from '../db/systemOwners.repo'
 import type { ExternalImportInput } from '../validation/applicationSchema'
 import { generateConsumerName, generateCredential, maskCredential, normalizeExpiry } from './identity'
 
@@ -58,6 +59,8 @@ export interface SyncTriggerPort {
 export interface ApplicationServiceDeps {
   db: DB
   systems: SystemsRepo
+  /** 多负责人（v6）：权威数据源在 system_owners；business_systems 两列仅留存量兼容。 */
+  systemOwners: SystemOwnersRepo
   consumers: ConsumersRepo
   applications: ApplicationsRepo
   items: ApplicationItemsRepo
@@ -80,8 +83,8 @@ export interface SubmitItemInput {
 export interface NewSystemInput {
   system_code: string
   name: string
-  owner_name: string
-  owner_empno: string
+  /** 负责人工号数组（全链路只用工号，姓名退场）。 */
+  owner_empnos: string[]
 }
 
 export interface SubmitInput {
@@ -219,7 +222,7 @@ export class ApplicationService {
    * 消费者在首次授权/申请时懒预留。
    */
   adminCreateSystem(input: NewSystemInput, admin: string): { id: number } {
-    const { db, systems, audit, clock } = this.deps
+    const { db, systems, systemOwners, audit, clock } = this.deps
     const now = clock()
     const id = db.transaction((): number => {
       const code = normalizeSystemCode(input.system_code)
@@ -230,12 +233,14 @@ export class ApplicationService {
         {
           system_code: code,
           name: input.name.trim(),
-          owner_name: input.owner_name,
-          owner_empno: input.owner_empno,
+          // 姓名退场：owner_name 恒写空串；owner_empno 写首工号（存量列兼容，权威数据在 system_owners）。
+          owner_name: '',
+          owner_empno: input.owner_empnos[0] ?? '',
           status: 'active',
         },
         now,
       )
+      systemOwners.replaceAll(newId, input.owner_empnos, now)
       audit.log({
         actor: admin,
         action: 'create_system',
@@ -256,7 +261,7 @@ export class ApplicationService {
    * 外部身份的准入完全由 Higress 侧原有方式管理，平台只做用量归属展示。
    */
   importExternalConsumer(input: ExternalImportInput, admin: string): { id: number } {
-    const { db, systems, consumers, audit, clock } = this.deps
+    const { db, systems, systemOwners, consumers, audit, clock } = this.deps
     const now = clock()
     const id = db.transaction((): number => {
       const consumerName = input.consumer_name.trim()
@@ -271,13 +276,15 @@ export class ApplicationService {
         {
           system_code: code,
           name: input.name.trim(),
-          owner_name: input.owner_name,
-          owner_empno: input.owner_empno,
+          // 姓名退场：与 adminCreateSystem 同口径。
+          owner_name: '',
+          owner_empno: input.owner_empnos[0] ?? '',
           status: 'active',
           origin: 'external',
         },
         now,
       )
+      systemOwners.replaceAll(newId, input.owner_empnos, now)
       // 外部消费者：status=active（既有身份可用）、无凭证（Key 在外部）、origin=external。
       const cid = consumers.reserve({
         system_id: newId,
@@ -299,6 +306,36 @@ export class ApplicationService {
       return newId
     })()
     return { id }
+  }
+
+  /**
+   * 维护系统资料（单事务）：改名与/或整体替换负责人工号数组（负责人权威数据在 system_owners）。
+   * 未传的字段不变；系统不存在 → BusinessRuleError；审计 action='update_system'。
+   */
+  updateSystemProfile(id: number, patch: { name?: string; owner_empnos?: string[] }, admin: string): void {
+    const { db, systems, systemOwners, audit, clock } = this.deps
+    const now = clock()
+    db.transaction(() => {
+      const system = systems.getById(id)
+      if (!system) throw new BusinessRuleError(`系统不存在: ${id}`)
+      if (patch.name !== undefined) {
+        systems.updateProfile(id, { name: patch.name.trim() }, now)
+      }
+      if (patch.owner_empnos !== undefined) {
+        systemOwners.replaceAll(id, patch.owner_empnos, now)
+      }
+      audit.log({
+        actor: admin,
+        action: 'update_system',
+        target_type: 'system',
+        target_id: id,
+        detail: {
+          name: patch.name !== undefined ? patch.name.trim() : undefined,
+          owner_empnos: patch.owner_empnos,
+        },
+        created_at: now,
+      })
+    })()
   }
 
   /**

@@ -60,13 +60,13 @@ describe('SystemsRepo', () => {
     expect(repo.list('disabled')).toEqual([])
   })
 
-  test('updateProfile 改名称/负责人并刷新 updated_at, 编码不变', () => {
+  test('updateProfile 只改名称并刷新 updated_at, 编码/负责人列不经此修改（负责人已移交 SystemOwnersRepo）', () => {
     const repo = new SystemsRepo(openDb(':memory:'))
     const id = repo.insert(sample(), '2026-10-01T00:00:00.000Z')
-    repo.updateProfile(id, { name: '订单助手Pro', owner_name: '李四' }, '2026-10-02T00:00:00.000Z')
+    repo.updateProfile(id, { name: '订单助手Pro' }, '2026-10-02T00:00:00.000Z')
     const row = repo.getById(id)!
     expect(row.name).toBe('订单助手Pro')
-    expect(row.owner_name).toBe('李四')
+    expect(row.owner_name).toBe('张三') // 负责人列不再可经此修改
     expect(row.system_code).toBe('ORDER-HELPER')
     expect(row.updated_at).toBe('2026-10-02T00:00:00.000Z')
   })

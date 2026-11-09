@@ -35,7 +35,7 @@ const post = (body: unknown) =>
 function seedSystem(code = 'ORDER'): number {
   const deps = getDeps()
   return deps.applicationService.adminCreateSystem(
-    { system_code: code, name: '订单助手', owner_name: '王负责', owner_empno: 'OW1' },
+    { system_code: code, name: '订单助手', owner_empnos: ['OW1'] },
     'admin',
   ).id
 }
@@ -125,7 +125,7 @@ describe('POST /api/applications', () => {
       applicant_empno: 'E1',
       scenario: 's',
       remark: '',
-      new_system: { system_code: 'NEWORDER', name: 'n', owner_name: 'o', owner_empno: 'e' },
+      new_system: { system_code: 'NEWORDER', name: 'n', owner_empnos: ['e'] },
       items: [{ model_id: turboId, requested_expires_at: '2027-12-31' }],
     })
     expect(r.status).toBe(400)
@@ -244,7 +244,8 @@ describe('GET /api/systems（公开系统选择器, 方案§7）', () => {
     const sid = seedSystem() // 管理端建一个 active 系统 ORDER
     const deps = getDeps()
     deps.systems.insert(
-      { system_code: 'DISABLED', name: '停用系统', owner_name: 'x', owner_empno: 'y', status: 'disabled' },
+      // repo 层签名不变：仍用 owner_name/owner_empno 两列（姓名退场写空串）。
+      { system_code: 'DISABLED', name: '停用系统', owner_name: '', owner_empno: 'y', status: 'disabled' },
       deps.clock(),
     )
     const res = await listPublicSystems()

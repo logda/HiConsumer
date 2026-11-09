@@ -23,12 +23,17 @@ const dateOnly = z
   }, '非法日期')
   .nullable()
 
-/** 新系统建档资料（管理端建档复用；申请门户不再随单提交）。 */
+/**
+ * 新系统建档资料（管理端建档复用；申请门户不再随单提交）。
+ * 全链路只用工号（姓名退场）：负责人为工号数组，至少一名。
+ */
 export const newSystemSchema = z.object({
   system_code: z.string().trim().min(1, '系统编码必填').max(64, '系统编码过长'),
   name: z.string().trim().min(1, '系统名称必填').max(100, '系统名称过长'),
-  owner_name: z.string().trim().min(1, '负责人必填').max(100, '负责人过长'),
-  owner_empno: z.string().trim().min(1, '负责人工号必填').max(100, '负责人工号过长'),
+  owner_empnos: z
+    .array(z.string().trim().min(1, '负责人工号必填').max(100, '负责人工号过长'))
+    .min(1, '至少一名负责人')
+    .max(20, '负责人数量过多'),
 })
 
 /** 单条模型明细：model_id 引用 model_catalog 主键，requested_expires_at 可空（长期）。 */

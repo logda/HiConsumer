@@ -73,25 +73,13 @@ export class SystemsRepo {
       : this.db.prepare(`SELECT * FROM business_systems ORDER BY id ASC`).all()) as SystemRow[]
   }
 
-  /** 更新名称/负责人（编码不可改），刷新 updated_at。 */
-  updateProfile(
-    id: number,
-    patch: { name?: string; owner_name?: string; owner_empno?: string },
-    nowIso: string,
-  ): void {
+  /** 更新名称（编码/负责人不可经此修改：负责人维护已移交 SystemOwnersRepo），刷新 updated_at。 */
+  updateProfile(id: number, patch: { name?: string }, nowIso: string): void {
     const sets = ['updated_at=?']
     const params: (string | number)[] = [nowIso]
     if (patch.name !== undefined) {
       sets.push('name=?')
       params.push(patch.name)
-    }
-    if (patch.owner_name !== undefined) {
-      sets.push('owner_name=?')
-      params.push(patch.owner_name)
-    }
-    if (patch.owner_empno !== undefined) {
-      sets.push('owner_empno=?')
-      params.push(patch.owner_empno)
     }
     params.push(id)
     this.db.prepare(`UPDATE business_systems SET ${sets.join(', ')} WHERE id=?`).run(...params)

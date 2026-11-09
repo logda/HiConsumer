@@ -3,7 +3,7 @@
  * 返回完整 SystemRow（含负责人、状态、停用原因）；可选 status=pending|active|disabled 过滤。
  * 与公开 /api/systems 选择器不同：此接口经管理员守卫，透出联系人等内部资料。
  * POST /api/admin/systems — 管理端建档（新系统直接 active，不预建消费者）：
- * body {system_code, name, owner_name, owner_empno} → 201 {id}；编码重复/非法 → 400；未授权 → 401。
+ * body {system_code, name, owner_empnos: string[]} → 201 {id}；编码重复/非法 → 400；未授权 → 401。
  */
 import { NextResponse } from 'next/server'
 import { getDeps } from '@/lib/deps'
@@ -27,7 +27,9 @@ export async function GET(request: Request): Promise<Response> {
     return NextResponse.json({ error: 'status 须为 pending|active|disabled' }, { status: 400 })
   }
   const systems = deps.systems.list(raw ? (raw as SystemStatus) : undefined)
-  return NextResponse.json({ systems })
+  // 多负责人：每行附负责人工号数组（权威数据源 system_owners）。
+  const rows = systems.map((s) => ({ ...s, owner_empnos: deps.systemOwners.listBySystem(s.id) }))
+  return NextResponse.json({ systems: rows })
 }
 
 export async function POST(request: Request): Promise<Response> {
