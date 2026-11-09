@@ -1,6 +1,7 @@
 'use client'
 
 import { useState } from 'react'
+import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { api, ApiError, setToken } from '../../components/api'
 
@@ -43,9 +44,9 @@ export default function AdminLogin() {
               <span className="btn-face" data-hidden={busy}>登录</span>
               <span className="btn-face" data-hidden={!busy}>登录中…</span>
             </button>
-            <a className="btn btn-ghost" href="/">
+            <Link className="btn btn-ghost" href="/">
               返回申请门户
-            </a>
+            </Link>
           </div>
         </form>
       </div>

@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import { clearToken, getToken } from '../components/api'
 
@@ -45,14 +46,14 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       <nav className="admin-nav">
         <span className="brand">Higress 管理后台</span>
         {NAV.map((n) => (
-          <a key={n.href} href={n.href}>
+          <Link key={n.href} href={n.href}>
             {n.label}
-          </a>
+          </Link>
         ))}
         <span className="spacer" />
-        <a href="/" target="_blank" rel="noreferrer">
+        <Link href="/" target="_blank" rel="noreferrer">
           申请门户
-        </a>
+        </Link>
         <button className="btn-ghost btn-sm" style={{ marginLeft: 8 }} onClick={onLogout}>
           登出
         </button>

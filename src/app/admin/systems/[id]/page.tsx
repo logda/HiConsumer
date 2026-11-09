@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { useParams, useRouter } from 'next/navigation'
+import Link from 'next/link'
 import { adminApi, ApiError, clearToken } from '../../../components/api'
 import { StatusBadge, SystemStatusBadge, requestTypeLabel } from '../../../components/StatusBadge'
 import { SummaryStats, type UsageSummary } from '../../../components/UsageCharts'
@@ -11,8 +12,7 @@ interface SystemRow {
   id: number
   system_code: string
   name: string
-  owner_name: string
-  owner_empno: string
+  owner_empnos: string[]
   status: 'pending' | 'active' | 'disabled'
   origin: 'platform' | 'external'
   disabled_reason: string | null
@@ -59,7 +59,6 @@ interface ItemView {
 interface ApplicationView {
   id: number
   request_type: 'add' | 'renew' | 'revoke'
-  applicant_name: string
   applicant_empno: string
   scenario: string
   remark: string
@@ -116,6 +115,10 @@ export default function SystemDetailPage() {
   const [plainCred, setPlainCred] = useState<string | null>(null)
   const [revealState, setRevealState] = useState<'idle' | 'loading' | 'shown' | 'unavailable'>('idle')
   const [copyMsg, setCopyMsg] = useState<string | null>(null)
+  // 负责人维护（多工号）：输入工号 + 添加/移除，PATCH { owner_empnos } 整体提交。
+  const [ownerInput, setOwnerInput] = useState('')
+  const [ownerBusy, setOwnerBusy] = useState(false)
+  const [ownerError, setOwnerError] = useState<string | null>(null)
   // 用量
   const [metrics, setMetrics] = useState<MetricsResp | null>(null)
   const [statsWindow, setStatsWindow] = useState('30d')
@@ -323,6 +326,40 @@ export default function SystemDetailPage() {
     }
   }
 
+  /** 负责人整体替换：PATCH /api/admin/systems/[id] { owner_empnos }，成功后重载详情。 */
+  async function patchOwners(empnos: string[]) {
+    setOwnerBusy(true)
+    setOwnerError(null)
+    try {
+      await adminApi(`/api/admin/systems/${id}`, { method: 'PATCH', body: { owner_empnos: empnos } })
+      setOwnerInput('')
+      await load()
+    } catch (err) {
+      handleErr(err)
+    } finally {
+      setOwnerBusy(false)
+    }
+  }
+
+  function onAddOwner() {
+    const empno = ownerInput.trim()
+    if (!empno) {
+      setOwnerError('请输入工号')
+      return
+    }
+    if (detail?.system.owner_empnos.includes(empno)) {
+      setOwnerError('该工号已是负责人')
+      return
+    }
+    if (!detail) return
+    void patchOwners([...detail.system.owner_empnos, empno])
+  }
+
+  function onRemoveOwner(empno: string) {
+    if (!detail) return
+    void patchOwners(detail.system.owner_empnos.filter((e) => e !== empno))
+  }
+
   if (loading && !detail) return <div className="container muted">加载中…</div>
   if (!detail) return <div className="container">{error && <div className="alert alert-error">{error}</div>}</div>
 
@@ -340,9 +377,9 @@ export default function SystemDetailPage() {
     <div>
       <div className="row-between">
         <div>
-          <a href="/admin/systems" className="muted">
+          <Link href="/admin/systems" className="muted">
             ← 返回系统列表
-          </a>
+          </Link>
           <h1>
             {system.name}
             {isExternal && (
@@ -352,7 +389,7 @@ export default function SystemDetailPage() {
             )}
           </h1>
           <div className="muted">
-            系统编码 {system.system_code} · 负责人 {system.owner_name}（{system.owner_empno}）· 建档 {fmtTime(system.created_at)}
+            系统编码 {system.system_code} · 建档 {fmtTime(system.created_at)}
             {isExternal && ' · 外部接入（只读）'}
           </div>
         </div>
@@ -380,6 +417,47 @@ export default function SystemDetailPage() {
           {consumer?.sync_state === 'failed' && '（含消费者开通）'}，可在「申请审批」页重试同步。
         </div>
       )}
+
+      {/* 负责人（工号）维护：多负责人整体替换 */}
+      <div className="card">
+        <h2>负责人（工号）</h2>
+        <div className="row-between">
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+            {system.owner_empnos.length === 0 ? (
+              <span className="muted">暂无负责人。</span>
+            ) : (
+              system.owner_empnos.map((e) => (
+                <span key={e} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <span className="badge badge-active">{e}</span>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    style={{ padding: '0 8px' }}
+                    disabled={ownerBusy}
+                    onClick={() => onRemoveOwner(e)}
+                    title={`移除 ${e}`}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <input
+              type="text"
+              value={ownerInput}
+              onChange={(e) => setOwnerInput(e.target.value)}
+              placeholder="输入工号，如 E1003"
+              style={{ width: 160 }}
+            />
+            <button type="button" className="btn-sm" disabled={ownerBusy} onClick={onAddOwner}>
+              添加
+            </button>
+          </div>
+        </div>
+        {ownerError && <div className="field-hint">{ownerError}</div>}
+      </div>
 
       {/* 技术身份（消费者 / Key） */}
       <div className="card">
@@ -582,7 +660,7 @@ export default function SystemDetailPage() {
                   <strong>{requestTypeLabel(a.request_type)}</strong>{' '}
                   <StatusBadge status={a.status} />{' '}
                   <span className="muted">
-                    #{a.id} · {a.applicant_name}（{a.applicant_empno}）
+                    #{a.id} · 申请人（工号）{a.applicant_empno}
                     {a.initiated_by === 'admin' && ' · 管理员发起'}
                   </span>
                 </div>
@@ -641,9 +719,9 @@ export default function SystemDetailPage() {
               窗口{' '}
               <StatsWindowSelect value={statsWindow} onChange={setStatsWindow} />
             </label>
-            <a className="btn btn-ghost btn-sm" href={`/admin/dashboard?system=${id}`}>
+            <Link className="btn btn-ghost btn-sm" href={`/admin/dashboard?system=${id}`}>
               查看完整看板
-            </a>
+            </Link>
           </div>
         </div>
         {consumerId == null ? (

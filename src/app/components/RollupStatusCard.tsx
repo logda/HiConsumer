@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
+import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { addDays } from '@/lib/metrics/usageDates'
 import { adminApi, ApiError, clearToken } from './api'
@@ -186,9 +187,9 @@ export function RollupStatusCard() {
       <div className="row-between">
         <h2 style={{ margin: 0 }}>统计数据状态</h2>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <a className="btn btn-ghost btn-sm" href="/admin/rollups">
+          <Link className="btn btn-ghost btn-sm" href="/admin/rollups">
             查看完整记录 →
-          </a>
+          </Link>
           <button className="btn-ghost btn-sm" onClick={() => void load()} disabled={submitting}>
             刷新
           </button>

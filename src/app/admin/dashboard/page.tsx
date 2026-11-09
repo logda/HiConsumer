@@ -1,6 +1,7 @@
 'use client'
 
 import { Suspense, useCallback, useEffect, useState } from 'react'
+import Link from 'next/link'
 import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { adminApi, ApiError, clearToken } from '../../components/api'
 import { SystemUsagePanel } from '../../components/SystemUsagePanel'
@@ -244,9 +245,9 @@ function DashboardInner() {
                           <td>{fmtTime(c.expires_at)}</td>
                           <td>
                             {c.system_id != null && (
-                              <a className="btn btn-ghost btn-sm" href={`/admin/systems/${c.system_id}`}>
+                              <Link className="btn btn-ghost btn-sm" href={`/admin/systems/${c.system_id}`}>
                                 查看 / 续期
-                              </a>
+                              </Link>
                             )}
                           </td>
                         </tr>

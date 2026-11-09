@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
+import Link from 'next/link'
 import { adminApi, ApiError, clearToken } from '../components/api'
 import { StatusBadge, SystemStatusBadge, requestTypeLabel } from '../components/StatusBadge'
 
@@ -22,13 +23,12 @@ interface PendingApplication {
   id: number
   system_id: number
   request_type: 'add' | 'renew' | 'revoke'
-  applicant_name: string
   applicant_empno: string
   scenario: string
   remark: string
   status: string
   created_at: string
-  system_snapshot: { system_code: string; name: string; owner_name: string; owner_empno: string }
+  system_snapshot: { system_code: string; name: string; owner_empnos: string[] }
   system_status: 'pending' | 'active' | 'disabled' | null
   items: ItemView[]
   current_grants: CurrentGrant[]
@@ -212,7 +212,7 @@ export default function AdminHome() {
               {failedGrants.map((g) => (
                 <tr key={g.id}>
                   <td>
-                    {g.system_id != null ? <a href={`/admin/systems/${g.system_id}`}>{g.system ?? '—'}</a> : (g.system ?? '—')}
+                    {g.system_id != null ? <Link href={`/admin/systems/${g.system_id}`}>{g.system ?? '—'}</Link> : (g.system ?? '—')}
                   </td>
                   <td className="muted">{g.consumer_name ?? '—'}</td>
                   <td>{g.model_key ?? '—'}</td>
@@ -244,13 +244,13 @@ export default function AdminHome() {
                 <div>
                   <strong>{requestTypeLabel(a.request_type)}</strong>{' '}
                   <span className="muted">
-                    #{a.id} · {a.applicant_name}（{a.applicant_empno}）· {fmtTime(a.created_at)}
+                    #{a.id} · 申请人（工号）{a.applicant_empno} · {fmtTime(a.created_at)}
                   </span>
                 </div>
                 <div className="actions" style={{ marginTop: 0 }}>
-                  <a className="btn btn-ghost btn-sm" href={`/admin/systems/${a.system_id}`}>
+                  <Link className="btn btn-ghost btn-sm" href={`/admin/systems/${a.system_id}`}>
                     系统详情
-                  </a>
+                  </Link>
                   <button className="btn-sm" disabled={busyId === a.id} onClick={() => void onApprove(a)}>
                     通过
                   </button>
@@ -260,7 +260,7 @@ export default function AdminHome() {
                 </div>
               </div>
               <div style={{ marginTop: 6 }}>
-                归属系统：{a.system_snapshot.name}（{a.system_snapshot.system_code}）· 负责人 {a.system_snapshot.owner_name}
+                归属系统：{a.system_snapshot.name}（{a.system_snapshot.system_code}）· 负责人（工号）：{a.system_snapshot.owner_empnos.join('、') || '—'}
                 {a.system_status === 'pending' && (
                   <span className="badge badge-pending" style={{ marginLeft: 8 }}>
                     新系统待确认
@@ -325,9 +325,9 @@ export default function AdminHome() {
               </div>
             )}
             <div className="actions">
-              <a className="btn" href={`/admin/systems/${approved.systemId}`}>
+              <Link className="btn" href={`/admin/systems/${approved.systemId}`}>
                 前往系统详情
-              </a>
+              </Link>
               <button className="btn-ghost" onClick={() => setApproved(null)}>
                 关闭
               </button>

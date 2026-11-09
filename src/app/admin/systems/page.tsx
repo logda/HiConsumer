@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
+import Link from 'next/link'
 import { adminApi, ApiError, clearToken } from '../../components/api'
 import { SystemStatusBadge } from '../../components/StatusBadge'
 
@@ -9,8 +10,7 @@ interface SystemRow {
   id: number
   system_code: string
   name: string
-  owner_name: string
-  owner_empno: string
+  owner_empnos: string[]
   status: 'pending' | 'active' | 'disabled'
   origin: 'platform' | 'external'
   disabled_reason: string | null
@@ -36,9 +36,10 @@ export default function SystemsPage() {
   const [statusFilter, setStatusFilter] = useState<string>('all')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  // 新建系统表单（建档已收归管理端）：showForm 控制展开，字段对齐 newSystemSchema。
+  // 新建系统表单（建档已收归管理端）：showForm 控制展开，字段对齐 newSystemSchema；
+  // 多负责人以逗号/空格分隔输入，提交时 split 成 owner_empnos 数组（姓名退场：仅工号）。
   const [showForm, setShowForm] = useState(false)
-  const [newSys, setNewSys] = useState({ system_code: '', name: '', owner_name: '', owner_empno: '' })
+  const [newSys, setNewSys] = useState({ system_code: '', name: '', owner_empnos: '' })
   const [submitting, setSubmitting] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   // 导入外部消费者（只读外部接入）：showImport 控制展开，字段对齐 externalImportSchema。
@@ -46,7 +47,7 @@ export default function SystemsPage() {
   const [extConsumers, setExtConsumers] = useState<{ name: string }[]>([])
   const [extLoading, setExtLoading] = useState(false)
   const [extError, setExtError] = useState<string | null>(null)
-  const [importForm, setImportForm] = useState({ consumer_name: '', system_code: '', name: '', owner_name: '', owner_empno: '' })
+  const [importForm, setImportForm] = useState({ consumer_name: '', system_code: '', name: '', owner_empnos: '' })
   const [importing, setImporting] = useState(false)
   const [importError, setImportError] = useState<string | null>(null)
 
@@ -92,6 +93,10 @@ export default function SystemsPage() {
     }
   }, [router])
 
+  /** 多值工号输入 → 去空白数组（逗号/中英文逗号/空格分隔）。 */
+  const splitEmpnos = (raw: string): string[] =>
+    raw.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean)
+
   const setField =
     (k: keyof typeof newSys) => (e: React.ChangeEvent<HTMLInputElement>) =>
       setNewSys((f) => ({ ...f, [k]: e.target.value }))
@@ -105,9 +110,12 @@ export default function SystemsPage() {
     setFormError(null)
     setSubmitting(true)
     try {
-      await adminApi('/api/admin/systems', { method: 'POST', body: { ...newSys } })
+      await adminApi('/api/admin/systems', {
+        method: 'POST',
+        body: { system_code: newSys.system_code, name: newSys.name, owner_empnos: splitEmpnos(newSys.owner_empnos) },
+      })
       setShowForm(false)
-      setNewSys({ system_code: '', name: '', owner_name: '', owner_empno: '' })
+      setNewSys({ system_code: '', name: '', owner_empnos: '' })
       // 新系统恒为 active：若当前筛选非 all 会看不到它，切回 all（触发 useEffect 以 all 重载）；
       // 已是 all 时 setStatusFilter 同值不触发重载，故显式 load()。
       if (statusFilter !== 'all') setStatusFilter('all')
@@ -129,9 +137,12 @@ export default function SystemsPage() {
     setImportError(null)
     setImporting(true)
     try {
-      await adminApi('/api/admin/external-consumers/import', { method: 'POST', body: { ...importForm } })
+      await adminApi('/api/admin/external-consumers/import', {
+        method: 'POST',
+        body: { ...importForm, owner_empnos: splitEmpnos(importForm.owner_empnos) },
+      })
       setShowImport(false)
-      setImportForm({ consumer_name: '', system_code: '', name: '', owner_name: '', owner_empno: '' })
+      setImportForm({ consumer_name: '', system_code: '', name: '', owner_empnos: '' })
       // 导入的外部系统恒为 active（见 importExternalConsumer）：与 onCreate 相同的筛选回退逻辑，确保新行可见。
       if (statusFilter !== 'all') setStatusFilter('all')
       else await load()
@@ -210,12 +221,14 @@ export default function SystemsPage() {
                 <input type="text" value={newSys.name} onChange={setField('name')} required />
               </div>
               <div>
-                <label>负责人姓名</label>
-                <input type="text" value={newSys.owner_name} onChange={setField('owner_name')} required />
-              </div>
-              <div>
-                <label>负责人工号</label>
-                <input type="text" value={newSys.owner_empno} onChange={setField('owner_empno')} required />
+                <label>负责人工号（多个用逗号或空格分隔）</label>
+                <input
+                  type="text"
+                  value={newSys.owner_empnos}
+                  onChange={setField('owner_empnos')}
+                  placeholder="如：E1001, E1002"
+                  required
+                />
               </div>
             </div>
             <div className="actions">
@@ -278,12 +291,14 @@ export default function SystemsPage() {
                   <input type="text" value={importForm.name} onChange={setImportField('name')} required />
                 </div>
                 <div>
-                  <label>负责人姓名</label>
-                  <input type="text" value={importForm.owner_name} onChange={setImportField('owner_name')} required />
-                </div>
-                <div>
-                  <label>负责人工号</label>
-                  <input type="text" value={importForm.owner_empno} onChange={setImportField('owner_empno')} required />
+                  <label>负责人工号（多个用逗号或空格分隔）</label>
+                  <input
+                    type="text"
+                    value={importForm.owner_empnos}
+                    onChange={setImportField('owner_empnos')}
+                    placeholder="如：E1001, E1002"
+                    required
+                  />
                 </div>
               </div>
               <div className="actions">
@@ -297,7 +312,7 @@ export default function SystemsPage() {
                   disabled={importing}
                   onClick={() => {
                     setShowImport(false)
-                    setImportForm({ consumer_name: '', system_code: '', name: '', owner_name: '', owner_empno: '' })
+                    setImportForm({ consumer_name: '', system_code: '', name: '', owner_empnos: '' })
                     setImportError(null)
                   }}
                 >
@@ -332,7 +347,7 @@ export default function SystemsPage() {
               {rows.map((s) => (
                 <tr key={s.id}>
                   <td>
-                    <a href={`/admin/systems/${s.id}`}>{s.name}</a>
+                    <Link href={`/admin/systems/${s.id}`}>{s.name}</Link>
                     {s.origin === 'external' && (
                       <span className="muted" style={{ marginLeft: 6, fontSize: 12 }}>
                         外部
@@ -340,9 +355,17 @@ export default function SystemsPage() {
                     )}
                   </td>
                   <td className="muted">{s.system_code}</td>
-                  <td>
-                    {s.owner_name}
-                    <div className="muted">{s.owner_empno}</div>
+                  <td title={s.owner_empnos.join(', ')}>
+                    {s.owner_empnos.length > 0 ? (
+                      <>
+                        {s.owner_empnos.slice(0, 3).join(', ')}
+                        {s.owner_empnos.length > 3 && (
+                          <span className="muted"> 等 {s.owner_empnos.length} 人</span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
                   </td>
                   <td>
                     <SystemStatusBadge status={s.status} />
@@ -352,9 +375,9 @@ export default function SystemsPage() {
                   </td>
                   <td>{fmtDate(s.created_at)}</td>
                   <td>
-                    <a className="btn btn-ghost btn-sm" href={`/admin/systems/${s.id}`}>
+                    <Link className="btn btn-ghost btn-sm" href={`/admin/systems/${s.id}`}>
                       详情
-                    </a>
+                    </Link>
                   </td>
                 </tr>
               ))}
