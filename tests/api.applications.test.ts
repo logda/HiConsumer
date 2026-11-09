@@ -3,6 +3,7 @@ import { getDeps, resetDeps } from '../src/lib/deps'
 import { POST, GET as listApplications } from '../src/app/api/applications/route'
 import { GET as listPublicModels } from '../src/app/api/models/route'
 import { GET as listPublicSystems } from '../src/app/api/systems/route'
+import { GET as health } from '../src/app/api/health/route'
 
 // route 内部惰性调 getDeps()→loadConfig()，故须在调用前备齐必需 env；用内存库隔离。
 process.env.SQLITE_PATH = ':memory:'
@@ -257,13 +258,105 @@ describe('GET /api/models（公开只读, Ruling#17）', () => {
   test('免登可访问; 暴露 enabled 项的 {id, model_key, display_name}, 不含禁用项', async () => {
     const deps = getDeps()
     deps.modelCatalog.upsert({ model_key: 'gpt-4o', display_name: 'GPT-4o', enabled: 0, sort_order: 2 }, deps.clock())
-    const res = await listPublicModels()
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const res = await listPublicModels(new Request('http://x/api/models') as any)
     expect(res.status).toBe(200)
     const { models } = await res.json()
     expect(models).toEqual([{ id: turboId, model_key: 'qwen-turbo', display_name: 'Qwen Turbo' }])
     expect(JSON.stringify(models)).not.toContain('gpt-4o')
     expect(models[0]).not.toHaveProperty('enabled')
     expect(models[0]).not.toHaveProperty('sort_order')
+  })
+})
+
+describe('GET 查询链路登录与「我的」过滤', () => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const list = (qs = '') => listApplications(new Request(`http://x/api/applications${qs}`) as any)
+
+  const otherSubmit = (system_id: number, scenario: string) => {
+    const deps = getDeps()
+    return deps.applicationService.submit({
+      system_id,
+      request_type: 'add',
+      applicant_empno: 'OTHER1',
+      scenario,
+      remark: '',
+      items: [{ model_id: turboId, requested_expires_at: '2027-12-31' }],
+    })
+  }
+
+  test('GET /api/applications 只看自己的：自己提交 ∪ 自己负责系统的；不透出 applicant_name', async () => {
+    // 系统A owner=['DEV001']：DEV001 提交 1 条
+    const a = seedSystem('SYSA')
+    await postJson(baseAdd(a)) // 守卫注入 DEV001
+    // 系统B owner=['DEV001','OTHER1']：OTHER1 提交 2 条 → 我负责 B，命中
+    const b = seedSystem('SYSB', ['DEV001', 'OTHER1'])
+    otherSubmit(b, 'o1')
+    otherSubmit(b, 'o2')
+    // 系统C owner=['OTHER1']：OTHER1 提交 1 条 → 不可见
+    const c2 = seedSystem('SYSC', ['OTHER1'])
+    otherSubmit(c2, 'o3')
+    const body = await (await list('')).json()
+    expect(body.total).toBe(3)
+    const scenarios: string[] = body.applications.map((x: { scenario: string }) => x.scenario)
+    expect(scenarios).toEqual(expect.arrayContaining(['s', 'o1', 'o2']))
+    expect(scenarios).not.toContain('o3')
+    // 姓名退场：公开行不再透出 applicant_name（只用工号）
+    expect(JSON.stringify(body)).not.toContain('applicant_name')
+  })
+
+  test('GET /api/applications 不负责任何系统（systemIds 空）→ 仅自己提交的；不拼空 IN ()', async () => {
+    // DEV001 提交 1 条后移交负责人 → 无负责系统，但自己提交的仍可见
+    const y = seedSystem('SYSY', ['DEV001'])
+    await postJson(baseAdd(y))
+    getDeps().applicationService.updateSystemProfile(y, { owner_empnos: ['OTHER1'] }, 'admin')
+    otherSubmit(y, 'y2')
+    const body = await (await list('')).json()
+    expect(body.total).toBe(1)
+    expect(body.applications[0].scenario).toBe('s')
+  })
+
+  test('GET /api/applications 自己未提交且不负责任何系统 → 空列表不报错', async () => {
+    const x = seedSystem('SYSX', ['OTHER1'])
+    otherSubmit(x, 'x1')
+    const body = await (await list('')).json()
+    expect(body.total).toBe(0)
+    expect(body.applications).toEqual([])
+  })
+
+  test('GET /api/systems 只返回我负责的系统', async () => {
+    seedSystem() // ORDER，owner=['DEV001']
+    seedSystem('SYSC', ['OTHER1'])
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const res = await listPublicSystems(new Request('http://x/api/systems') as any)
+    const { systems } = await res.json()
+    expect(systems.map((s: { system_code: string }) => s.system_code)).toEqual(['ORDER'])
+  })
+
+  test('gateway 模式无 X-Employeenum：applications/systems/models 三 GET 均 401', async () => {
+    process.env.AUTH_MODE = 'gateway'
+    delete process.env.DEV_USER_EMPNO
+    resetDeps()
+    try {
+      const r1 = await listApplications(new Request('http://x/api/applications'))
+      expect(r1.status).toBe(401)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const r2 = await listPublicSystems(new Request('http://x/api/systems') as any)
+      expect(r2.status).toBe(401)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const r3 = await listPublicModels(new Request('http://x/api/models') as any)
+      expect(r3.status).toBe(401)
+    } finally {
+      process.env.AUTH_MODE = 'dev'
+      process.env.DEV_USER_EMPNO = 'DEV001'
+      resetDeps()
+    }
+  })
+
+  test('GET /api/health → 200 {status:"ok"}（无鉴权，依赖可用性探针）', async () => {
+    const r = await health()
+    expect(r.status).toBe(200)
+    expect(await r.json()).toEqual({ status: 'ok' })
   })
 })
 
@@ -276,7 +369,8 @@ describe('GET /api/systems（公开系统选择器, 方案§7）', () => {
       { system_code: 'DISABLED', name: '停用系统', owner_name: '', owner_empno: 'y', status: 'disabled' },
       deps.clock(),
     )
-    const res = await listPublicSystems()
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const res = await listPublicSystems(new Request('http://x/api/systems') as any)
     expect(res.status).toBe(200)
     const { systems } = await res.json()
     expect(systems).toEqual([{ id: sid, system_code: 'ORDER', name: '订单助手', status: 'active' }])

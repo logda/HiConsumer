@@ -823,14 +823,17 @@ describe('外部消费者导入接口', () => {
     expect(r.status).toBe(409)
   })
 
-  test('GET /api/systems（公开门户）不含外部系统', async () => {
+  test('GET /api/systems（门户选择器）只列我负责的系统且不含外部系统', async () => {
     const deps = getDeps()
-    deps.applicationService.adminCreateSystem({ system_code: 'PLATPUB', name: '平台系统', owner_empnos: ['e'] }, 'admin')
-    deps.applicationService.importExternalConsumer({ consumer_name: 'ext-pub', system_code: 'EXTPUB', name: '外部系统', owner_empnos: ['e'] }, 'admin')
-    const r = await publicSystems()
+    // dev 身份为 DEV001：PLATPUB 由我负责才可见；外部系统即使被负责也排除。
+    deps.applicationService.adminCreateSystem({ system_code: 'PLATPUB', name: '平台系统', owner_empnos: ['DEV001'] }, 'admin')
+    deps.applicationService.importExternalConsumer({ consumer_name: 'ext-pub', system_code: 'EXTPUB', name: '外部系统', owner_empnos: ['DEV001'] }, 'admin')
+    deps.applicationService.adminCreateSystem({ system_code: 'OTHERPUB', name: '他人系统', owner_empnos: ['OTHER1'] }, 'admin')
+    const r = await publicSystems(asReq(new Request('http://x/api/systems')))
     const { systems } = await r.json()
     expect(systems.some((s: any) => s.system_code === 'PLATPUB')).toBe(true)
     expect(systems.some((s: any) => s.system_code === 'EXTPUB')).toBe(false)
+    expect(systems.some((s: any) => s.system_code === 'OTHERPUB')).toBe(false)
   })
 })
 

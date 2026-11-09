@@ -91,7 +91,7 @@ function toPublicView(r: ApplicationRow, deps: Deps) {
   })
   return {
     id: r.id,
-    applicant_name: r.applicant_name,
+    // 姓名退场：不透出 applicant_name，只用工号。
     applicant_empno: r.applicant_empno,
     request_type: r.request_type,
     status: r.status,
@@ -116,6 +116,9 @@ function parseIntParam(raw: string | null, def: number, min: number, max: number
 
 export async function GET(request: Request): Promise<Response> {
   const deps = getDeps()
+  // 网关身份守卫：无 X-Employeenum（gateway 模式）= 绕过网关直连，401。
+  const user = requireUser(request, deps.config)
+  if (user instanceof Response) return user
   const sp = new URL(request.url).searchParams
 
   const rawStatus = (sp.get('status') ?? '').trim()
@@ -132,8 +135,11 @@ export async function GET(request: Request): Promise<Response> {
   const offset = (page - 1) * pageSize
 
   try {
-    const rows = deps.applications.listPage({ status, limit: pageSize, offset })
-    const total = deps.applications.countAll(status)
+    // 「我的」看板：自己提交的 ∪ 自己负责系统的（systemIds 为空 → 仅自己提交的）。
+    const empno = user.empno
+    const systemIds = deps.systemOwners.listOwnedSystemIds(empno)
+    const rows = deps.applications.listPage({ status, limit: pageSize, offset, empno, systemIds })
+    const total = deps.applications.countAll(status, { empno, systemIds })
     return NextResponse.json({ applications: rows.map((r) => toPublicView(r, deps)), total, page, pageSize })
   } catch (err) {
     console.error('[api] list applications failed', err)

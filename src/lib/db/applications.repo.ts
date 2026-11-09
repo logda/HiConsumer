@@ -119,23 +119,59 @@ export class ApplicationsRepo {
     return rows.map(hydrate)
   }
 
-  /** 公开看板分页：可选 status 过滤，按 created_at 倒序切片。 */
-  listPage(opts: { status?: ApplicationStatus; limit: number; offset: number }): ApplicationRow[] {
-    const rows = (opts.status
-      ? this.db
-          .prepare(`SELECT * FROM applications WHERE status=? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
-          .all(opts.status, opts.limit, opts.offset)
-      : this.db
-          .prepare(`SELECT * FROM applications ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
-          .all(opts.limit, opts.offset)) as RawRow[]
+  /**
+   * 看板分页：可选 status 过滤 + 可选「我的」范围（empno + 其负责的 systemIds），
+   * 按 created_at 倒序切片。
+   * 范围口径：applicant_empno = empno OR system_id IN (systemIds)；
+   * systemIds 为空数组的唯一效果是「仅看自己提交的」——绝不拼空 IN ()。
+   * WHERE 动态拼接仅用占位符，参数逐个参数化绑定，不拼字符串值。
+   */
+  listPage(opts: {
+    status?: ApplicationStatus
+    limit: number
+    offset: number
+    empno?: string
+    systemIds?: number[]
+  }): ApplicationRow[] {
+    const { where, params } = this.scopeConditions(opts.status, opts.empno, opts.systemIds)
+    const rows = this.db
+      .prepare(`SELECT * FROM applications${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
+      .all(...params, opts.limit, opts.offset) as RawRow[]
     return rows.map(hydrate)
   }
 
-  countAll(status?: ApplicationStatus): number {
-    const row = (status
-      ? this.db.prepare(`SELECT COUNT(*) AS n FROM applications WHERE status=?`).get(status)
-      : this.db.prepare(`SELECT COUNT(*) AS n FROM applications`).get()) as { n: number }
+  /** 总数：与 listPage 同口径（status 可选 + 可选「我的」范围）。 */
+  countAll(status?: ApplicationStatus, scope?: { empno: string; systemIds: number[] }): number {
+    const { where, params } = this.scopeConditions(status, scope?.empno, scope?.systemIds)
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM applications${where}`).get(...params) as {
+      n: number
+    }
     return Number(row.n)
+  }
+
+  /** 组装 WHERE 子句与参数（占位符参数化，空 IN 由退化为单条件规避）。 */
+  private scopeConditions(
+    status?: ApplicationStatus,
+    empno?: string,
+    systemIds?: number[],
+  ): { where: string; params: (string | number)[] } {
+    const conds: string[] = []
+    const params: (string | number)[] = []
+    if (status !== undefined) {
+      conds.push('status=?')
+      params.push(status)
+    }
+    if (empno !== undefined) {
+      if (systemIds !== undefined && systemIds.length > 0) {
+        conds.push(`(applicant_empno=? OR system_id IN (${systemIds.map(() => '?').join(',')}))`)
+        params.push(empno, ...systemIds)
+      } else {
+        // 不负责任何系统（或未传 systemIds）：仅看自己提交的。
+        conds.push('applicant_empno=?')
+        params.push(empno)
+      }
+    }
+    return { where: conds.length > 0 ? ` WHERE ${conds.join(' AND ')}` : '', params }
   }
 
   setDecision(
