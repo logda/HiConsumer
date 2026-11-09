@@ -12,11 +12,19 @@ import {
   Tooltip,
   Legend,
 } from 'recharts'
-import { bucketByMonth, type UsageSummary, type ByModel, type TsPoint, type Freshness } from './usage'
+import {
+  bucketByMonth,
+  pivotSystemTrend,
+  type UsageSummary,
+  type ByModel,
+  type TsPoint,
+  type Freshness,
+  type SystemTrendSeries,
+} from './usage'
 
 // 纯逻辑与类型集中在 usage.ts（可单测）；此处再导出类型，供页面按原路径引用。
 export { bucketByMonth }
-export type { UsageSummary, ByModel, TsPoint, Freshness }
+export type { UsageSummary, ByModel, TsPoint, Freshness, SystemTrendSeries }
 
 const shortTs = (ts: string) => ts.slice(5, 16).replace('T', ' ')
 
@@ -161,6 +169,37 @@ export function RequestsByModelChart({ data }: { data: ByModel[] }) {
           <Legend />
           <Bar dataKey="requests" name="调用量" fill="#0ea5e9" />
         </BarChart>
+      </ResponsiveContainer>
+    </div>
+  )
+}
+
+// —— 各系统趋势图（整体看板专用）：每系统一条折线，固定色板循环；同名系统图例名已由 pivotSystemTrend 消歧。 ——
+
+const SYSTEM_COLORS = ['#2f6df6', '#16a34a', '#d97706', '#7c3aed', '#0ea5e9', '#e11d48', '#0d9488', '#a855f7']
+
+export function SystemTrendChart({ systems, metric }: { systems: SystemTrendSeries[]; metric: 'token' | 'requests' }) {
+  const { rows, lines } = pivotSystemTrend(systems, metric)
+  return (
+    <div className="chart-box">
+      <ResponsiveContainer>
+        <LineChart data={rows} margin={{ top: 8, right: 16, bottom: 8, left: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#eef0f3" />
+          <XAxis dataKey="label" fontSize={11} />
+          <YAxis fontSize={11} />
+          <Tooltip />
+          <Legend />
+          {lines.map((l, i) => (
+            <Line
+              key={l.key}
+              type="monotone"
+              dataKey={l.key}
+              name={l.name}
+              stroke={SYSTEM_COLORS[i % SYSTEM_COLORS.length]}
+              dot={false}
+            />
+          ))}
+        </LineChart>
       </ResponsiveContainer>
     </div>
   )

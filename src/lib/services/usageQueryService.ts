@@ -53,6 +53,19 @@ export interface UsageView {
   freshness: Freshness
 }
 
+/** 各系统趋势序列（整体看板 bySystemTrend）：窗口内有用量的系统各一条，ts 分桶与整体趋势同口径。 */
+export interface SystemTrendSeries {
+  systemId: number
+  name: string
+  series: TsPoint[]
+}
+
+/** 各系统趋势视图：未知桶不输出，故 systems 仅含已建档系统；排序为窗口 Token 总量降序。 */
+export interface GlobalSystemTrendView {
+  systems: SystemTrendSeries[]
+  freshness: Freshness
+}
+
 export interface BusinessSystemView {
   byBusinessSystem: SystemUsageRow[]
   byBusinessSystemRequests: SystemUsageRow[]
@@ -129,6 +142,53 @@ export class UsageQueryService {
       byBusinessSystemRequests: aggregateBySystem(reqMap, this.deps.consumers, this.deps.systems),
       freshness,
     }
+  }
+
+  /**
+   * 整体看板「各系统趋势」：窗口内（可归档区间内）有用量的业务系统各一条序列，
+   * 排除无法关联系统的未知桶（与「按业务系统」表格的已知系统行同口径）；
+   * 分桶与整体趋势共用 bucketTrend，保证同一窗口/粒度下与整体趋势同口径。
+   * consumer→system 归并以系统 ID 为键（aggregateBySystem 同源口径），仅用系统名展示；按窗口 Token 总量降序稳定排序。
+   */
+  async globalSystemTrend(window: string, granularity: Granularity): Promise<GlobalSystemTrendView> {
+    if (!GRANULARITIES.has(granularity)) throw new Error(`unsupported granularity: ${granularity}`)
+    const state = this.deps.repo.getState()
+    const expectedThrough = this.expectedThrough()
+    const through = this.deps.repo.dataThrough()
+    const availableFrom = this.deps.repo.availableFrom()
+    const freshness = this.buildFreshness(state, through, expectedThrough, availableFrom)
+    if (!through) return { systems: [], freshness }
+    const from = addDays(through, -(windowDays(window) - 1))
+    const clampFrom = availableFrom ? maxDateStr(from, availableFrom) : from
+    // 同一 consumer 名可能对应多条事实（按模型拆分），daySeriesByConsumer 已按日×consumer 归并；
+    // 无消费者档案或系统缺失（未知桶）的 consumer 跳过，不输出序列。
+    const bySystem = new Map<
+      number,
+      { name: string; daily: Map<string, { input: number; output: number; requests: number }> }
+    >()
+    for (const row of this.deps.repo.daySeriesByConsumer(clampFrom, through)) {
+      const consumer = this.deps.consumers.getByConsumerName(row.consumer_name)
+      const system = consumer ? this.deps.systems.getById(consumer.system_id) : undefined
+      if (!system) continue
+      const entry = bySystem.get(system.id) ?? { name: system.name, daily: new Map() }
+      const cur = entry.daily.get(row.usage_date)
+      if (cur) {
+        cur.input += row.input
+        cur.output += row.output
+        cur.requests += row.requests
+      } else {
+        entry.daily.set(row.usage_date, { input: row.input, output: row.output, requests: row.requests })
+      }
+      bySystem.set(system.id, entry)
+    }
+    const systems = [...bySystem.entries()]
+      .map(([systemId, { name, daily }]) => {
+        const series = this.bucketTrend(from, granularity, through, availableFrom, daily)
+        return { systemId, name, series, total: series.reduce((s, p) => s + p.input + p.output, 0) }
+      })
+      .sort((a, b) => b.total - a.total || a.name.localeCompare(b.name))
+      .map(({ systemId, name, series }) => ({ systemId, name, series }))
+    return { systems, freshness }
   }
 
   // ---- 内部 ----
@@ -211,12 +271,32 @@ export class UsageQueryService {
     availableFrom: string | null,
     consumerName: string | undefined,
   ): TsPoint[] {
+    const clampFrom = availableFrom ? maxDateStr(from, availableFrom) : from
+    const daily = new Map(this.deps.repo.daySeries(clampFrom, through, consumerName).map((r) => [r.usage_date, r]))
+    return this.bucketTrend(from, granularity, through, availableFrom, daily)
+  }
+
+  /**
+   * 通用分桶（整体趋势与各系统趋势共用同一口径）：输入「日 → 累计量」映射（已夹取到 availableFrom），
+   * day=窗口内逐日补零、week=以 through 为终点往回切 ceil(N/7) 个七日桶、month=窗口覆盖的自然月（首尾部分月）。
+   * 整桶早于 availableFrom 则跳过（不伪造零值）；跨越 availableFrom 的边缘桶只累加已归档日（映射中不存在即 0）。
+   */
+  private bucketTrend(
+    from: string,
+    granularity: Granularity,
+    through: string,
+    availableFrom: string | null,
+    daily: Map<string, { input: number; output: number; requests: number }>,
+  ): TsPoint[] {
     switch (granularity) {
-      case 'month':
-        return this.windowMonths(from, through, availableFrom, consumerName)
-      case 'week': {
+      case 'day': {
         const clampFrom = availableFrom ? maxDateStr(from, availableFrom) : from
-        const byDate = new Map(this.deps.repo.daySeries(clampFrom, through, consumerName).map((r) => [r.usage_date, r]))
+        return dateSeq(clampFrom, through).map((d) => {
+          const r = daily.get(d)
+          return { ts: dayTs(d), input: r?.input ?? 0, output: r?.output ?? 0, requests: r?.requests ?? 0 }
+        })
+      }
+      case 'week': {
         const buckets = Math.ceil(daysInclusive(from, through) / 7)
         const out: TsPoint[] = []
         for (let k = buckets - 1; k >= 0; k--) {
@@ -225,7 +305,7 @@ export class UsageQueryService {
           if (availableFrom && bEnd < availableFrom) continue // 整桶早于归档区间 → 不伪造
           const point: TsPoint = { ts: dayTs(bStart), input: 0, output: 0, requests: 0 }
           for (const d of dateSeq(bStart, bEnd)) {
-            const r = byDate.get(d)
+            const r = daily.get(d)
             if (r) {
               point.input += r.input
               point.output += r.output
@@ -236,39 +316,32 @@ export class UsageQueryService {
         }
         return out
       }
-      case 'day': {
-        const clampFrom = availableFrom ? maxDateStr(from, availableFrom) : from
-        const byDate = new Map(this.deps.repo.daySeries(clampFrom, through, consumerName).map((r) => [r.usage_date, r]))
-        return dateSeq(clampFrom, through).map((d) => {
-          const r = byDate.get(d)
-          return { ts: dayTs(d), input: r?.input ?? 0, output: r?.output ?? 0, requests: r?.requests ?? 0 }
-        })
+      case 'month': {
+        const startMonth = from.slice(0, 7)
+        const endMonth = through.slice(0, 7)
+        const availMonth = availableFrom ? availableFrom.slice(0, 7) : null
+        const monthIndex = (m: string) => Number(m.slice(0, 4)) * 12 + Number(m.slice(5, 7))
+        const count = monthIndex(endMonth) - monthIndex(startMonth) + 1
+        const out: TsPoint[] = []
+        for (let i = 0; i < count; i++) {
+          const m = minusMonths(endMonth, count - 1 - i)
+          if (availMonth && m < availMonth) continue // 整月早于归档区间 → 不伪造
+          // 首月只累加窗口内已归档日：daily 已夹取到 max(from, availableFrom)，早于 from 的日不计入首月桶。
+          const point: TsPoint = { ts: dayTs(`${m}-01`), input: 0, output: 0, requests: 0 }
+          for (const [d, r] of daily) {
+            if (d.slice(0, 7) === m) {
+              point.input += r.input
+              point.output += r.output
+              point.requests += r.requests
+            }
+          }
+          out.push(point)
+        }
+        return out
       }
       default:
         throw new Error(`unsupported granularity: ${granularity}`)
     }
-  }
-
-  /** 窗口界定的自然月趋势序列：[from, through] 覆盖的月份各一桶（首尾部分月）；整月早于 availableFrom 所在月则跳过，不伪造零值月。 */
-  private windowMonths(from: string, through: string, availableFrom: string | null, consumerName: string | undefined): TsPoint[] {
-    const startMonth = from.slice(0, 7)
-    const endMonth = through.slice(0, 7)
-    const availMonth = availableFrom ? availableFrom.slice(0, 7) : null
-    const monthIndex = (m: string) => Number(m.slice(0, 4)) * 12 + Number(m.slice(5, 7))
-    const count = monthIndex(endMonth) - monthIndex(startMonth) + 1
-    // 首月只累加窗口内（[from, 月末]）的已归档日：queryFrom 同时夹取 from 与 availableFrom，
-    // 保证趋势桶求和与 summary 窗口合计同口径（spec 目标 1）；整月早于归档区间的仍由下方 continue 跳过。
-    const queryFrom = maxDateStr(from, availableFrom ?? from)
-    const rows = this.deps.repo.monthSeries(queryFrom, through, consumerName)
-    const byMonth = new Map(rows.map((r) => [r.usage_date.slice(0, 7), r]))
-    const out: TsPoint[] = []
-    for (let i = 0; i < count; i++) {
-      const m = minusMonths(endMonth, count - 1 - i)
-      if (availMonth && m < availMonth) continue // 整月早于归档区间 → 不伪造
-      const r = byMonth.get(m)
-      out.push({ ts: dayTs(`${m}-01`), input: r?.input ?? 0, output: r?.output ?? 0, requests: r?.requests ?? 0 })
-    }
-    return out
   }
 
   /** 固定最近 12 自然月序列（锚定 through 所在月，monthSeries 长程参考视图）；整月早于 availableFrom 所在月则跳过，不伪造零值月。 */

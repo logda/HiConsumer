@@ -11,8 +11,12 @@ const TZ = 'Asia/Shanghai'
 const FIXED_NOW = () => new Date('2026-10-28T05:00:00Z')
 const NOW_ISO = '2026-10-28T02:00:00.000Z'
 
-// consumer→system 映射：c1→10(SysA)、c2→20(SysB)、cx→未知
-const CONSUMER_MAP: Record<string, { system_id: number }> = { c1: { system_id: 10 }, c2: { system_id: 20 } }
+// consumer→system 映射：c1→10(SysA)、c2→20(SysB)、c3→10(SysA，验证同系统多 consumer 归并)、cx→未知
+const CONSUMER_MAP: Record<string, { system_id: number }> = {
+  c1: { system_id: 10 },
+  c2: { system_id: 20 },
+  c3: { system_id: 10 },
+}
 const SYSTEM_MAP: Record<number, { id: number; name: string }> = { 10: { id: 10, name: 'SysA' }, 20: { id: 20, name: 'SysB' } }
 
 function fact(
@@ -420,5 +424,101 @@ describe('UsageQueryService — byBusinessSystem', () => {
     expect(res.byBusinessSystem).toEqual([{ businessSystem: 'SysA', total: 30, system_id: 10 }])
     expect(res.byBusinessSystemRequests).toEqual([{ businessSystem: 'SysA', total: 4, system_id: 10 }])
     expect(res.freshness.status).toBe('backfilling')
+  })
+})
+
+describe('UsageQueryService — globalSystemTrend（各系统趋势）', () => {
+  test('day：每个已建档系统一条序列、未知桶排除、按窗口 Token 总量降序，分桶与整体趋势同口径', async () => {
+    const { repo, svc } = makeService()
+    seedSuccessRange(repo, '2026-09-28', '2026-10-27') // 30 日全部已归档
+    seedComplete(repo, [
+      fact('2026-10-26', 'c1', 'm1', { input: 100, output: 50, requests: 8 }),
+      fact('2026-10-27', 'c1', 'm1', { input: 10, output: 0, requests: 1 }),
+      fact('2026-10-27', 'c2', 'm1', { input: 500, output: 0, requests: 5 }),
+      fact('2026-10-27', 'cx', 'm1', { input: 999, output: 0, requests: 9 }), // 未知桶 → 不输出
+    ])
+    const res = await svc.globalSystemTrend('30d', 'day')
+    expect(res.systems.map((s) => s.name)).toEqual(['SysB', 'SysA']) // SysB 500 > SysA 160
+    expect(res.systems[0].systemId).toBe(20)
+    const sysA = res.systems[1]
+    expect(sysA.systemId).toBe(10)
+    expect(sysA.series).toHaveLength(30)
+    expect(sysA.series[0]).toEqual({ ts: '2026-09-28T00:00:00.000Z', input: 0, output: 0, requests: 0 })
+    expect(sysA.series[28]).toEqual({ ts: '2026-10-26T00:00:00.000Z', input: 100, output: 50, requests: 8 })
+    expect(sysA.series[29]).toEqual({ ts: '2026-10-27T00:00:00.000Z', input: 10, output: 0, requests: 1 })
+    expect(res.freshness.status).toBe('fresh')
+  })
+
+  test('同系统多 consumer 归并为一条序列（同一 system_id）', async () => {
+    const { repo, svc } = makeService()
+    seedComplete(repo, [
+      fact('2026-10-26', 'c1', 'm1', { input: 100, output: 0, requests: 3 }),
+      fact('2026-10-27', 'c3', 'm1', { input: 40, output: 0, requests: 2 }),
+    ])
+    const res = await svc.globalSystemTrend('30d', 'day')
+    expect(res.systems).toHaveLength(1)
+    expect(res.systems[0].systemId).toBe(10)
+    // availableFrom=10-26 → 仅归档日序列（不伪造归档前零值）；两 consumer 事实已归并到同一序列
+    expect(res.systems[0].series).toEqual([
+      { ts: '2026-10-26T00:00:00.000Z', input: 100, output: 0, requests: 3 },
+      { ts: '2026-10-27T00:00:00.000Z', input: 40, output: 0, requests: 2 },
+    ])
+  })
+
+  test('week/month：分桶与整体趋势同规则，序列求和=窗口内该系统合计（口径自洽）', async () => {
+    const { repo, svc } = makeService()
+    seedSuccessRange(repo, '2026-09-28', '2026-10-27')
+    seedComplete(repo, [
+      fact('2026-10-14', 'c1', 'm1', { input: 40, output: 0, requests: 4 }),
+      fact('2026-10-27', 'c1', 'm1', { input: 100, output: 0, requests: 10 }),
+    ])
+    const week = await svc.globalSystemTrend('30d', 'week')
+    expect(week.systems[0].series).toHaveLength(5) // 与整体趋势同：30d → 5 桶
+    expect(week.systems[0].series[3]).toEqual({ ts: '2026-10-14T00:00:00.000Z', input: 40, output: 0, requests: 4 })
+    expect(week.systems[0].series[4]).toEqual({ ts: '2026-10-21T00:00:00.000Z', input: 100, output: 0, requests: 10 })
+    const month = await svc.globalSystemTrend('30d', 'month')
+    expect(month.systems[0].series).toEqual([
+      { ts: '2026-09-01T00:00:00.000Z', input: 0, output: 0, requests: 0 },
+      { ts: '2026-10-01T00:00:00.000Z', input: 140, output: 0, requests: 14 },
+    ])
+    // 口径自洁：各粒度序列求和一致
+    const sum = (pts: { input: number }[]) => pts.reduce((s, p) => s + p.input, 0)
+    expect(sum(week.systems[0].series)).toBe(140)
+    expect(sum(month.systems[0].series)).toBe(140)
+  })
+
+  test('窗口起点夹取：仅窗口内有用量的系统才出现，窗口外用量不计入也不伪造', async () => {
+    const { repo, svc } = makeService()
+    // 归档区 [10-20, 10-27]；c1 仅在窗口外（10-20，7d 窗口 from=10-21）有用量 → 不出现；c2 在 10-26 有 → 出现
+    seedSuccessRange(repo, '2026-10-20', '2026-10-27')
+    seedComplete(repo, [
+      fact('2026-10-20', 'c1', 'm1', { input: 999, output: 0, requests: 0 }),
+      fact('2026-10-26', 'c2', 'm1', { input: 7, output: 0, requests: 1 }),
+    ])
+    const res = await svc.globalSystemTrend('7d', 'day')
+    expect(res.systems).toHaveLength(1)
+    expect(res.systems[0]).toMatchObject({ systemId: 20, name: 'SysB' })
+    expect(res.systems[0].series).toEqual([
+      { ts: '2026-10-21T00:00:00.000Z', input: 0, output: 0, requests: 0 },
+      { ts: '2026-10-22T00:00:00.000Z', input: 0, output: 0, requests: 0 },
+      { ts: '2026-10-23T00:00:00.000Z', input: 0, output: 0, requests: 0 },
+      { ts: '2026-10-24T00:00:00.000Z', input: 0, output: 0, requests: 0 },
+      { ts: '2026-10-25T00:00:00.000Z', input: 0, output: 0, requests: 0 },
+      { ts: '2026-10-26T00:00:00.000Z', input: 7, output: 0, requests: 1 },
+      { ts: '2026-10-27T00:00:00.000Z', input: 0, output: 0, requests: 0 },
+    ])
+  })
+
+  test('through=null → systems=[] + status=backfilling，不伪造', async () => {
+    const { svc } = makeService()
+    const res = await svc.globalSystemTrend('30d', 'day')
+    expect(res.systems).toEqual([])
+    expect(res.freshness.status).toBe('backfilling')
+    expect(res.freshness.dataThrough).toBeNull()
+  })
+
+  test("granularity='hour' 运行时非法 → 抛 unsupported granularity（触达任何数据源前拦截）", async () => {
+    const { svc } = makeService()
+    await expect(svc.globalSystemTrend('30d', 'hour' as never)).rejects.toThrow(/unsupported granularity/)
   })
 })

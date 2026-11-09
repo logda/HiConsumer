@@ -4,12 +4,13 @@ import { useCallback, useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { adminApi, ApiError, clearToken } from './api'
 import { UsageChartsPanel, type Granularity } from './UsageChartsPanel'
-import type { UsageSummary, ByModel, TsPoint, Freshness } from './UsageCharts'
+import type { UsageSummary, ByModel, TsPoint, Freshness, SystemTrendSeries } from './UsageCharts'
 
 /**
  * 整体用量看板（自包含）：拉取全体消费者聚合用量（/api/admin/metrics/global）→ 渲染 UsageChartsPanel。
  * 由数据看板「整体」视图使用；不解析 consumer、不做系统下钻，仅随统计窗口 + 趋势粒度联动。
- * 单次取数（窗口/粒度交服务端按日汇总口径解析，不再客户端拼 start/end）；401 走 adminApi + clearToken + 跳登录。
+ * 单次取数（窗口/粒度交服务端按日汇总口径解析，不再客户端拼 start/end），响应含 bySystemTrend
+ * （各系统 Token/调用量趋势序列，仅已建档系统）；401 走 adminApi + clearToken + 跳登录。
  */
 
 interface MetricsResp {
@@ -17,6 +18,7 @@ interface MetricsResp {
   byModel: ByModel[]
   timeseries?: TsPoint[]
   monthSeries?: TsPoint[]
+  bySystemTrend?: SystemTrendSeries[]
   freshness?: Freshness
 }
 
@@ -68,6 +70,7 @@ export function GlobalUsagePanel({ window }: { window: string }) {
       byModel={metrics?.byModel ?? []}
       timeseries={metrics?.timeseries ?? []}
       monthSeries={metrics?.monthSeries ?? []}
+      bySystemTrend={metrics?.bySystemTrend ?? []}
       freshness={metrics?.freshness ?? null}
       granularity={granularity}
       onGranularityChange={setGranularity}

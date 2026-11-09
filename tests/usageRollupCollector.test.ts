@@ -115,6 +115,34 @@ describe('UsageRollupCollector', () => {
     expect(prom.calls[0].time).toBe('2026-10-27T16:00:00.000Z')
   })
 
+  test('collectDay increase() 小数估算落库前取整（四舍五入），五字段均为整数', async () => {
+    const prom = fakeProm({
+      [M_INPUT]: vec([{ c: 'c1', m: 'm1', v: '2600.86' }]),
+      [M_OUTPUT]: vec([{ c: 'c1', m: 'm1', v: '1234.5' }]),
+      [M_COUNT]: vec([{ c: 'c1', m: 'm1', v: '10.4' }]),
+      [M_SERVICE]: vec([{ c: 'c1', m: 'm1', v: '2000.75' }]),
+      [M_FIRST]: vec([{ c: 'c1', m: 'm1', v: '500.25' }]),
+    })
+    const { repo, collector } = makeCollector(prom)
+    await collector.collectDay('2026-10-27')
+    // 落库即整数：看板任意窗口/粒度切片都是整数事实的纯求和，零累计漂移
+    expect(repo.sumWindow('2026-10-27', '2026-10-27')).toEqual({
+      input: 2601,
+      output: 1235,
+      requests: 10,
+      serviceMs: 2001,
+      firstMs: 500,
+    })
+    // 低于 0.5 的小数日（真实零/极小流量）舍为 0，不残留零头
+    const prom2 = fakeProm({
+      [M_INPUT]: vec([{ c: 'c1', m: 'm1', v: '0.4' }]),
+      [M_COUNT]: vec([{ c: 'c1', m: 'm1', v: '0.49' }]),
+    })
+    const { repo: repo2, collector: collector2 } = makeCollector(prom2)
+    await collector2.collectDay('2026-10-27')
+    expect(repo2.sumWindow('2026-10-27', '2026-10-27')).toMatchObject({ input: 0, requests: 0 })
+  })
+
   test('Review Focus #1：collectDay 无序列 → 零数据日 success row_count=0，不抛错', async () => {
     const prom = fakeProm({}) // 全部返回空 vector
     const { repo, collector } = makeCollector(prom)

@@ -41,7 +41,8 @@ web
 - 用量看板 freshness 如实标注（backfilling/blocked），可回溯左端受上游 retention 限制（available_from），早于该日不可恢复。
 - 技术栈：Node 20 / TypeScript strict / Next.js 14 App Router（standalone）/ better-sqlite3（WAL）/ node-cron / jose / zod（前后端共享 schema）/ recharts；测试 Vitest。
 - 配置 fail-fast：非法环境变量启动即报错，不静默兜底。
-- schema 版本守卫（当前 v4）：白名单幂等迁移，版本不匹配抛错不破坏数据。
+- schema 版本守卫（当前 v5）：白名单幂等迁移，版本不匹配抛错不破坏数据。
+- 用量统计为整数口径：日汇总五数值字段（token/请求数/累计耗时）落库前四舍五入，任意窗口切片为整数纯求和；均值类指标仍可为小数。
 
 ## Brand Commitments
 

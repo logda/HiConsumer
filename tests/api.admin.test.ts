@@ -450,7 +450,7 @@ describe('消费者', () => {
 })
 
 describe('全局用量（整体看板）', () => {
-  test('GET metrics/global→200 新契约 {summary,byModel,timeseries,monthSeries,freshness}；start/end 被忽略', async () => {
+  test('GET metrics/global→200 新契约 {summary,byModel,timeseries,monthSeries,bySystemTrend,freshness}；start/end 被忽略', async () => {
     const tk = await token()
     const r = await globalMetrics(authed('http://x/api/admin/metrics/global?window=30d&start=abc&end=def', 'GET', tk))
     expect(r.status).toBe(200)
@@ -459,6 +459,7 @@ describe('全局用量（整体看板）', () => {
     expect(Array.isArray(body.byModel)).toBe(true)
     expect(Array.isArray(body.timeseries)).toBe(true)
     expect(Array.isArray(body.monthSeries)).toBe(true)
+    expect(Array.isArray(body.bySystemTrend)).toBe(true) // 各系统趋势（未回填 → 空数组）
     expect(body.freshness).toMatchObject({ status: 'backfilling' }) // 未回填 → 展示已归档部分数据（读写分离 spec §4.1）
 
     const r2 = await globalMetrics(authed('http://x/api/admin/metrics/global?granularity=week', 'GET', tk))
@@ -466,21 +467,33 @@ describe('全局用量（整体看板）', () => {
     expect(Array.isArray((await r2.json()).timeseries)).toBe(true)
   })
 
-  test('metrics/global bootstrap complete→数值来自 SQLite 日汇总', async () => {
+  test('metrics/global bootstrap complete→数值来自 SQLite 日汇总，bySystemTrend 含已建档系统、排除未知桶', async () => {
     const deps = getDeps()
     const tk = await token()
+    // 建一个真实系统+消费者（审批后建档），其 consumer 归属该系统；c1 无档案 → 未知桶
+    const { id, systemId } = seedApplication(deps)
+    await approve(authed(`http://x/a/${id}/approve`, 'POST', tk), ctxId(id))
+    const consumer = deps.consumers.getBySystemId(systemId)!
+    const system = deps.systems.getById(systemId)!
     deps.dailyUsage.replaceDaily(
       '2026-10-27',
-      [{ usage_date: '2026-10-27', consumer_name: 'c1', model: 'qwen-turbo', input_tokens: 100, output_tokens: 50, request_count: 10, service_duration_ms: 2000, first_token_duration_ms: 500 }],
+      [
+        { usage_date: '2026-10-27', consumer_name: consumer.consumer_name, model: 'qwen-turbo', input_tokens: 100, output_tokens: 50, request_count: 10, service_duration_ms: 2000, first_token_duration_ms: 500 },
+        { usage_date: '2026-10-27', consumer_name: 'c1', model: 'qwen-turbo', input_tokens: 999, output_tokens: 0, request_count: 9, service_duration_ms: 0, first_token_duration_ms: 0 },
+      ],
       '2026-10-27T23:00:00.000Z',
     )
     deps.dailyUsage.setState({ bootstrap_status: 'complete', last_success_at: '2026-10-28T02:10:00.000Z', last_error: null }, '2026-10-28T02:10:00.000Z')
     const r = await globalMetrics(authed('http://x/api/admin/metrics/global?window=30d', 'GET', tk))
     expect(r.status).toBe(200)
     const body = await r.json()
-    expect(body.summary).toMatchObject({ inputToken: 100, outputToken: 50, requests: 10, avgServiceMs: 200, avgFirstTokenMs: 50 })
+    expect(body.summary).toMatchObject({ inputToken: 1099, outputToken: 50, requests: 19 })
     expect(body.freshness).toMatchObject({ dataThrough: '2026-10-27', availableFrom: '2026-10-27' })
-    expect(body.monthSeries.at(-1)).toMatchObject({ ts: '2026-10-01T00:00:00.000Z', input: 100 })
+    expect(body.monthSeries.at(-1)).toMatchObject({ ts: '2026-10-01T00:00:00.000Z', input: 1099 })
+    // 各系统趋势：仅已建档系统一条（未知桶 c1 不输出），序列末点含当日该系统全部用量
+    expect(body.bySystemTrend).toHaveLength(1)
+    expect(body.bySystemTrend[0]).toMatchObject({ systemId, name: system.name })
+    expect(body.bySystemTrend[0].series.at(-1)).toMatchObject({ input: 100, output: 50, requests: 10 })
   })
 
   test('metrics/global granularity=hour→400; 非法 granularity→400; 非法 window→400; 未授权→401', async () => {

@@ -264,6 +264,22 @@ describe('DailyUsageRepo — 聚合查询', () => {
     ])
   })
 
+  test('daySeriesByConsumer 按日×consumer 聚合（同日同 consumer 多模型归并），日升序、日内 consumer 升序', () => {
+    const { repo } = setup()
+    seed(repo) // 每日 2 consumer × 2 model，各模型 input=1/output=2/request=1
+    const series = repo.daySeriesByConsumer('2026-09-01', '2026-10-31')
+    expect(series).toEqual([
+      { usage_date: '2026-09-30', consumer_name: 'c1', input: 2, output: 4, requests: 2 },
+      { usage_date: '2026-09-30', consumer_name: 'c2', input: 2, output: 4, requests: 2 },
+      { usage_date: '2026-10-01', consumer_name: 'c1', input: 2, output: 4, requests: 2 },
+      { usage_date: '2026-10-01', consumer_name: 'c2', input: 2, output: 4, requests: 2 },
+      { usage_date: '2026-10-02', consumer_name: 'c1', input: 2, output: 4, requests: 2 },
+      { usage_date: '2026-10-02', consumer_name: 'c2', input: 2, output: 4, requests: 2 },
+    ])
+    // 区间外 → 空
+    expect(repo.daySeriesByConsumer('2026-11-01', '2026-11-30')).toEqual([])
+  })
+
   test('monthSeries 跨月分组，usage_date 归一为当月 -01', () => {
     const { repo } = setup()
     seed(repo)

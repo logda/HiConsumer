@@ -8,11 +8,12 @@ export type DB = Database.Database
  * 当前 schema 版本。写入 PRAGMA user_version；openDb 据此判定兼容性。
  * v1→v2 为仅加列的兼容迁移（business_systems/consumers 各加 origin）；
  * v2→v3 为仅加表的兼容迁移（daily_usage_rollups/usage_rollup_runs/usage_rollup_state）；
- * v3→v4 为仅加表的兼容迁移（usage_rollup_jobs 任务历史），
- * 均自动升级、数据保留；更早的旧库（user_version=0 且已含旧结构）与未来版本（>4）
+ * v3→v4 为仅加表的兼容迁移（usage_rollup_jobs 任务历史）；
+ * v4→v5 为仅改数据的兼容迁移（daily_usage_rollups 存量小数取整，对齐采集器落库取整口径），
+ * 均自动升级、数据保留；更早的旧库（user_version=0 且已含旧结构）与未来版本（>5）
  * 启动时明确报版本不兼容，不自动清空或破坏性升级；开发环境应改用新的 SQLite 文件，旧文件保留备份。
  */
-export const REQUIRED_SCHEMA_VERSION = 4
+export const REQUIRED_SCHEMA_VERSION = 5
 
 /**
  * 定位 schema.sql（bundler 安全）：不使用 `import.meta.url` —— Next 的 webpack 打包会注入
@@ -60,7 +61,7 @@ export function openDb(path: string): DB {
   }
 
   if (currentVersion === REQUIRED_SCHEMA_VERSION) return db
-  if (currentVersion === 1 || currentVersion === 2 || currentVersion === 3) {
+  if (currentVersion === 1 || currentVersion === 2 || currentVersion === 3 || currentVersion === 4) {
     migrate(db, currentVersion)
     return db
   }
@@ -105,6 +106,21 @@ function migrate(db: DB, from: number): void {
     // v3→v4：仅新增 usage_rollup_jobs 表/索引（任务级执行历史）。同款幂等加表，
     // 绝不触碰或重建既有表与数据。
     db.exec(readFileSync(resolveSchemaPath(), 'utf8'))
+    db.pragma('user_version = 4')
+    from = 4
+  }
+  if (from === 4) {
+    // v4→v5：仅改数据不改结构——存量日汇总小数取整（round 幂等，可重入）。
+    // 背景：increase() 外推产出小数，v5 起采集器落库前取整；本迁移把历史行对齐同一口径，
+    // 每行偏差 ≤0.5，早于上游 retention 的历史无法重采，取整即最优整数估计。
+    db.exec(
+      `UPDATE daily_usage_rollups
+       SET input_tokens = round(input_tokens),
+           output_tokens = round(output_tokens),
+           request_count = round(request_count),
+           service_duration_ms = round(service_duration_ms),
+           first_token_duration_ms = round(first_token_duration_ms)`,
+    )
     db.pragma(`user_version = ${REQUIRED_SCHEMA_VERSION}`)
     return
   }

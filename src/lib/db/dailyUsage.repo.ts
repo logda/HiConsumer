@@ -301,6 +301,27 @@ export class DailyUsageRepo {
       .all(...params) as { usage_date: string; input: number; output: number; requests: number }[]
   }
 
+  /** 按日 × consumer 聚合序列（整体看板「各系统趋势」用）：日期升序、同日内 consumer 升序；仅返回有事实的组合。 */
+  daySeriesByConsumer(
+    fromDate: string,
+    toDate: string,
+  ): { usage_date: string; consumer_name: string; input: number; output: number; requests: number }[] {
+    return this.db
+      .prepare(
+        `SELECT usage_date, consumer_name,
+                SUM(input_tokens) AS input, SUM(output_tokens) AS output, SUM(request_count) AS requests
+         FROM daily_usage_rollups WHERE usage_date BETWEEN ? AND ?
+         GROUP BY usage_date, consumer_name ORDER BY usage_date ASC, consumer_name ASC`,
+      )
+      .all(fromDate, toDate) as {
+      usage_date: string
+      consumer_name: string
+      input: number
+      output: number
+      requests: number
+    }[]
+  }
+
   /** 按自然月序列；usage_date 归一为当月 '-01'，升序。 */
   monthSeries(
     fromDate: string,

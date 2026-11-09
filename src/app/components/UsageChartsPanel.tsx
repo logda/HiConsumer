@@ -8,9 +8,11 @@ import {
   RequestsTrendChart,
   RequestsMonthChart,
   RequestsByModelChart,
+  SystemTrendChart,
   type UsageSummary,
   type ByModel,
   type TsPoint,
+  type SystemTrendSeries,
 } from './UsageCharts'
 import { describeFreshness, type Freshness } from './usage'
 import { ChartCard } from './ChartCard'
@@ -48,6 +50,11 @@ export interface UsageChartsPanelProps {
   window: string
   /** 导出范围标识（整体='整体'，单系统=系统名）：导出文件名用。 */
   scope: string
+  /**
+   * 各系统趋势序列（整体看板专用）：传入时在两张整体趋势图后追加「各系统 Token/调用量趋势」；
+   * 不传（如单系统面板）不渲染。空数组=窗口内无用量的已建档系统，展示空态。
+   */
+  bySystemTrend?: SystemTrendSeries[]
 }
 
 export function UsageChartsPanel({
@@ -65,6 +72,7 @@ export function UsageChartsPanel({
   window,
   scope,
   freshness = null,
+  bySystemTrend,
 }: UsageChartsPanelProps) {
   const hasTs = timeseries.length > 0
   const hasMonth = monthSeries.length > 0
@@ -139,6 +147,16 @@ export function UsageChartsPanel({
       <ChartCard title={`调用量趋势（${granularity}）`} loading={loading} empty={!hasTs}>
         {hasTs && <RequestsTrendChart data={timeseries} />}
       </ChartCard>
+      {bySystemTrend !== undefined && (
+        <>
+          <ChartCard title={`各系统 Token 趋势（${granularity}）`} loading={loading} empty={bySystemTrend.length === 0}>
+            {bySystemTrend.length > 0 && <SystemTrendChart systems={bySystemTrend} metric="token" />}
+          </ChartCard>
+          <ChartCard title={`各系统 调用量趋势（${granularity}）`} loading={loading} empty={bySystemTrend.length === 0}>
+            {bySystemTrend.length > 0 && <SystemTrendChart systems={bySystemTrend} metric="requests" />}
+          </ChartCard>
+        </>
+      )}
       <div className="grid-2">
         <ChartCard title="Token 自然月视图" loading={loading} empty={!hasMonth}>
           <MonthChart data={monthSeries} />

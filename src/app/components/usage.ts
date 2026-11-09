@@ -84,3 +84,44 @@ export function bucketByMonth(
   }
   return [...map.values()].sort((a, b) => a.month.localeCompare(b.month))
 }
+
+/** 各系统趋势序列（与后端 usageQueryService.SystemTrendSeries 同形）：窗口内有用量的系统各一条。 */
+export interface SystemTrendSeries {
+  systemId: number
+  name: string
+  series: TsPoint[]
+}
+
+/** pivotSystemTrend 输出：rows 为 recharts 单 data 数组，lines 供按序渲染折线与图例。 */
+export interface SystemTrendPivot {
+  rows: SystemTrendRow[]
+  lines: { key: string; name: string }[]
+}
+
+/** 透视后单行：label 为 X 轴标签（string），其余键（s<systemId>）为各系统数值。 */
+export type SystemTrendRow = { label: string; [key: string]: number | string }
+
+/**
+ * 各系统趋势 → recharts 行透视（纯逻辑，便于单测）：按 ts 合并各系统序列为单 data 数组。
+ * 行键用 s<systemId>（同名不同系统不合并，键唯一防 dataKey 冲突）；同名系统图例名追加 #id 消歧。
+ * metric='token' 取 input+output 合计，'requests' 取请求数；行按 ts 升序（序列本身升序，Map 保插入序）。
+ */
+export function pivotSystemTrend(systems: SystemTrendSeries[], metric: 'token' | 'requests'): SystemTrendPivot {
+  const seen = new Map<string, number>()
+  const lines = systems.map((s) => {
+    const n = seen.get(s.name) ?? 0
+    seen.set(s.name, n + 1)
+    return { key: `s${s.systemId}`, name: n === 0 ? s.name : `${s.name} #${s.systemId}` }
+  })
+  const byTs = new Map<string, SystemTrendRow>()
+  systems.forEach((s, i) => {
+    for (const p of s.series) {
+      const row = byTs.get(p.ts) ?? { label: p.ts.slice(5, 16).replace('T', ' ') } // 与 UsageCharts.shortTs 同形（MM-DD HH:mm）
+      byTs.set(p.ts, row)
+      const key = lines[i].key
+      const prev = row[key]
+      row[key] = (typeof prev === 'number' ? prev : 0) + (metric === 'token' ? p.input + p.output : p.requests)
+    }
+  })
+  return { rows: [...byTs.values()], lines }
+}

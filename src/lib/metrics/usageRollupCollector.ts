@@ -71,6 +71,15 @@ type NumericFields = Pick<
   'input_tokens' | 'output_tokens' | 'request_count' | 'service_duration_ms' | 'first_token_duration_ms'
 >
 
+/** 取整字段清单（与 NumericFields 同集），落库前统一四舍五入。 */
+const ROUND_FIELDS: (keyof NumericFields)[] = [
+  'input_tokens',
+  'output_tokens',
+  'request_count',
+  'service_duration_ms',
+  'first_token_duration_ms',
+]
+
 /** 未知/空白 label 归一桶，与读侧 aggregateBySystem 的『未知』桶口径一致。 */
 const UNKNOWN = '未知'
 
@@ -90,6 +99,16 @@ function toNum(v: unknown): number {
 /** (consumer,model) 复合键，用 NUL 分隔避免 label 值拼接歧义。 */
 function pairKey(consumer: string, model: string): string {
   return `${consumer}\u0000${model}`
+}
+
+/**
+ * increase() 的分段外推必然产出小数估算（真值为整数，偏差通常远小于 0.5）。
+ * 落库前对每个事实四舍五入：恢复最可能的真整数（偏差 ≤0.5/事实），且库内即为整数——
+ * 任意窗口/粒度的切片聚合都是整数事实的纯求和，跨日汇总零累计漂移。
+ */
+function roundFact(f: DailyUsageFact): DailyUsageFact {
+  for (const k of ROUND_FIELDS) f[k] = Math.round(f[k])
+  return f
 }
 
 function zeroFact(usageDate: string, consumer: string, model: string): DailyUsageFact {
@@ -162,7 +181,11 @@ export class UsageRollupCollector {
         facts.set(key, f)
       }
     })
-    return this.deps.repo.replaceDaily(usageDate, [...facts.values()], collectedAt)
+    return this.deps.repo.replaceDaily(
+      usageDate,
+      [...facts.values()].map(roundFact),
+      collectedAt,
+    )
   }
 
   /**

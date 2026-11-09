@@ -129,13 +129,13 @@ describe('openDb v1→v2→v3→v4 迁移', () => {
     raw.close()
   }
 
-  test('v1 库自动升 v4：加 origin 列、建用量汇总表（含 jobs）、存量行保留且默认 platform', () => {
+  test('v1 库自动升 v5：加 origin 列、建用量汇总表（含 jobs）、存量行保留且默认 platform', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'v1.sqlite')
     try {
       makeV1Db(file)
       const db = openDb(file)
-      expect(db.pragma('user_version', { simple: true })).toBe(4)
+      expect(db.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
       expect(columnNames(db, 'business_systems')).toContain('origin')
       expect(columnNames(db, 'consumers')).toContain('origin')
       expect(tableNames(db)).toEqual(
@@ -155,14 +155,14 @@ describe('openDb v1→v2→v3→v4 迁移', () => {
     }
   })
 
-  test('已迁移库幂等重开：版本仍为 4、不报重复列', () => {
+  test('已迁移库幂等重开：版本仍为 5、不报重复列', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'v1.sqlite')
     try {
       makeV1Db(file)
       openDb(file).close()
       const db2 = openDb(file)
-      expect(db2.pragma('user_version', { simple: true })).toBe(4)
+      expect(db2.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
       expect(db2.prepare(`SELECT COUNT(*) AS n FROM business_systems`).get()).toEqual({ n: 1 })
       db2.close()
     } finally {
@@ -176,7 +176,7 @@ describe('openDb v1→v2→v3→v4 迁移', () => {
     try {
       makeV1Db(file, { preAddSystemsOrigin: true })
       const db = openDb(file)
-      expect(db.pragma('user_version', { simple: true })).toBe(4)
+      expect(db.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
       expect(columnNames(db, 'consumers')).toContain('origin')
       expect(db.prepare(`SELECT origin FROM business_systems`).get()).toEqual({ origin: 'platform' })
       db.close()
@@ -185,22 +185,22 @@ describe('openDb v1→v2→v3→v4 迁移', () => {
     }
   })
 
-  test('全新库：user_version=4 且两表含 origin 列', () => {
+  test('全新库：user_version=REQUIRED 且两表含 origin 列', () => {
     const db = openDb(':memory:')
-    expect(db.pragma('user_version', { simple: true })).toBe(4)
-    expect(REQUIRED_SCHEMA_VERSION).toBe(4)
+    expect(db.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
+    expect(REQUIRED_SCHEMA_VERSION).toBe(5)
     expect(columnNames(db, 'business_systems')).toContain('origin')
     expect(columnNames(db, 'consumers')).toContain('origin')
     db.close()
   })
 
-  test('fail-fast 保持：user_version=5 未知版本 → 抛版本不兼容', () => {
+  test('fail-fast 保持：user_version=6 未知版本 → 抛版本不兼容', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'future.sqlite')
     try {
       makeV1Db(file)
       const raw = new Database(file)
-      raw.pragma('user_version = 5')
+      raw.pragma('user_version = 6')
       raw.close()
       expect(() => openDb(file)).toThrow(/版本不兼容/)
     } finally {
@@ -241,7 +241,7 @@ describe('openDb v2→v3 加表迁移', () => {
       before.close()
 
       const db = openDb(file)
-      expect(db.pragma('user_version', { simple: true })).toBe(4)
+      expect(db.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
       expect(tableNames(db)).toEqual(
         expect.arrayContaining(['daily_usage_rollups', 'usage_rollup_runs', 'usage_rollup_state', 'usage_rollup_jobs']),
       )
@@ -253,14 +253,14 @@ describe('openDb v2→v3 加表迁移', () => {
     }
   })
 
-  test('v2→v4 幂等重开：版本仍为 4、不报重复表', () => {
+  test('v2→v5 幂等重开：版本仍为 5、不报重复表', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'v2.sqlite')
     try {
       makeV2Db(file)
       openDb(file).close()
       const db2 = openDb(file)
-      expect(db2.pragma('user_version', { simple: true })).toBe(4)
+      expect(db2.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
       expect(db2.prepare(`SELECT COUNT(*) AS n FROM business_systems`).get()).toEqual({ n: 1 })
       db2.close()
     } finally {
@@ -284,7 +284,7 @@ describe('openDb v3→v4 加表迁移', () => {
     raw.close()
   }
 
-  test('v3 库升级前无 jobs 表，升级后补齐（含索引）且存量数据保留、版本=4', () => {
+  test('v3 库升级前无 jobs 表，升级后补齐（含索引）且存量数据保留、版本=5', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'v3.sqlite')
     try {
@@ -295,7 +295,7 @@ describe('openDb v3→v4 加表迁移', () => {
       before.close()
 
       const db = openDb(file)
-      expect(db.pragma('user_version', { simple: true })).toBe(4)
+      expect(db.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
       expect(tableNames(db)).toContain('usage_rollup_jobs')
       // 索引同步补齐（看板按 started_at DESC 查询依赖）
       expect(
@@ -309,15 +309,81 @@ describe('openDb v3→v4 加表迁移', () => {
     }
   })
 
-  test('v3→v4 幂等重开：版本仍为 4、不报重复表', () => {
+  test('v3→v5 幂等重开：版本仍为 5、不报重复表', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'v3.sqlite')
     try {
       makeV3Db(file)
       openDb(file).close()
       const db2 = openDb(file)
-      expect(db2.pragma('user_version', { simple: true })).toBe(4)
+      expect(db2.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
       expect(db2.prepare(`SELECT COUNT(*) AS n FROM business_systems`).get()).toEqual({ n: 1 })
+      db2.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('openDb v4→v5 存量取整迁移', () => {
+  /** 构造真实 v4 库：现行 schema（结构与 v5 相同）+ user_version=4 + 小数历史行。 */
+  function makeV4Db(file: string): void {
+    const db = openDb(file) // 全新库 → v5，结构同 v4
+    db.pragma('user_version = 4') // 降版本号模拟 v4 库
+    db
+      .prepare(
+        `INSERT INTO daily_usage_rollups
+           (usage_date,consumer_name,model,input_tokens,output_tokens,request_count,service_duration_ms,first_token_duration_ms,collected_at)
+         VALUES
+           ('2026-10-27','c1','m1',2600.86,1234.5,10.4,2000.75,500.25,'t'),
+           ('2026-10-27','c2','m1',0.4,0.49,0.5,0.51,0.5,'t')`,
+      )
+      .run()
+    db.close()
+  }
+
+  test('v4 库小数行升级后取整（round 半进位）、版本=5，行数与主键不变', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
+    const file = join(dir, 'v4.sqlite')
+    try {
+      makeV4Db(file)
+      const db = openDb(file)
+      expect(db.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
+      // SQLite round() 为四舍五入（2.5→3）：0.5→1，0.49→0，10.4→10
+      expect(
+        db
+          .prepare(
+            `SELECT input_tokens,output_tokens,request_count,service_duration_ms,first_token_duration_ms
+             FROM daily_usage_rollups WHERE consumer_name='c1'`,
+          )
+          .get(),
+      ).toEqual({ input_tokens: 2601, output_tokens: 1235, request_count: 10, service_duration_ms: 2001, first_token_duration_ms: 500 })
+      expect(
+        db
+          .prepare(
+            `SELECT input_tokens,output_tokens,request_count,service_duration_ms,first_token_duration_ms
+             FROM daily_usage_rollups WHERE consumer_name='c2'`,
+          )
+          .get(),
+      ).toEqual({ input_tokens: 0, output_tokens: 0, request_count: 1, service_duration_ms: 1, first_token_duration_ms: 1 })
+      expect(db.prepare(`SELECT COUNT(*) AS n FROM daily_usage_rollups`).get()).toEqual({ n: 2 })
+      db.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('v4→v5 幂等重开：版本仍为 5、取整值不变', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
+    const file = join(dir, 'v4.sqlite')
+    try {
+      makeV4Db(file)
+      openDb(file).close()
+      const db2 = openDb(file)
+      expect(db2.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
+      expect(
+        db2.prepare(`SELECT input_tokens FROM daily_usage_rollups WHERE consumer_name='c1'`).get(),
+      ).toEqual({ input_tokens: 2601 })
       db2.close()
     } finally {
       rmSync(dir, { recursive: true, force: true })
