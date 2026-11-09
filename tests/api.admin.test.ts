@@ -79,8 +79,7 @@ function seedApplication(deps: Deps, expiresIn = '2099-12-10') {
   return deps.applicationService.submit({
     system_id: systemId,
     request_type: 'add',
-    applicant_name: '李',
-    applicant_empno: 'E2',
+    applicant_empno: 'E1', // 建档负责人之一（姓名退场：只用工号）
     scenario: 's',
     remark: '',
     items: [{ model_id: modelId, requested_expires_at: expiresIn }],
@@ -175,7 +174,9 @@ describe('审批', () => {
     const second = deps.applicationService.submit({
       system_id: first.systemId,
       request_type: 'add',
-      applicant_name: '李', applicant_empno: 'E2', scenario: 's2', remark: '',
+      applicant_empno: 'E1',
+      scenario: 's2',
+      remark: '',
       items: [{ model_id: modelId, requested_expires_at: '2099-12-10' }],
     })
     const r = await approve(authed(`http://x/a/${second.id}/approve`, 'POST', tk), ctxId(second.id))

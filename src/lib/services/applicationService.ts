@@ -91,7 +91,7 @@ export interface SubmitInput {
   /** 归属的已有系统（必填；新系统建档已收归管理端）。 */
   system_id: number
   request_type: RequestType
-  applicant_name: string
+  /** 申请人由网关身份（requireUser）在路由层注入；service 校验其须为系统负责人。 */
   applicant_empno: string
   scenario: string
   remark?: string
@@ -131,7 +131,7 @@ export class ApplicationService {
    * 任一失败整体回滚，不产生部分数据。
    */
   submit(input: SubmitInput): SubmitResult {
-    const { db, systems, consumers, applications, items, modelCatalog, audit, clock, tz } = this.deps
+    const { db, systems, systemOwners, consumers, applications, items, modelCatalog, audit, clock, tz } = this.deps
     const now = clock()
 
     if (!input.items || input.items.length === 0) throw new BusinessRuleError('至少选择一个模型')
@@ -159,6 +159,10 @@ export class ApplicationService {
       if (!s) throw new BusinessRuleError(`系统不存在: ${input.system_id}`)
       if (s.origin === 'external') throw new BusinessRuleError(EXTERNAL_READONLY_MSG)
       const systemId = s.id
+      // 只有系统负责人可提交申请（工号由守卫注入，不可伪造他人身份）。
+      if (!systemOwners.isOwner(systemId, input.applicant_empno)) {
+        throw new BusinessRuleError('只有系统负责人可提交申请')
+      }
 
       const system = systems.getById(systemId)!
       if (input.request_type !== 'revoke' && system.status === 'disabled') {
@@ -178,7 +182,8 @@ export class ApplicationService {
         {
           system_id: systemId,
           request_type: input.request_type,
-          applicant_name: input.applicant_name,
+          // 姓名退场：applicant_name 恒写空串，只用工号。
+          applicant_name: '',
           applicant_empno: input.applicant_empno,
           scenario: input.scenario,
           remark: input.remark ?? '',
@@ -186,8 +191,7 @@ export class ApplicationService {
           system_snapshot: {
             system_code: system.system_code,
             name: system.name,
-            owner_name: system.owner_name,
-            owner_empno: system.owner_empno,
+            owner_empnos: systemOwners.listBySystem(systemId),
           },
         },
         now,
@@ -200,7 +204,7 @@ export class ApplicationService {
         })),
       )
       audit.log({
-        actor: 'applicant',
+        actor: input.applicant_empno,
         action: 'submit',
         target_type: 'application',
         target_id: appId,
@@ -460,7 +464,7 @@ export class ApplicationService {
     reason: string
     admin: string
   }): Promise<{ applicationId: number }> {
-    const { db, systems, consumers, applications, items, grants, modelCatalog, audit, clock } =
+    const { db, systems, systemOwners, consumers, applications, items, grants, modelCatalog, audit, clock } =
       this.deps
     const now = clock()
     const appId = db.transaction((): number => {
@@ -488,8 +492,7 @@ export class ApplicationService {
           system_snapshot: {
             system_code: system.system_code,
             name: system.name,
-            owner_name: system.owner_name,
-            owner_empno: system.owner_empno,
+            owner_empnos: systemOwners.listBySystem(system.id),
           },
         },
         now,
@@ -536,7 +539,7 @@ export class ApplicationService {
     reason?: string
     admin: string
   }): Promise<{ applicationId: number; firstActivated: boolean }> {
-    const { db, systems, consumers, applications, items, grants, modelCatalog, audit, clock, tz } =
+    const { db, systems, systemOwners, consumers, applications, items, grants, modelCatalog, audit, clock, tz } =
       this.deps
     const now = clock()
     const result = db.transaction((): { id: number; firstActivated: boolean } => {
@@ -596,8 +599,7 @@ export class ApplicationService {
           system_snapshot: {
             system_code: system.system_code,
             name: system.name,
-            owner_name: system.owner_name,
-            owner_empno: system.owner_empno,
+            owner_empnos: systemOwners.listBySystem(system.id),
           },
         },
         now,

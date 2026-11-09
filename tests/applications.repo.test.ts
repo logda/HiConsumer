@@ -6,8 +6,7 @@ import { ApplicationsRepo, type NewApplication, type SystemSnapshot } from '../s
 const snapshot: SystemSnapshot = {
   system_code: 'ORDER-HELPER',
   name: '订单助手',
-  owner_name: '张三',
-  owner_empno: 'E1',
+  owner_empnos: ['E1'],
 }
 
 /** 建 FK 父系统，返回 repo、db、systemId 与构造 NewApplication 的工厂。 */
@@ -42,6 +41,39 @@ describe('ApplicationsRepo', () => {
     expect(row.status).toBe('pending')
     expect(row.initiated_by).toBe('applicant')
     expect(row.system_snapshot).toEqual(snapshot)
+  })
+
+  test('历史快照（含 owner_name/owner_empno、无 owner_empnos）hydrate 归一为 owner_empnos 数组', () => {
+    const { repo, make } = setup()
+    // v5 及更早的存量快照形状：姓名 + 单工号。构造绕过类型检查模拟历史行。
+    const legacy = make({
+      system_snapshot: {
+        system_code: 'ORDER-HELPER',
+        name: '订单助手',
+        owner_name: '张三',
+        owner_empno: 'E1',
+      } as unknown as SystemSnapshot,
+    })
+    const id = repo.insert(legacy, 't')
+    expect(repo.getById(id)!.system_snapshot).toEqual({
+      system_code: 'ORDER-HELPER',
+      name: '订单助手',
+      owner_empnos: ['E1'],
+    })
+  })
+
+  test('历史快照 owner_empno 为空串 → owner_empnos 归一为空数组（不产生幽灵负责人）', () => {
+    const { repo, make } = setup()
+    const legacy = make({
+      system_snapshot: {
+        system_code: 'ORDER-HELPER',
+        name: '订单助手',
+        owner_name: '张三',
+        owner_empno: '',
+      } as unknown as SystemSnapshot,
+    })
+    const id = repo.insert(legacy, 't')
+    expect(repo.getById(id)!.system_snapshot.owner_empnos).toEqual([])
   })
 
   test('system_id FK: 引用不存在系统被外键拒绝', () => {

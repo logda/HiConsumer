@@ -45,8 +45,8 @@ export const submitItemSchema = z.object({
 export const submitApplicationSchema = z.object({
   system_id: z.number().int().positive('必须选择已有系统'),
   request_type: requestTypeEnum,
-  applicant_name: z.string().trim().min(1, 'applicant_name 必填').max(100, 'applicant_name 过长'),
-  applicant_empno: z.string().trim().min(1, 'applicant_empno 必填').max(100, 'applicant_empno 过长'),
+  // 申请人不再随单提交：工号由网关身份（requireUser）在服务端注入，姓名退场。
+  // 旧客户端遗留的 applicant_name/applicant_empno 字段会被 Zod 默认 strip 剥离。
   scenario: z.string().trim().min(1, 'scenario 必填').max(2000, 'scenario 过长'),
   remark: z.string().max(2000, 'remark 过长').optional(),
   items: z.array(submitItemSchema).min(1, '至少选择一个模型'),

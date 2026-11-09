@@ -88,7 +88,6 @@ function submitInput(system_id: number, over: Partial<SubmitInput> = {}): Submit
   return {
     system_id,
     request_type: 'add',
-    applicant_name: '张三',
     applicant_empno: 'E1',
     scenario: '客服',
     remark: '',
@@ -112,8 +111,8 @@ describe('ApplicationService.submit', () => {
     expect(consumer.consumer_name).toBe('agent-order-helper')
     const app = c.applications.getById(r.id)!
     expect(app.status).toBe('pending')
-    // Task 3 口径：建档 owner_name 恒空串（姓名退场）；快照形状退 owner_empnos 属 Task 4。
-    expect(app.system_snapshot).toEqual({ system_code: 'ORDER-HELPER', name: '订单助手', owner_name: '', owner_empno: 'E1' })
+    // Task 4：快照退姓名，负责人用工号数组。
+    expect(app.system_snapshot).toEqual({ system_code: 'ORDER-HELPER', name: '订单助手', owner_empnos: ['E1'] })
     const its = c.items.listByApplication(r.id)
     expect(its).toHaveLength(1)
     expect(its[0].model_id).toBe(c.turbo)
@@ -163,6 +162,43 @@ describe('ApplicationService.submit', () => {
     expect(() =>
       c.svc.submit(submitInput(sid, { request_type: 'revoke', items: [{ model_id: c.turbo }] })),
     ).not.toThrow()
+  })
+
+  test('非负责人提交 → BusinessRuleError("只有系统负责人可提交申请")', () => {
+    const c = mk()
+    const sid = seedSystem(c) // 负责人 ['E1']
+    expect(() => c.svc.submit(submitInput(sid, { applicant_empno: '99999' }))).toThrow(
+      '只有系统负责人可提交申请',
+    )
+  })
+
+  test('负责人提交: 快照含 owner_empnos 数组、applicant_name 落空串、审计 actor=工号', () => {
+    const c = mk()
+    const { id } = c.svc.adminCreateSystem(
+      { system_code: 'MULTI-SUBMIT', name: '多负责人提交', owner_empnos: ['20801', '20802'] },
+      'root',
+    )
+    const r = c.svc.submit(
+      submitInput(id, { applicant_empno: '20801', items: [{ model_id: c.turbo }] }),
+    )
+    const app = c.applications.getById(r.id)!
+    expect(app.system_snapshot).toEqual({
+      system_code: 'MULTI-SUBMIT',
+      name: '多负责人提交',
+      owner_empnos: ['20801', '20802'],
+    })
+    expect(app.applicant_name).toBe('')
+    expect(app.applicant_empno).toBe('20801')
+    const submits = c.audit.listFor('application', r.id).filter((a) => a.action === 'submit')
+    expect(submits).toHaveLength(1)
+    expect(submits[0].actor).toBe('20801')
+  })
+
+  test('入参多余 applicant_name 字段（类型已删）被忽略不报错（防御旧客户端）', () => {
+    const c = mk()
+    const sid = seedSystem(c)
+    const legacy = { ...submitInput(sid, { items: [{ model_id: c.turbo }] }), applicant_name: '遗留字段' } as any
+    expect(() => c.svc.submit(legacy)).not.toThrow()
   })
 })
 
@@ -628,7 +664,7 @@ describe('ApplicationService.importExternalConsumer 与外部系统只读守卫'
         scenario: '直插',
         remark: '',
         initiated_by: 'applicant',
-        system_snapshot: { system_code: 'EXT1', name: '外部系统', owner_name: '王', owner_empno: 'E1' },
+        system_snapshot: { system_code: 'EXT1', name: '外部系统', owner_empnos: ['E1'] },
       },
       NOW,
     )

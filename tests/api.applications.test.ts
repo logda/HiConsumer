@@ -31,20 +31,18 @@ beforeEach(() => {
 const post = (body: unknown) =>
   POST(new Request('http://x/api/applications', { method: 'POST', body: JSON.stringify(body) }) as any)
 
-/** 管理端建档（active）并返回 systemId；申请门户不再随单建档，只能归属已有系统。 */
-function seedSystem(code = 'ORDER'): number {
+/** 管理端建档（active）并返回 systemId；owner 默认为 dev 模拟工号 DEV001，保证存量用例以负责人身份提交。 */
+function seedSystem(code = 'ORDER', owners: string[] = ['DEV001']): number {
   const deps = getDeps()
   return deps.applicationService.adminCreateSystem(
-    { system_code: code, name: '订单助手', owner_empnos: ['OW1'] },
+    { system_code: code, name: '订单助手', owner_empnos: owners },
     'admin',
   ).id
 }
 
-/** 合法「新增」申请（已有系统 + 单模型 + 远期到期）；turboId 在 beforeEach 后才有效，故用工厂。 */
+/** 合法「新增」申请（已有系统 + 单模型 + 远期到期）；申请人由守卫注入，不再随单提交。 */
 const baseAdd = (system_id: number) => ({
   request_type: 'add' as const,
-  applicant_name: '张',
-  applicant_empno: 'E1',
   scenario: 's',
   remark: '',
   system_id,
@@ -113,16 +111,14 @@ describe('POST /api/applications', () => {
 
   test('缺必填字段 → 400', async () => {
     const sid = seedSystem()
-    expect((await postJson({ ...baseAdd(sid), applicant_name: '' })).status).toBe(400)
     expect((await postJson({ ...baseAdd(sid), scenario: '' })).status).toBe(400)
+    expect((await postJson({ ...baseAdd(sid), items: undefined })).status).toBe(400)
   })
 
   test('缺 system_id → 400（即便带 new_system 也不再随单建档）', async () => {
     const deps = getDeps()
     const r = await postJson({
       request_type: 'add',
-      applicant_name: '张',
-      applicant_empno: 'E1',
       scenario: 's',
       remark: '',
       new_system: { system_code: 'NEWORDER', name: 'n', owner_empnos: ['e'] },
@@ -158,7 +154,39 @@ describe('POST /api/applications', () => {
   test('字符串字段超长 → 400', async () => {
     const sid = seedSystem()
     expect((await postJson({ ...baseAdd(sid), scenario: 'x'.repeat(2001) })).status).toBe(400)
-    expect((await postJson({ ...baseAdd(sid), applicant_name: 'n'.repeat(101) })).status).toBe(400)
+  })
+
+  test('gateway 模式无 X-Employeenum → 401（绕过网关直连被拒）', async () => {
+    process.env.AUTH_MODE = 'gateway'
+    delete process.env.DEV_USER_EMPNO
+    resetDeps()
+    try {
+      const r = await postJson(baseAdd(1))
+      expect(r.status).toBe(401)
+    } finally {
+      process.env.AUTH_MODE = 'dev'
+      process.env.DEV_USER_EMPNO = 'DEV001'
+      resetDeps()
+    }
+  })
+
+  test('dev 身份 DEV001 为负责人 → 201，applicant_empno 由守卫注入（入参遗留字段被忽略）', async () => {
+    const sid = seedSystem()
+    const { status, json } = await postJson(baseAdd(sid))
+    expect(status).toBe(201)
+    const deps = getDeps()
+    expect(deps.applications.getById(json.id)!.applicant_empno).toBe('DEV001')
+    // 旧客户端遗留的 applicant_empno 被剥离，以守卫注入为准，不可伪造他人身份
+    const again = await postJson({ ...baseAdd(sid), applicant_empno: 'SPOOF' })
+    expect(again.status).toBe(201)
+    expect(deps.applications.getById(again.json.id)!.applicant_empno).toBe('DEV001')
+  })
+
+  test('dev 身份不是负责人 → 400 只有系统负责人可提交申请', async () => {
+    const sid = seedSystem('OTHER', ['OW1']) // 负责人不含 DEV001
+    const r = await postJson(baseAdd(sid))
+    expect(r.status).toBe(400)
+    expect(r.json.error).toContain('只有系统负责人可提交申请')
   })
 })
 
@@ -168,16 +196,16 @@ describe('GET /api/applications（公开看板，剔除密钥/内部字段）', 
 
   test('免登可访问；倒序；含系统名与明细摘要；不含 credential/owner/审批内部字段', async () => {
     const sid = seedSystem()
-    await postJson({ ...baseAdd(sid), applicant_name: 'A' })
-    await postJson({ ...baseAdd(sid), applicant_name: 'B' })
+    await postJson({ ...baseAdd(sid), scenario: 'A' })
+    await postJson({ ...baseAdd(sid), scenario: 'B' })
     const res = await list()
     expect(res.status).toBe(200)
     const body = await res.json()
     expect(body.total).toBe(2)
     expect(body.page).toBe(1)
     expect(body.pageSize).toBe(20)
-    // 后提交的 B 在前（created_at DESC, id DESC）
-    expect(body.applications.map((a: { applicant_name: string }) => a.applicant_name)).toEqual(['B', 'A'])
+    // 后提交的 B 在前（created_at DESC, id DESC）；以 scenario 区分（applicant_name 已退场恒空串）
+    expect(body.applications.map((a: { scenario: string }) => a.scenario)).toEqual(['B', 'A'])
     expect(body.applications[0].system).toMatchObject({ system_code: 'ORDER', name: '订单助手' })
     expect(body.applications[0].request_type).toBe('add')
     expect(body.applications[0].status).toBe('pending')
@@ -202,9 +230,9 @@ describe('GET /api/applications（公开看板，剔除密钥/内部字段）', 
 
   test('分页：pageSize/page 生效并给出 total', async () => {
     const sid = seedSystem()
-    await postJson({ ...baseAdd(sid), applicant_name: 'A' })
+    await postJson({ ...baseAdd(sid), scenario: 'A' })
     for (const name of ['B', 'C']) {
-      await postJson({ ...baseAdd(sid), applicant_name: name })
+      await postJson({ ...baseAdd(sid), scenario: name })
     }
     const p1 = await (await list('?pageSize=2&page=1')).json()
     expect(p1.applications).toHaveLength(2)

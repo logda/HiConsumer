@@ -27,7 +27,7 @@ function setup(): { items: ApplicationItemsRepo; appId: number; m1: number; m2: 
       applicant_empno: 'E1',
       scenario: '客服',
       remark: '',
-      system_snapshot: { system_code: 'S1', name: '系统一', owner_name: '张三', owner_empno: 'E1' },
+      system_snapshot: { system_code: 'S1', name: '系统一', owner_empnos: ['E1'] },
     },
     't',
   )

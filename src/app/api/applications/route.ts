@@ -1,10 +1,11 @@
 /**
- * POST /api/applications — 申请人免登提交申请（薄适配：解析 body → 共享 Zod schema 校验 → service → 响应）。
- *   一张申请归属一个已有系统（system_id 必填）、一种 request_type、一组模型明细。
- *   服务端最终校验：新增/续期的到期日必须晚于当前（杜绝到期即被回收的死权限，C2）；模型可用性由 service 校验。
+ * POST /api/applications — 登录用户提交申请（薄适配：守卫 → 解析 body → 共享 Zod schema 校验 → 注入工号 → service → 响应）。
+ *   申请人身份由统一应用网关注入（X-Employeenum，见 docs/统一应用网关说明文档.md）；无头请求 = 绕过网关直连 → 401。
+ *   一张申请归属一个已有系统（system_id 必填）、一种 request_type、一组模型明细；只允许为本人负责的系统提交。
+ *   服务端最终校验：新增/续期的到期日必须晚于当前（杜绝到期即被回收的死权限，C2）；模型可用性/负责人资格由 service 校验。
  *   成功返回 201 {id, systemId, systemStatus}；业务规则冲突 → 400。
  *
- * GET /api/applications — 免登「所有申请记录」公开看板（created_at 倒序 + 可选 status 过滤 + 分页）。
+ * GET /api/applications — 「所有申请记录」看板（created_at 倒序 + 可选 status 过滤 + 分页）。
  *   对外仅列表级信息 + 系统编码/名称 + 明细摘要（模型与申请期限）；剔除审批内部字段
  *   （decided_by/decided_at/reject_reason、前后快照）与负责人联系方式，绝不含密钥。
  */
@@ -13,6 +14,7 @@ import { getDeps, type Deps } from '../../../lib/deps'
 import { isBusinessRuleError } from '../../../lib/services/applicationService'
 import { normalizeExpiry } from '../../../lib/services/identity'
 import { submitApplicationSchema } from '../../../lib/validation/applicationSchema'
+import { requireUser } from '../../../lib/auth/userGuard'
 import type { ApplicationRow, ApplicationStatus } from '../../../lib/db/applications.repo'
 
 // 依赖运行时 DB/config，禁止构建期静态预渲染。
@@ -20,6 +22,10 @@ export const dynamic = 'force-dynamic'
 
 export async function POST(request: Request): Promise<Response> {
   const deps = getDeps()
+  // 网关身份守卫：无 X-Employeenum（gateway 模式）= 绕过网关直连，401。
+  const user = requireUser(request, deps.config)
+  if (user instanceof Response) return user
+
   let body: unknown
   try {
     body = await request.json()
@@ -51,7 +57,8 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   try {
-    const r = deps.applicationService.submit(input)
+    // 工号由守卫注入（schema 已剥离子单提交的 applicant_* 字段，不可伪造他人身份）。
+    const r = deps.applicationService.submit({ ...input, applicant_empno: user.empno })
     return NextResponse.json(
       { id: r.id, systemId: r.systemId, systemStatus: r.systemStatus },
       { status: 201 },

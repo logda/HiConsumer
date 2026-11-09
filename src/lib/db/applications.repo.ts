@@ -5,12 +5,16 @@ export type ApplicationStatus = 'pending' | 'approved' | 'rejected' | 'cancelled
 export type RequestType = 'add' | 'renew' | 'revoke'
 export type InitiatedBy = 'applicant' | 'admin'
 
-/** 提交时的系统资料快照（管理员核实归属、历史追溯用）。 */
+/**
+ * 提交时的系统资料快照（管理员核实归属、历史追溯用）。
+ * 全链路只用工号（姓名退场）：负责人为工号数组。
+ * 历史快照（v5 及以前）存的是 owner_name/owner_empno 两字段，hydrate 时归一为
+ * owner_empnos 数组（缺失/空工号归一为空数组），历史行不重写、读取时容错。
+ */
 export interface SystemSnapshot {
   system_code: string
   name: string
-  owner_name: string
-  owner_empno: string
+  owner_empnos: string[]
 }
 
 export interface ApplicationRow {
@@ -48,7 +52,24 @@ interface RawRow extends Omit<ApplicationRow, 'system_snapshot'> {
 }
 
 function hydrate(r: RawRow): ApplicationRow {
-  return { ...r, system_snapshot: JSON.parse(r.system_snapshot) as SystemSnapshot }
+  const s = JSON.parse(r.system_snapshot) as {
+    system_code?: string
+    name?: string
+    owner_empnos?: unknown
+    owner_name?: unknown
+    owner_empno?: unknown
+  }
+  // 历史快照容错归一：无 owner_empnos 数组时从旧单工号字段推导；空工号归一为空数组。
+  const legacy = s.owner_empno
+  const owner_empnos = Array.isArray(s.owner_empnos)
+    ? (s.owner_empnos as string[])
+    : typeof legacy === 'string' && legacy.trim() !== ''
+      ? [legacy]
+      : []
+  return {
+    ...r,
+    system_snapshot: { system_code: s.system_code ?? '', name: s.name ?? '', owner_empnos },
+  }
 }
 
 export class ApplicationsRepo {
