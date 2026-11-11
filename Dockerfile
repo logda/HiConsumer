@@ -13,6 +13,11 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1
+# basePath 是构建期行为：网关前缀（/{应用ID}/）必须在 next build 时经 BASE_PATH 注入，
+# 运行期 env 无法改变已构建产物的路由前缀。由 make release BASE_PATH=/<应用ID> 透传至此；
+# 缺省为空串 = 无前缀（本地/直连部署形态），与历史行为一致。
+ARG BASE_PATH=
+ENV BASE_PATH=$BASE_PATH
 # 构建期无需真实业务 env：GET 路由均 force-dynamic（不预渲染），页面为客户端组件。
 RUN npm run build
 

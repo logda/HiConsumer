@@ -21,6 +21,7 @@
 #   TAG=latest                     镜像 tag（保持 latest 以匹配 deployment.yaml）
 #   VERSION=<git describe>         版本/溯源标识，用于离线包命名与镜像 label
 #   PLATFORM=linux/amd64           目标平台（离线交付须与生产节点架构一致）
+#   BASE_PATH=/myapp1              网关前缀，构建期烘进镜像（basePath 不可运行期变更）
 #   DIST=dist                      产物目录
 
 SHELL := /bin/bash
@@ -30,6 +31,9 @@ IMAGE    ?= higress-consumer-portal
 TAG      ?= latest
 PLATFORM ?= linux/amd64
 DIST     ?= dist
+# 网关前缀（/{应用ID}/）：构建期注入镜像（basePath 是 next build 行为，运行期不可改）。
+# 部署到统一应用网关后必填且须与 configmap 的 BASE_PATH 一致；留空 = 无前缀（本地/直连）。
+BASE_PATH ?=
 
 # —— 溯源信息（打包时注入镜像 label 与 bundle.env，便于生产追溯）——
 VERSION    ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -145,9 +149,9 @@ ci: typecheck test build ## CI：typecheck + test + build（供人工/外部系�
 
 ## —— CD 阶段：构建镜像 + 离线交付包 ——
 
-docker-build: ## 构建生产镜像（IMAGE:TAG，--platform=PLATFORM，注入溯源 label）
-	docker build --platform=$(PLATFORM) $(LABELS) -t $(FULL_IMAGE) .
-	@echo "==> 已构建镜像： $(FULL_IMAGE)  (platform=$(PLATFORM) version=$(VERSION))"
+docker-build: ## 构建生产镜像（IMAGE:TAG，--platform=PLATFORM，注入溯源 label；BASE_PATH 烘进构建期）
+	docker build --platform=$(PLATFORM) --build-arg BASE_PATH=$(BASE_PATH) $(LABELS) -t $(FULL_IMAGE) .
+	@echo "==> 已构建镜像： $(FULL_IMAGE)  (platform=$(PLATFORM) version=$(VERSION) basePath=$(if $(BASE_PATH),$(BASE_PATH),无前缀))"
 
 offline: docker-build ## CD：打出离线交付包到 DIST/IMAGE-VERSION-offline.tar.gz
 	@rm -rf $(BUNDLE_DIR)
@@ -160,13 +164,14 @@ offline: docker-build ## CD：打出离线交付包到 DIST/IMAGE-VERSION-offlin
 	  echo "FULL_IMAGE=$(FULL_IMAGE)"; \
 	  echo "PLATFORM=$(PLATFORM)"; \
 	  echo "VERSION=$(VERSION)"; \
+	  echo "BASE_PATH=$(BASE_PATH)"; \
 	  echo "GIT_COMMIT=$(GIT_COMMIT)"; \
 	  echo "BUILD_TIME=\"$(BUILD_TIME)\""; \
 	} > $(BUNDLE_DIR)/bundle.env
 	@cd $(BUNDLE_DIR) && $(SHA256) image.tar install.sh bundle.env deploy/*.yaml > SHA256SUMS
 	@cd $(DIST) && tar czf $(BUNDLE_NAME).tar.gz $(BUNDLE_NAME)
 	@echo "==> 离线包已生成： $(BUNDLE_TARBALL)"
-	@echo "    版本溯源： VERSION=$(VERSION) COMMIT=$(GIT_COMMIT) BUILT=$(BUILD_TIME)"
+	@echo "    版本溯源： VERSION=$(VERSION) COMMIT=$(GIT_COMMIT) basePath=$(if $(BASE_PATH),$(BASE_PATH),无前缀) BUILT=$(BUILD_TIME)"
 	@echo "    传到生产后： tar xzf $(BUNDLE_NAME).tar.gz && cd $(BUNDLE_NAME) && ./install.sh"
 
 package: offline ## offline 的语义别名（构建镜像 + 打离线包）
