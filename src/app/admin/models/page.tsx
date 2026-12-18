@@ -37,6 +37,9 @@ export default function ModelsPage() {
   const [ok, setOk] = useState<string | null>(null)
   const [form, setForm] = useState({ model_key: '', display_name: '', sort_order: '0', route_name: '' })
   const [busyId, setBusyId] = useState<number | null>(null)
+  // 网关地址（app_settings）：用户端「我的系统」据此生成 CURL 验证示例。
+  const [gatewayUrl, setGatewayUrl] = useState('')
+  const [gatewaySaving, setGatewaySaving] = useState(false)
 
   const handleErr = useCallback(
     (err: unknown) => {
@@ -49,6 +52,34 @@ export default function ModelsPage() {
     },
     [router],
   )
+
+  const loadSettings = useCallback(async () => {
+    try {
+      const r = await adminApi<{ gateway_url: string | null }>('/api/admin/settings')
+      setGatewayUrl(r.gateway_url ?? '')
+    } catch (err) {
+      handleErr(err)
+    }
+  }, [handleErr])
+
+  async function onSaveGateway(e: React.FormEvent) {
+    e.preventDefault()
+    setError(null)
+    setOk(null)
+    setGatewaySaving(true)
+    try {
+      const r = await adminApi<{ gateway_url: string | null }>('/api/admin/settings', {
+        method: 'PUT',
+        body: { gateway_url: gatewayUrl.trim() || null },
+      })
+      setGatewayUrl(r.gateway_url ?? '')
+      setOk(r.gateway_url ? '网关地址已保存' : '网关地址已清除')
+    } catch (err) {
+      handleErr(err)
+    } finally {
+      setGatewaySaving(false)
+    }
+  }
 
   const loadRoutes = useCallback(async () => {
     setRoutesLoading(true)
@@ -78,7 +109,8 @@ export default function ModelsPage() {
   useEffect(() => {
     void load()
     void loadRoutes()
-  }, [load, loadRoutes])
+    void loadSettings()
+  }, [load, loadRoutes, loadSettings])
 
   async function onAdd(e: React.FormEvent) {
     e.preventDefault()
@@ -139,6 +171,29 @@ export default function ModelsPage() {
       {ok && <div className="alert alert-ok">{ok}</div>}
 
       <div className="card">
+        <h2>网关地址</h2>
+        <div className="field-hint" style={{ marginBottom: 8 }}>
+          用户在「我的系统」查看 Key 时，会按此地址生成 CURL 验证示例（直连 Higress AI 网关）。留空 = 暂不提供示例。
+        </div>
+        <form onSubmit={onSaveGateway}>
+          <div className="row-between">
+            <input
+              type="text"
+              inputMode="url"
+              value={gatewayUrl}
+              onChange={(e) => setGatewayUrl(e.target.value)}
+              placeholder="如 http://higress-gateway.higress-system.svc.cluster.local:8080"
+              style={{ flex: 1, marginRight: 12 }}
+            />
+            <button type="submit" className="btn-stable" disabled={gatewaySaving}>
+              <span className="btn-face" data-hidden={gatewaySaving}>保存</span>
+              <span className="btn-face" data-hidden={!gatewaySaving}>保存中…</span>
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div className="card">
         <h2>新增 / 更新模型</h2>
         <form onSubmit={onAdd}>
           <div className="grid-2">
@@ -175,7 +230,10 @@ export default function ModelsPage() {
                   )
                 })}
               </select>
-              <div className="field-hint">名称与 Console「AI Route Config」页一致；绑定后模型调用经该 AI 路由的 key-auth 名单鉴权</div>
+              <div className="field-hint">
+                名称与 Console「AI Route Config」页一致；绑定后模型调用经该 AI 路由的 key-auth 名单鉴权。
+                同一路由同一时间只能被一个启用中的模型占用，已禁用模型占用的路由可直接复用。
+              </div>
             </div>
           </div>
           <div className="actions">

@@ -5,6 +5,7 @@
 import { NextResponse } from 'next/server'
 import { getDeps } from '@/lib/deps'
 import { admin } from '@/lib/auth/adminRoute'
+import { isBusinessRuleError } from '@/lib/services/applicationService'
 
 export async function PATCH(request: Request, { params }: { params: { id: string } }): Promise<Response> {
   const g = await admin(request)
@@ -46,16 +47,21 @@ export async function PATCH(request: Request, { params }: { params: { id: string
   }
   const enabled = hasEnabled ? ((body.enabled as boolean) ? 1 : 0) : existing.enabled
 
-  // 复用 upsert 做整行更新（ON CONFLICT(model_key) 不改 created_at），route_name 与 enabled 一并落库。
-  deps.modelCatalog.upsert(
-    {
+  try {
+    deps.applicationService.saveModel({
       model_key: existing.model_key,
       display_name: existing.display_name,
       route_name: routeName,
       enabled,
       sort_order: existing.sort_order,
-    },
-    deps.clock(),
-  )
+    })
+  } catch (err) {
+    // 启用/改绑后与另一启用模型撞路由 → 400，透出可读原因。
+    if (isBusinessRuleError(err)) {
+      return NextResponse.json({ error: err.message }, { status: 400 })
+    }
+    console.error('[api] save model failed', err)
+    return NextResponse.json({ error: '保存失败，请稍后重试' }, { status: 500 })
+  }
   return NextResponse.json({ ok: true })
 }

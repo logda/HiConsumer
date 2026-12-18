@@ -16,17 +16,22 @@ CREATE TABLE IF NOT EXISTS business_systems (
   updated_at      TEXT NOT NULL
 );
 
--- 模型目录：稳定 model_key，规范化 route_name 唯一，enabled 表示是否接受新申请。
+-- 模型目录：稳定 model_key，enabled 表示是否接受新申请。
+-- route_name 关联的 Higress AI 路由短名，可空；未绑定路由不得接受新增/续期。
+-- 路由唯一性只约束启用中的模型（见下方部分唯一索引）：禁用的模型保留路由绑定以派生存量权限，
+-- 但不再占用路由，便于「禁用写错的条目 → 新建条目绑定同一路由」。
 CREATE TABLE IF NOT EXISTS model_catalog (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   model_key    TEXT NOT NULL UNIQUE,
   display_name TEXT NOT NULL,
-  route_name   TEXT UNIQUE,                       -- 关联的 Higress AI 路由短名，唯一且可空；未绑定路由不得接受新增/续期
+  route_name   TEXT,
   enabled      INTEGER NOT NULL DEFAULT 1,        -- 是否接受新申请；停用不自动回收已有权限
   sort_order   INTEGER NOT NULL DEFAULT 0,
   created_at   TEXT NOT NULL,
   updated_at   TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_model_catalog_route_enabled
+  ON model_catalog(route_name) WHERE route_name IS NOT NULL AND enabled = 1;
 
 -- 消费者：系统的唯一稳定网关身份。首次申请时预留(status='reserved', credential NULL)，首次批准才开通。
 -- 删除旧的 application_id 与消费者级有效期；到期只由 consumer_model_grants.expires_at 表达。
@@ -202,3 +207,29 @@ CREATE TABLE IF NOT EXISTS system_owners (
   UNIQUE(system_id, owner_empno)
 );
 CREATE INDEX IF NOT EXISTS idx_system_owners_empno ON system_owners(owner_empno);
+
+-- 新建系统申请（v7）：用户在「我的系统」提交建档申请，管理员审批；通过即建档（system_id 回填）。
+-- 不预建 business_systems 行，避免未审批的编码占用命名空间。
+CREATE TABLE IF NOT EXISTS system_requests (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  system_code     TEXT NOT NULL,                 -- 归一化(去空格+大写)后的编码
+  name            TEXT NOT NULL,
+  owner_empnos    TEXT NOT NULL,                 -- JSON string[]，去重后的负责人工号
+  applicant_empno TEXT NOT NULL,                 -- 提交人（网关身份注入）
+  reason          TEXT NOT NULL DEFAULT '',
+  status          TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+  created_at      TEXT NOT NULL,
+  decided_at      TEXT,
+  decided_by      TEXT,
+  reject_reason   TEXT,
+  system_id       INTEGER REFERENCES business_systems(id) -- 审批通过后建档结果；驳回/待审批为 NULL
+);
+CREATE INDEX IF NOT EXISTS idx_system_requests_status ON system_requests(status);
+CREATE INDEX IF NOT EXISTS idx_system_requests_applicant ON system_requests(applicant_empno);
+
+-- 平台设置（v7）：键值对。当前仅 higress_gateway_url —— 用户端 CURL 示例使用的 Higress 网关地址。
+CREATE TABLE IF NOT EXISTS app_settings (
+  key        TEXT PRIMARY KEY,
+  value      TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);

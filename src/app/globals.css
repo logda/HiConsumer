@@ -318,6 +318,17 @@ tr:last-child td {
   max-height: 90vh;
   overflow: auto;
 }
+.code-block {
+  background: rgba(0, 0, 0, 0.04);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin: 8px 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
 
 /* 管理端布局 */
 .admin-nav {

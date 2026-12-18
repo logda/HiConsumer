@@ -83,3 +83,21 @@ export const externalImportSchema = z.object({
 
 /** 解析后的外部消费者导入入参类型（结构对齐 ApplicationService.importExternalConsumer）。 */
 export type ExternalImportInput = z.infer<typeof externalImportSchema>
+
+/**
+ * 用户提交新建系统申请的入参（POST /api/me/system-requests）。
+ * 复用建档系统字段（newSystemSchema.shape），附申请理由（有界，对齐 remark ≤2000）。
+ * 提交人工号由网关身份（requireUser）在服务端注入，schema 不含身份字段。
+ */
+export const systemRequestSchema = z.object({
+  ...newSystemSchema.shape,
+  reason: z.string().trim().max(2000, 'reason 过长').optional(),
+})
+
+/** 解析后的系统申请提交类型（结构对齐 ApplicationService.submitSystemRequest）。 */
+export type SystemRequestInput = z.infer<typeof systemRequestSchema>
+
+/** 管理员驳回系统申请的入参（POST /api/admin/system-requests/[id]/reject）：驳回原因必填。 */
+export const rejectSystemRequestSchema = z.object({
+  reason: z.string().trim().min(1, '驳回原因必填').max(2000, 'reason 过长'),
+})

@@ -56,6 +56,13 @@ export class ModelCatalogRepo {
     return this.db.prepare(`SELECT * FROM model_catalog WHERE id=?`).get(id) as ModelRow | undefined
   }
 
+  /** 按路由名查启用中的模型；不存在 → undefined。禁用模型保留路由绑定但不占用路由，故不过滤 enabled=0 的行。 */
+  getByRouteName(routeName: string): ModelRow | undefined {
+    return this.db
+      .prepare(`SELECT * FROM model_catalog WHERE route_name=? AND enabled=1`)
+      .get(routeName) as ModelRow | undefined
+  }
+
   upsert(m: NewModel, nowIso: string): void {
     this.db
       .prepare(

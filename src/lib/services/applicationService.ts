@@ -7,7 +7,8 @@ import type { GrantRepo, GrantRow } from '../db/grants.repo'
 import type { ModelCatalogRepo, ModelRow } from '../db/modelCatalog.repo'
 import type { AuditRepo } from '../db/audit.repo'
 import type { SystemOwnersRepo } from '../db/systemOwners.repo'
-import type { ExternalImportInput } from '../validation/applicationSchema'
+import type { SystemRequestsRepo, SystemRequestRow } from '../db/systemRequests.repo'
+import type { ExternalImportInput, SystemRequestInput } from '../validation/applicationSchema'
 import { generateConsumerName, generateCredential, maskCredential, normalizeExpiry } from './identity'
 
 /** 状态机非法跃迁（如对非 pending 的申请审批/驳回/撤回）。 */
@@ -61,6 +62,8 @@ export interface ApplicationServiceDeps {
   systems: SystemsRepo
   /** 多负责人（v6）：权威数据源在 system_owners；business_systems 两列仅留存量兼容。 */
   systemOwners: SystemOwnersRepo
+  /** 新建系统申请（v7）：用户提交、管理员审批，通过即建档。 */
+  systemRequests: SystemRequestsRepo
   consumers: ConsumersRepo
   applications: ApplicationsRepo
   items: ApplicationItemsRepo
@@ -85,6 +88,15 @@ export interface NewSystemInput {
   name: string
   /** 负责人工号数组（全链路只用工号，姓名退场）。 */
   owner_empnos: string[]
+}
+
+/** 管理端新增/更新模型条目入参（POST upsert 与 PATCH 共用）。 */
+export interface SaveModelInput {
+  model_key: string
+  display_name: string
+  enabled: number
+  sort_order: number
+  route_name: string | null
 }
 
 export interface SubmitInput {
@@ -221,30 +233,37 @@ export class ApplicationService {
   }
 
   /**
+   * 管理端新增/更新模型条目。路由唯一性只约束启用中的模型（DB 为部分唯一索引）：
+   * 启用条目不得与另一启用条目绑定同一路由（否则权限粒度退化为路由级）；
+   * 禁用条目保留的路由绑定不占用路由，可被新条目复用（如禁用写错 model_key 的条目后新建正确条目）。
+   */
+  saveModel(input: SaveModelInput): void {
+    const { modelCatalog, clock } = this.deps
+    if (input.route_name) {
+      const holder = modelCatalog.getByRouteName(input.route_name)
+      if (holder && holder.model_key !== input.model_key) {
+        throw new BusinessRuleError(
+          `路由 ${input.route_name} 已被启用中的模型 ${holder.model_key} 占用，请先禁用或解绑该模型`,
+        )
+      }
+    }
+    modelCatalog.upsert(input, clock())
+  }
+
+  /**
    * 管理员建档（单事务）：归一化系统编码 → 重复校验 → 插入 active 系统 → 审计。
    * 建档即 active（区别于申请随单建档的 pending）；不预建消费者身份，
    * 消费者在首次授权/申请时懒预留。
    */
   adminCreateSystem(input: NewSystemInput, admin: string): { id: number } {
-    const { db, systems, systemOwners, audit, clock } = this.deps
+    const { db, systems, audit, clock } = this.deps
     const now = clock()
     const id = db.transaction((): number => {
       const code = normalizeSystemCode(input.system_code)
       if (systems.getByCode(code)) {
         throw new BusinessRuleError(`系统编码已存在: ${code}`)
       }
-      const newId = systems.insert(
-        {
-          system_code: code,
-          name: input.name.trim(),
-          // 姓名退场：owner_name 恒写空串；owner_empno 写首工号（存量列兼容，权威数据在 system_owners）。
-          owner_name: '',
-          owner_empno: input.owner_empnos[0] ?? '',
-          status: 'active',
-        },
-        now,
-      )
-      systemOwners.replaceAll(newId, input.owner_empnos, now)
+      const newId = this.insertSystem({ system_code: code, name: input.name.trim(), owner_empnos: input.owner_empnos }, now)
       audit.log({
         actor: admin,
         action: 'create_system',
@@ -256,6 +275,103 @@ export class ApplicationService {
       return newId
     })()
     return { id }
+  }
+
+  /**
+   * 用户提交新建系统申请：归一化编码 → 编码未被占用且无同编码待审批单 → 落申请单 + 审计。
+   * 不建档（建档在审批通过时进行）；提交人工号由路由层按网关身份注入。
+   */
+  submitSystemRequest(input: SystemRequestInput, applicantEmpno: string): { id: number } {
+    const { systemRequests, systems, audit, clock } = this.deps
+    const now = clock()
+    const code = normalizeSystemCode(input.system_code)
+    const ownerEmpnos = [...new Set(input.owner_empnos.map((e) => e.trim()))]
+    if (systems.getByCode(code)) {
+      throw new BusinessRuleError(`系统编码已存在: ${code}`)
+    }
+    if (systemRequests.hasPendingForCode(code)) {
+      throw new BusinessRuleError(`系统编码 ${code} 已有待审批的申请`)
+    }
+    const name = input.name.trim()
+    const id = systemRequests.insert(
+      { system_code: code, name, owner_empnos: ownerEmpnos, applicant_empno: applicantEmpno, reason: input.reason?.trim() ?? '' },
+      now,
+    )
+    audit.log({
+      actor: applicantEmpno,
+      action: 'submit_system_request',
+      target_type: 'system_request',
+      target_id: id,
+      detail: { system_code: code, name, owner_empnos: ownerEmpnos },
+      created_at: now,
+    })
+    return { id }
+  }
+
+  /**
+   * 审批通过系统申请（单事务）：申请须待审批 → 提交后编码若已被占用则冲突回滚 → 建档（active、
+   * 负责人为申请时填写的工号）→ 回填 system_id + 审计。建档口径与管理端直接建档一致。
+   */
+  approveSystemRequest(id: number, admin: string): { systemId: number } {
+    const { db, systems, systemRequests, audit, clock } = this.deps
+    const now = clock()
+    return db.transaction((): { systemId: number } => {
+      const req = this.requirePendingSystemRequest(systemRequests.getById(id), `system_request ${id}`)
+      const code = normalizeSystemCode(req.system_code)
+      if (systems.getByCode(code)) {
+        throw new BusinessRuleError(`系统编码已存在: ${code}`)
+      }
+      const systemId = this.insertSystem({ system_code: code, name: req.name, owner_empnos: req.owner_empnos }, now)
+      systemRequests.setDecision(id, { status: 'approved', decidedBy: admin, decidedAt: now, systemId })
+      audit.log({
+        actor: admin,
+        action: 'approve_system_request',
+        target_type: 'system_request',
+        target_id: id,
+        detail: { systemId, system_code: code, name: req.name },
+        created_at: now,
+      })
+      return { systemId }
+    })()
+  }
+
+  /** 驳回系统申请：校验待审批 → 置 rejected（记录原因）+ 审计（单事务）。 */
+  rejectSystemRequest(id: number, admin: string, reason: string): void {
+    const { db, systemRequests, audit, clock } = this.deps
+    const now = clock()
+    db.transaction(() => {
+      this.requirePendingSystemRequest(systemRequests.getById(id), `system_request ${id}`)
+      systemRequests.setDecision(id, { status: 'rejected', decidedBy: admin, decidedAt: now, rejectReason: reason })
+      audit.log({
+        actor: admin,
+        action: 'reject_system_request',
+        target_type: 'system_request',
+        target_id: id,
+        detail: { reason },
+        created_at: now,
+      })
+    })()
+  }
+
+  /** 建档写入（调用方保证在事务内，且编码已归一化并校验唯一）：插入 active 系统 + 负责人集合。 */
+  private insertSystem(
+    input: { system_code: string; name: string; owner_empnos: string[] },
+    now: string,
+  ): number {
+    const { systems, systemOwners } = this.deps
+    const newId = systems.insert(
+      {
+        system_code: input.system_code,
+        name: input.name,
+        // 姓名退场：owner_name 恒写空串；owner_empno 写首工号（存量列兼容，权威数据在 system_owners）。
+        owner_name: '',
+        owner_empno: input.owner_empnos[0] ?? '',
+        status: 'active',
+      },
+      now,
+    )
+    systemOwners.replaceAll(newId, input.owner_empnos, now)
+    return newId
   }
 
   /**
@@ -765,5 +881,11 @@ export class ApplicationService {
     if (!app) throw new InvalidStateError(`${label} not found`)
     if (app.status !== 'pending') throw new InvalidStateError(`${label} is not pending (status=${app.status})`)
     return app
+  }
+
+  private requirePendingSystemRequest(req: SystemRequestRow | undefined, label: string): SystemRequestRow {
+    if (!req) throw new InvalidStateError(`${label} not found`)
+    if (req.status !== 'pending') throw new InvalidStateError(`${label} is not pending (status=${req.status})`)
+    return req
   }
 }

@@ -11,10 +11,12 @@ export type DB = Database.Database
  * v3→v4 为仅加表的兼容迁移（usage_rollup_jobs 任务历史）；
  * v4→v5 为仅改数据的兼容迁移（daily_usage_rollups 存量小数取整，对齐采集器落库取整口径）；
  * v5→v6 为仅加表的兼容迁移（system_owners 多负责人，存量单负责人自动迁入），
- * 均自动升级、数据保留；更早的旧库（user_version=0 且已含旧结构）与未来版本（>6）
+ * v6→v7 重建 model_catalog（去掉 route_name 列级 UNIQUE，改为仅约束启用模型的部分唯一索引）
+ * 并加 system_requests / app_settings 两表；全部数据与主键保留，
+ * 均自动升级、数据保留；更早的旧库（user_version=0 且已含旧结构）与未来版本（>7）
  * 启动时明确报版本不兼容，不自动清空或破坏性升级；开发环境应改用新的 SQLite 文件，旧文件保留备份。
  */
-export const REQUIRED_SCHEMA_VERSION = 6
+export const REQUIRED_SCHEMA_VERSION = 7
 
 /**
  * 定位 schema.sql（bundler 安全）：不使用 `import.meta.url` —— Next 的 webpack 打包会注入
@@ -67,7 +69,8 @@ export function openDb(path: string): DB {
     currentVersion === 2 ||
     currentVersion === 3 ||
     currentVersion === 4 ||
-    currentVersion === 5
+    currentVersion === 5 ||
+    currentVersion === 6
   ) {
     migrate(db, currentVersion)
     return db
@@ -141,6 +144,45 @@ function migrate(db: DB, from: number): void {
       `INSERT OR IGNORE INTO system_owners (system_id, owner_empno, created_at)
        SELECT id, owner_empno, created_at FROM business_systems WHERE owner_empno <> ''`,
     )
+    db.pragma(`user_version = 6`)
+    from = 6
+  }
+  if (from === 6) {
+    // v6→v7：SQLite 不支持 DROP CONSTRAINT，route_name 的列级 UNIQUE 只能靠重建 model_catalog 去掉。
+    // 按 SQLite 官方「表重建」流程：关外键 → 事务内建新表、整表拷贝（含 id）、删旧表、改名 →
+    // 外键检查 → 恢复外键；数据与主键原样保留，子表对 model_catalog(id) 的引用不受影响。
+    // schema.sql 对已存在表是幂等 no-op，只补齐部分唯一索引与 system_requests / app_settings。
+    db.pragma('foreign_keys = OFF')
+    try {
+      db.transaction(() => {
+        db.exec(
+          `CREATE TABLE model_catalog_v7 (
+             id           INTEGER PRIMARY KEY AUTOINCREMENT,
+             model_key    TEXT NOT NULL UNIQUE,
+             display_name TEXT NOT NULL,
+             route_name   TEXT,
+             enabled      INTEGER NOT NULL DEFAULT 1,
+             sort_order   INTEGER NOT NULL DEFAULT 0,
+             created_at   TEXT NOT NULL,
+             updated_at   TEXT NOT NULL
+           )`,
+        )
+        db.exec(
+          `INSERT INTO model_catalog_v7 (id, model_key, display_name, route_name, enabled, sort_order, created_at, updated_at)
+           SELECT id, model_key, display_name, route_name, enabled, sort_order, created_at, updated_at
+           FROM model_catalog ORDER BY id ASC`,
+        )
+        db.exec(`DROP TABLE model_catalog`)
+        db.exec(`ALTER TABLE model_catalog_v7 RENAME TO model_catalog`)
+        const violations = db.pragma('foreign_key_check') as unknown[]
+        if (violations.length > 0) {
+          throw new Error(`model_catalog 重建后外键检查失败：${violations.length} 处违规`)
+        }
+      })()
+    } finally {
+      db.pragma('foreign_keys = ON')
+    }
+    db.exec(readFileSync(resolveSchemaPath(), 'utf8'))
     db.pragma(`user_version = ${REQUIRED_SCHEMA_VERSION}`)
     return
   }

@@ -91,6 +91,20 @@ export class GrantRepo {
       .all(consumerId) as GrantRow[]
   }
 
+  /** 某消费者当前有效权限对应的 model_key（按目录排序），供用户端 CURL 示例列出可用模型。 */
+  listActiveModelKeys(consumerId: number): string[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT m.model_key FROM consumer_model_grants g
+           JOIN model_catalog m ON m.id = g.model_id
+           WHERE g.consumer_id=? AND g.status='active'
+           ORDER BY m.sort_order ASC, m.id ASC`,
+        )
+        .all(consumerId) as { model_key: string }[]
+    ).map((r) => r.model_key)
+  }
+
   /** 撤销：status=revoked、version+1、sync pending（触发网关移除）；仅调用方保证前置为可撤销态。 */
   revoke(consumerId: number, modelId: number, opts: { item_id: number | null; nowIso: string }): GrantRow {
     this.db

@@ -17,6 +17,9 @@ const EXPECTED_TABLES = [
   'usage_rollup_runs',
   'usage_rollup_state',
   'usage_rollup_jobs',
+  'system_owners',
+  'system_requests',
+  'app_settings',
 ]
 
 function tableNames(db: Database.Database): string[] {
@@ -31,7 +34,7 @@ function columnNames(db: Database.Database, table: string): string[] {
 }
 
 describe('openDb', () => {
-  test('全新库建出全部表（含用量汇总三表）并写入 user_version=REQUIRED', () => {
+  test('全新库建出全部表（含用量汇总、负责人、系统申请、设置表）并写入 user_version=REQUIRED', () => {
     const db = openDb(':memory:')
     expect(tableNames(db)).toEqual(expect.arrayContaining(EXPECTED_TABLES))
     expect(db.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
@@ -129,7 +132,7 @@ describe('openDb v1→v2→v3→v4 迁移', () => {
     raw.close()
   }
 
-  test('v1 库自动升 v5：加 origin 列、建用量汇总表（含 jobs）、存量行保留且默认 platform', () => {
+  test('v1 库自动升 v7：加 origin 列、建用量汇总表（含 jobs）、存量行保留且默认 platform', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'v1.sqlite')
     try {
@@ -155,7 +158,7 @@ describe('openDb v1→v2→v3→v4 迁移', () => {
     }
   })
 
-  test('已迁移库幂等重开：版本仍为 5、不报重复列', () => {
+  test('已迁移库幂等重开：版本仍为 REQUIRED、不报重复列', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'v1.sqlite')
     try {
@@ -188,19 +191,19 @@ describe('openDb v1→v2→v3→v4 迁移', () => {
   test('全新库：user_version=REQUIRED 且两表含 origin 列', () => {
     const db = openDb(':memory:')
     expect(db.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
-    expect(REQUIRED_SCHEMA_VERSION).toBe(6)
+    expect(REQUIRED_SCHEMA_VERSION).toBe(7)
     expect(columnNames(db, 'business_systems')).toContain('origin')
     expect(columnNames(db, 'consumers')).toContain('origin')
     db.close()
   })
 
-  test('fail-fast 保持：user_version=7 未知版本 → 抛版本不兼容', () => {
+  test('fail-fast 保持：user_version=8 未知版本 → 抛版本不兼容', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'future.sqlite')
     try {
       makeV1Db(file)
       const raw = new Database(file)
-      raw.pragma('user_version = 7')
+      raw.pragma('user_version = 8')
       raw.close()
       expect(() => openDb(file)).toThrow(/版本不兼容/)
     } finally {
@@ -284,7 +287,7 @@ describe('openDb v3→v4 加表迁移', () => {
     raw.close()
   }
 
-  test('v3 库升级前无 jobs 表，升级后补齐（含索引）且存量数据保留、版本=5', () => {
+  test('v3 库升级前无 jobs 表，升级后补齐（含索引）且存量数据保留、版本=REQUIRED', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'v3.sqlite')
     try {
@@ -342,7 +345,7 @@ describe('openDb v4→v5 存量取整迁移', () => {
     db.close()
   }
 
-  test('v4 库小数行升级后取整（round 半进位）、版本=5，行数与主键不变', () => {
+  test('v4 库小数行升级后取整（round 半进位）、版本=REQUIRED，行数与主键不变', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'v4.sqlite')
     try {
@@ -418,7 +421,7 @@ describe('openDb v5→v6 system_owners 迁移', () => {
     raw.close()
   }
 
-  test('v5 库自动升 v6：system_owners 建表 + 存量 owner 迁入（空工号除外）', () => {
+  test('v5 库自动升 v7：system_owners 建表 + 存量 owner 迁入（空工号除外）', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'v5.sqlite')
     try {
@@ -436,7 +439,7 @@ describe('openDb v5→v6 system_owners 迁移', () => {
     }
   })
 
-  test('v5→v6 幂等重开：版本仍为 6、owner 不重复', () => {
+  test('v5→v7 幂等重开：版本仍为 REQUIRED、owner 不重复', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'v5.sqlite')
     try {
@@ -451,7 +454,7 @@ describe('openDb v5→v6 system_owners 迁移', () => {
     }
   })
 
-  test('v1 旧库一次 openDb 直达 v6（逐级链路贯通，负责人随迁）', () => {
+  test('v1 旧库一次 openDb 直达 v7（逐级链路贯通，负责人随迁）', () => {
     const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
     const file = join(dir, 'v1.sqlite')
     try {
@@ -480,8 +483,108 @@ describe('openDb v5→v6 system_owners 迁移', () => {
 
   test('全新库含 system_owners 表且版本=REQUIRED', () => {
     const db = openDb(':memory:')
-    expect(REQUIRED_SCHEMA_VERSION).toBe(6)
+    expect(REQUIRED_SCHEMA_VERSION).toBe(7)
     expect(tableNames(db)).toContain('system_owners')
     db.close()
+  })
+})
+
+describe('openDb v6→v7 model_catalog 重建迁移', () => {
+  /** 构造真实 v6 库：v6 fixture（model_catalog.route_name 仍为列级 UNIQUE）+ 两条模型（一启用一禁用）+ 引用模型的子表行。 */
+  function makeV6Db(file: string): void {
+    const raw = new Database(file)
+    raw.exec(readFileSync(join(process.cwd(), 'tests/fixtures/schema-v6.sql'), 'utf8'))
+    raw.pragma('user_version = 6')
+    raw
+      .prepare(
+        `INSERT INTO business_systems (system_code,name,owner_name,owner_empno,status,origin,created_at,updated_at)
+         VALUES ('S1','系统一','','E1','active','platform','t','t')`,
+      )
+      .run()
+    raw
+      .prepare(
+        `INSERT INTO model_catalog (model_key,display_name,route_name,enabled,sort_order,created_at,updated_at)
+         VALUES ('bad-key','写错的模型','r-shared',0,1,'t','t'), ('good-key','正常的模型','r-good',1,2,'t','t')`,
+      )
+      .run()
+    raw.prepare(`INSERT INTO consumers (system_id,consumer_name,created_at) VALUES (1,'agent-s1','t')`).run()
+    // 子表引用 model_catalog(id)：验证重建后外键与引用完好
+    raw
+      .prepare(
+        `INSERT INTO consumer_model_grants (consumer_id,model_id,status,expires_at)
+         VALUES (1,1,'active',NULL)`,
+      )
+      .run()
+  }
+
+  test('v6 库升 v7：模型行与 id 保留、子表外键完好、route_name 改为仅约束启用模型', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
+    const file = join(dir, 'v6.sqlite')
+    try {
+      makeV6Db(file)
+      // 升级前：列级 UNIQUE 下，新模型绑定被禁用模型占用的路由会失败（即用户反馈的报错）
+      const before = new Database(file)
+      expect(() =>
+        before
+          .prepare(
+            `INSERT INTO model_catalog (model_key,display_name,route_name,enabled,sort_order,created_at,updated_at)
+             VALUES ('fixed-key','修正后的模型','r-shared',1,3,'t','t')`,
+          )
+          .run(),
+      ).toThrow(/UNIQUE/)
+      before.close()
+
+      const db = openDb(file)
+      expect(db.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
+      expect(db.pragma('foreign_keys', { simple: true })).toBe(1)
+      expect(tableNames(db)).toEqual(expect.arrayContaining(['system_requests', 'app_settings']))
+      expect(
+        db.prepare(`SELECT name FROM sqlite_master WHERE type='index' AND name='idx_model_catalog_route_enabled'`).get(),
+      ).toEqual({ name: 'idx_model_catalog_route_enabled' })
+      // 数据与 id 原样保留
+      expect(db.prepare(`SELECT id, model_key, route_name, enabled FROM model_catalog ORDER BY id`).all()).toEqual([
+        { id: 1, model_key: 'bad-key', route_name: 'r-shared', enabled: 0 },
+        { id: 2, model_key: 'good-key', route_name: 'r-good', enabled: 1 },
+      ])
+      // 子表引用完好
+      expect(db.prepare(`SELECT g.model_id, m.model_key FROM consumer_model_grants g JOIN model_catalog m ON m.id=g.model_id`).get()).toEqual({
+        model_id: 1,
+        model_key: 'bad-key',
+      })
+      expect(db.pragma('foreign_key_check')).toEqual([])
+
+      // 禁用模型不再占路由：新模型可绑定同一路由
+      db.prepare(
+        `INSERT INTO model_catalog (model_key,display_name,route_name,enabled,sort_order,created_at,updated_at)
+         VALUES ('fixed-key','修正后的模型','r-shared',1,3,'t','t')`,
+      ).run()
+      // 启用模型之间仍互斥：再绑 r-good 被拒
+      expect(() =>
+        db
+          .prepare(
+            `INSERT INTO model_catalog (model_key,display_name,route_name,enabled,sort_order,created_at,updated_at)
+             VALUES ('another','另一个','r-good',1,4,'t','t')`,
+          )
+          .run(),
+      ).toThrow(/UNIQUE/)
+      db.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('v6→v7 幂等重开：版本仍为 REQUIRED、模型行不变', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'higress-db-'))
+    const file = join(dir, 'v6.sqlite')
+    try {
+      makeV6Db(file)
+      openDb(file).close()
+      const db2 = openDb(file)
+      expect(db2.pragma('user_version', { simple: true })).toBe(REQUIRED_SCHEMA_VERSION)
+      expect(db2.prepare(`SELECT COUNT(*) AS n FROM model_catalog`).get()).toEqual({ n: 2 })
+      db2.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

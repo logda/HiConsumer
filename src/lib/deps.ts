@@ -15,6 +15,8 @@ import { AuditRepo } from './db/audit.repo'
 import { GrantRepo } from './db/grants.repo'
 import { DailyUsageRepo } from './db/dailyUsage.repo'
 import { RollupJobsRepo } from './db/rollupJobs.repo'
+import { SettingsRepo } from './db/settings.repo'
+import { SystemRequestsRepo } from './db/systemRequests.repo'
 import { HigressConsoleClient } from './higress/consoleClient'
 import { PrometheusClient } from './metrics/prometheusClient'
 import { MetricsService } from './metrics/metricsService'
@@ -56,6 +58,10 @@ export interface Deps {
   dailyUsage: DailyUsageRepo
   /** 任务级执行历史仓储（usage_rollup_jobs）：重建记录看板读取的事实源。 */
   rollupJobs: RollupJobsRepo
+  /** 平台设置仓储（app_settings）：网关地址等管理端配置。 */
+  settings: SettingsRepo
+  /** 新建系统申请仓储（system_requests）：用户提交、管理员审批，通过即建档。 */
+  systemRequests: SystemRequestsRepo
   /** 日汇总采集器：把 Prometheus 已闭合日 increase() 物化写入 dailyUsage（仅装配，由调度器驱动）。 */
   usageRollupCollector: UsageRollupCollector
   /** 日汇总调度器（仅构造，不启动）；由 instrumentation.register() start，并按 bootstrap_status 分流追赶入口（complete→runReconcile，否则→runBootstrap）。 */
@@ -83,6 +89,8 @@ export function getDeps(): Deps {
   const modelCatalog = new ModelCatalogRepo(db)
   const audit = new AuditRepo(db)
   const grants = new GrantRepo(db)
+  const settings = new SettingsRepo(db)
+  const systemRequests = new SystemRequestsRepo(db)
 
   const console = new HigressConsoleClient({
     baseUrl: config.consoleUrl,
@@ -105,6 +113,7 @@ export function getDeps(): Deps {
     db,
     systems,
     systemOwners,
+    systemRequests,
     consumers,
     applications,
     items,
@@ -168,6 +177,7 @@ export function getDeps(): Deps {
     db,
     systems,
     systemOwners,
+    systemRequests,
     applications,
     items,
     consumers,
@@ -184,6 +194,7 @@ export function getDeps(): Deps {
     consistencyScheduler,
     dailyUsage,
     rollupJobs,
+    settings,
     usageRollupCollector,
     usageRollupScheduler,
     usageQueryService,

@@ -5,6 +5,7 @@
 import { NextResponse } from 'next/server'
 import { getDeps } from '@/lib/deps'
 import { admin } from '@/lib/auth/adminRoute'
+import { isBusinessRuleError } from '@/lib/services/applicationService'
 
 // 依赖运行时 DB/config，禁止构建期静态预渲染。
 export const dynamic = 'force-dynamic'
@@ -55,6 +56,21 @@ export async function POST(request: Request): Promise<Response> {
         ? (body.route_name.trim() || null)
         : (existing?.route_name ?? null)
 
-  deps.modelCatalog.upsert({ model_key: modelKey, display_name: displayName, route_name: routeName, enabled, sort_order: sortOrder }, deps.clock())
+  try {
+    deps.applicationService.saveModel({
+      model_key: modelKey,
+      display_name: displayName,
+      route_name: routeName,
+      enabled,
+      sort_order: sortOrder,
+    })
+  } catch (err) {
+    // 路由被另一启用模型占用 → 400，透出可读原因（跨 webpack 层须用 err.name 判定）。
+    if (isBusinessRuleError(err)) {
+      return NextResponse.json({ error: err.message }, { status: 400 })
+    }
+    console.error('[api] save model failed', err)
+    return NextResponse.json({ error: '保存失败，请稍后重试' }, { status: 500 })
+  }
   return NextResponse.json({ ok: true }, { status: 201 })
 }

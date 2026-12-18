@@ -3,6 +3,9 @@ import { getDeps, resetDeps } from '../src/lib/deps'
 import { GET as me } from '../src/app/api/me/route'
 import { GET as mySystems } from '../src/app/api/me/systems/route'
 import { GET as revealCredential } from '../src/app/api/me/consumers/[id]/credential/route'
+import { GET as myGateway } from '../src/app/api/me/gateway/route'
+import { GET as mySystemRequests, POST as submitSystemRequest } from '../src/app/api/me/system-requests/route'
+import { GATEWAY_URL_SETTING_KEY } from '../src/lib/validation/settingsSchema'
 
 // route 内部惰性调 getDeps()→loadConfig()，故须在调用前备齐必需 env；用内存库隔离。
 // vitest test.env 注入 AUTH_MODE=dev、DEV_USER_EMPNO=DEV001（test.env 注入见 Task 1）。
@@ -137,5 +140,125 @@ describe('GET /api/me/consumers/[id]/credential（负责人按需揭示）', () 
     const r = await revealCredential(new Request(`http://x/api/me/consumers/${consumerId}/credential`), ctxId(consumerId))
     expect(r.status).toBe(200)
     expect(await r.json()).toEqual({ consumer_name: 'c-RESERVED', credential: null })
+  })
+})
+
+describe('GET /api/me/systems 的 model_keys', () => {
+  test('仅返回该系统当前有效权限的模型名（按目录排序），已撤销的不含', async () => {
+    const deps = getDeps()
+    const { systemId, consumerId } = seedSystemWithConsumer('KEYS', ['DEV001'])
+    const now = deps.clock()
+    deps.modelCatalog.upsert({ model_key: 'qwen-turbo', display_name: 'Qwen Turbo', route_name: 'r-turbo', enabled: 1, sort_order: 1 }, now)
+    deps.modelCatalog.upsert({ model_key: 'qwen-vl', display_name: 'Qwen VL', route_name: 'r-vl', enabled: 1, sort_order: 0 }, now)
+    deps.modelCatalog.upsert({ model_key: 'revoked-model', display_name: 'R', route_name: 'r-r', enabled: 1, sort_order: 5 }, now)
+    const m1 = deps.modelCatalog.getByKey('qwen-turbo')!
+    const m2 = deps.modelCatalog.getByKey('qwen-vl')!
+    const m3 = deps.modelCatalog.getByKey('revoked-model')!
+    deps.grants.upsertActive(consumerId, m1.id, { expires_at: null, item_id: null, nowIso: now })
+    deps.grants.upsertActive(consumerId, m2.id, { expires_at: null, item_id: null, nowIso: now })
+    deps.grants.upsertActive(consumerId, m3.id, { expires_at: null, item_id: null, nowIso: now })
+    deps.grants.revoke(consumerId, m3.id, { item_id: null, nowIso: now })
+
+    const r = await mySystems(new Request('http://x/api/me/systems'))
+    const sys = (await r.json()).systems[0]
+    expect(sys.id).toBe(systemId)
+    expect(sys.model_keys).toEqual(['qwen-vl', 'qwen-turbo'])
+  })
+})
+
+describe('GET /api/me/gateway', () => {
+  test('未配置 → { gateway_url: null }；管理端写入后 → 返回网关地址（去尾斜杠）', async () => {
+    expect(await (await myGateway(new Request('http://x/api/me/gateway'))).json()).toEqual({ gateway_url: null })
+    getDeps().settings.set(GATEWAY_URL_SETTING_KEY, 'http://gw:8080', getDeps().clock())
+    expect(await (await myGateway(new Request('http://x/api/me/gateway'))).json()).toEqual({
+      gateway_url: 'http://gw:8080',
+    })
+  })
+
+  test('gateway 模式无身份头 → 401', async () => {
+    const prevAuthMode = process.env.AUTH_MODE
+    const prevEmpno = process.env.DEV_USER_EMPNO
+    process.env.AUTH_MODE = 'gateway'
+    delete process.env.DEV_USER_EMPNO
+    resetDeps()
+    try {
+      expect((await myGateway(new Request('http://x/api/me/gateway'))).status).toBe(401)
+    } finally {
+      if (prevAuthMode === undefined) delete process.env.AUTH_MODE
+      else process.env.AUTH_MODE = prevAuthMode
+      if (prevEmpno === undefined) delete process.env.DEV_USER_EMPNO
+      else process.env.DEV_USER_EMPNO = prevEmpno
+      resetDeps()
+    }
+  })
+})
+
+describe('/api/me/system-requests', () => {
+  test('POST 提交 → 201，编码归一化为大写、负责人去重；GET 仅返回本人申请', async () => {
+    const r = await submitSystemRequest(
+      new Request('http://x/api/me/system-requests', {
+        method: 'POST',
+        body: JSON.stringify({
+          system_code: 'new_sys',
+          name: '新系统',
+          owner_empnos: ['DEV001', 'DEV001', 'E2'],
+          reason: '业务需要',
+        }),
+      }),
+    )
+    expect(r.status).toBe(201)
+    const { id } = await r.json()
+
+    const list = await mySystemRequests(new Request('http://x/api/me/system-requests'))
+    const body = await list.json()
+    expect(body.requests).toHaveLength(1)
+    expect(body.requests[0]).toMatchObject({
+      id,
+      system_code: 'NEW_SYS',
+      name: '新系统',
+      owner_empnos: ['DEV001', 'E2'],
+      applicant_empno: 'DEV001',
+      reason: '业务需要',
+      status: 'pending',
+      system_id: null,
+    })
+  })
+
+  test('编码已存在 / 同编码已有待审批申请 → 400；缺少负责人 → 400；不建档', async () => {
+    getDeps().applicationService.adminCreateSystem({ system_code: 'TAKEN', name: '已占用', owner_empnos: ['X'] }, 'admin')
+    const dupTaken = await submitSystemRequest(
+      new Request('http://x/api/me/system-requests', {
+        method: 'POST',
+        body: JSON.stringify({ system_code: 'taken', name: 'A', owner_empnos: ['DEV001'] }),
+      }),
+    )
+    expect(dupTaken.status).toBe(400)
+    expect((await dupTaken.json()).error).toMatch(/系统编码已存在/)
+
+    const first = await submitSystemRequest(
+      new Request('http://x/api/me/system-requests', {
+        method: 'POST',
+        body: JSON.stringify({ system_code: 'pending1', name: 'A', owner_empnos: ['DEV001'] }),
+      }),
+    )
+    expect(first.status).toBe(201)
+    const dupPending = await submitSystemRequest(
+      new Request('http://x/api/me/system-requests', {
+        method: 'POST',
+        body: JSON.stringify({ system_code: 'PENDING1', name: 'B', owner_empnos: ['DEV001'] }),
+      }),
+    )
+    expect(dupPending.status).toBe(400)
+    expect((await dupPending.json()).error).toMatch(/已有待审批/)
+
+    const noOwner = await submitSystemRequest(
+      new Request('http://x/api/me/system-requests', {
+        method: 'POST',
+        body: JSON.stringify({ system_code: 'ok', name: 'C', owner_empnos: [] }),
+      }),
+    )
+    expect(noOwner.status).toBe(400)
+    // 提交阶段绝不建档
+    expect(getDeps().systems.getByCode('PENDING1')).toBeUndefined()
   })
 })

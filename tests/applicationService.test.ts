@@ -8,6 +8,7 @@ import { GrantRepo } from '../src/lib/db/grants.repo'
 import { ModelCatalogRepo } from '../src/lib/db/modelCatalog.repo'
 import { AuditRepo } from '../src/lib/db/audit.repo'
 import { SystemOwnersRepo } from '../src/lib/db/systemOwners.repo'
+import { SystemRequestsRepo } from '../src/lib/db/systemRequests.repo'
 import {
   ApplicationService,
   InvalidStateError,
@@ -33,6 +34,7 @@ interface Ctx {
   models: ModelCatalogRepo
   audit: AuditRepo
   systemOwners: SystemOwnersRepo
+  systemRequests: SystemRequestsRepo
   syncCalls: string[]
   turbo: number
   max: number
@@ -49,6 +51,7 @@ function mk(syncImpl: (actor: string) => Promise<void> = async () => {}): Ctx {
   const models = new ModelCatalogRepo(db)
   const audit = new AuditRepo(db)
   const systemOwners = new SystemOwnersRepo(db)
+  const systemRequests = new SystemRequestsRepo(db)
   models.upsert({ model_key: 'qwen-turbo', display_name: 'Turbo', route_name: 'r-turbo', enabled: 1, sort_order: 1 }, NOW)
   models.upsert({ model_key: 'qwen-max', display_name: 'Max', route_name: 'r-max', enabled: 1, sort_order: 2 }, NOW)
   models.upsert({ model_key: 'no-route', display_name: 'NoRoute', route_name: null, enabled: 1, sort_order: 3 }, NOW)
@@ -63,6 +66,7 @@ function mk(syncImpl: (actor: string) => Promise<void> = async () => {}): Ctx {
     modelCatalog: models,
     audit,
     systemOwners,
+    systemRequests,
     sync: {
       trigger: async (actor: string) => {
         syncCalls.push(actor)
@@ -74,7 +78,7 @@ function mk(syncImpl: (actor: string) => Promise<void> = async () => {}): Ctx {
     genCredential: () => 'sk-DETERMINISTIC-KEY-0001',
   })
   return {
-    svc, db, systems, consumers, applications, items, grants, models, audit, systemOwners, syncCalls,
+    svc, db, systems, consumers, applications, items, grants, models, audit, systemOwners, systemRequests, syncCalls,
     turbo: models.getByKey('qwen-turbo')!.id,
     max: models.getByKey('qwen-max')!.id,
     noroute: models.getByKey('no-route')!.id,

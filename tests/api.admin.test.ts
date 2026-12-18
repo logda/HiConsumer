@@ -20,6 +20,10 @@ import { GET as failedGrants } from '@/app/api/admin/grants/failed/route'
 import { POST as retryGrants } from '@/app/api/admin/grants/retry/route'
 import { GET as listExternalConsumers } from '@/app/api/admin/external-consumers/route'
 import { POST as importExternalConsumer } from '@/app/api/admin/external-consumers/import/route'
+import { GET as getSettings, PUT as putSettings } from '@/app/api/admin/settings/route'
+import { GET as listSystemRequests } from '@/app/api/admin/system-requests/route'
+import { POST as approveSystemRequest } from '@/app/api/admin/system-requests/[id]/approve/route'
+import { POST as rejectSystemRequest } from '@/app/api/admin/system-requests/[id]/reject/route'
 import { GET as publicSystems } from '@/app/api/systems/route'
 import { GET as rollupStatus } from '@/app/api/admin/metrics/rollups/status/route'
 import { GET as rollupJobs } from '@/app/api/admin/metrics/rollups/jobs/route'
@@ -565,6 +569,33 @@ describe('模型目录', () => {
     expect(legacy.display_name).toBe('Legacy v2')
     expect(legacy.enabled).toBe(0)
   })
+
+  test('路由占用：禁用条目不占路由可被新条目复用；与启用条目撞路由 → 400 可读错误', async () => {
+    const tk = await token()
+    // beforeEach 已让 qwen-turbo（启用）绑定 ai-route-qwen-turbo；先禁用它模拟「写错 model_key」
+    const turboId = getDeps().modelCatalog.getByKey('qwen-turbo')!.id
+    expect((await patchModel(authed(`http://x/api/admin/models/${turboId}`, 'PATCH', tk, { enabled: false }), ctxId(turboId))).status).toBe(200)
+
+    // 新建正确条目绑定同一路由 → 201（此前为 UNIQUE constraint → 500 请求失败）
+    const fixed = await createModel(
+      authed('http://x/api/admin/models', 'POST', tk, { model_key: 'qwen-turbo-fixed', display_name: 'Turbo Fixed', route_name: 'ai-route-qwen-turbo' }),
+    )
+    expect(fixed.status).toBe(201)
+    const models = (await (await listModels(authed('http://x/api/admin/models', 'GET', tk))).json()).models
+    expect(models.find((m: { model_key: string }) => m.model_key === 'qwen-turbo-fixed').route_name).toBe('ai-route-qwen-turbo')
+    expect(models.find((m: { model_key: string }) => m.model_key === 'qwen-turbo').route_name).toBe('ai-route-qwen-turbo')
+
+    // 再启用旧条目 → 与新条目撞路由 → 400（非 500），文案可读
+    const reEnable = await patchModel(authed(`http://x/api/admin/models/${turboId}`, 'PATCH', tk, { enabled: true }), ctxId(turboId))
+    expect(reEnable.status).toBe(400)
+    expect((await reEnable.json()).error).toMatch(/已被启用中的模型 qwen-turbo-fixed 占用/)
+
+    // POST 两个启用条目绑同一路由 → 400
+    const dup = await createModel(authed('http://x/api/admin/models', 'POST', tk, { model_key: 'dup', display_name: 'Dup', route_name: 'ai-route-qwen-turbo' }))
+    expect(dup.status).toBe(400)
+    // 同一 model_key 再次保存（更新自身）不视为冲突
+    expect((await createModel(authed('http://x/api/admin/models', 'POST', tk, { model_key: 'qwen-turbo-fixed', display_name: 'Renamed', route_name: 'ai-route-qwen-turbo' }))).status).toBe(201)
+  })
 })
 
 describe('总览', () => {
@@ -1011,5 +1042,90 @@ describe('任务历史查询（rollups/jobs）', () => {
     expect(page2.pageSize).toBe(1)
     expect(page2.total).toBe(3)
     expect(page2.items.map((x: any) => x.id)).toEqual([b]) // 排序 c,b,a 的第 2 行
+  })
+})
+
+describe('平台设置（网关地址）', () => {
+  test('未配置 → null；PUT 合法地址 → 200 并持久化（去尾斜杠）；非法值 → 400；PUT null → 清除', async () => {
+    const tk = await token()
+    expect(await (await getSettings(authed('http://x/api/admin/settings', 'GET', tk))).json()).toEqual({ gateway_url: null })
+
+    const put = await putSettings(authed('http://x/api/admin/settings', 'PUT', tk, { gateway_url: 'http://gw.example.com/' }))
+    expect(put.status).toBe(200)
+    expect(await put.json()).toEqual({ gateway_url: 'http://gw.example.com' })
+    expect(await (await getSettings(authed('http://x/api/admin/settings', 'GET', tk))).json()).toEqual({
+      gateway_url: 'http://gw.example.com',
+    })
+    const audit = getDeps().db.prepare(`SELECT actor, action FROM audit_logs WHERE target_type='settings'`).all()
+    expect(audit[0]).toMatchObject({ actor: 'admin', action: 'update_settings' })
+
+    const bad = await putSettings(authed('http://x/api/admin/settings', 'PUT', tk, { gateway_url: 'ftp://gw' }))
+    expect(bad.status).toBe(400)
+    const still = await getSettings(authed('http://x/api/admin/settings', 'GET', tk))
+    expect((await still.json()).gateway_url).toBe('http://gw.example.com')
+
+    const cleared = await putSettings(authed('http://x/api/admin/settings', 'PUT', tk, { gateway_url: '' }))
+    expect(await cleared.json()).toEqual({ gateway_url: null })
+
+    expect((await getSettings(new Request('http://x/api/admin/settings'))).status).toBe(401)
+  })
+})
+
+describe('系统申请审批', () => {
+  /** 用户侧提交一张新建系统申请，返回申请 id。 */
+  async function seedRequest(body: Record<string, unknown> = {}) {
+    const deps = getDeps()
+    return deps.applicationService.submitSystemRequest(
+      {
+        system_code: 'NEWAPP',
+        name: '新应用',
+        owner_empnos: ['DEV001', 'E2'],
+        reason: '业务需要',
+        ...body,
+      } as never,
+      'DEV001',
+    ).id
+  }
+
+  test('列表默认全部、可按 status 过滤；通过 → 建档（active、负责人随申请）并回填 system_id；重复审批 → 409', async () => {
+    const tk = await token()
+    const id = await seedRequest()
+    expect((await listSystemRequests(authed('http://x/api/admin/system-requests?status=bogus', 'GET', tk))).status).toBe(400)
+
+    const pending = await (await listSystemRequests(authed('http://x/api/admin/system-requests?status=pending', 'GET', tk))).json()
+    expect(pending.requests.map((x: { id: number }) => x.id)).toEqual([id])
+
+    const approved = await approveSystemRequest(authed(`http://x/api/admin/system-requests/${id}/approve`, 'POST', tk), ctxId(id))
+    expect(approved.status).toBe(200)
+    const { systemId } = await approved.json()
+
+    const deps = getDeps()
+    const sys = deps.systems.getById(systemId)!
+    expect(sys).toMatchObject({ system_code: 'NEWAPP', name: '新应用', status: 'active', origin: 'platform' })
+    expect(deps.systemOwners.listBySystem(systemId)).toEqual(['DEV001', 'E2'])
+    expect(deps.systemRequests.getById(id)).toMatchObject({ status: 'approved', decided_by: 'admin', system_id: systemId })
+
+    const all = await (await listSystemRequests(authed('http://x/api/admin/system-requests', 'GET', tk))).json()
+    expect(all.requests).toHaveLength(1)
+    expect((await approveSystemRequest(authed(`http://x/api/admin/system-requests/${id}/approve`, 'POST', tk), ctxId(id))).status).toBe(409)
+    expect((await approveSystemRequest(authed(`http://x/api/admin/system-requests/999999/approve`, 'POST', tk), ctxId(999999))).status).toBe(404)
+  })
+
+  test('提交后编码被管理端占用 → 审批 409 且不建档；驳回需原因 → 200 并记录原因；非 pending 驳回 → 409', async () => {
+    const tk = await token()
+    const id1 = await seedRequest({ system_code: 'RACE' })
+    getDeps().applicationService.adminCreateSystem({ system_code: 'RACE', name: '抢先建档', owner_empnos: ['admin'] }, 'admin')
+    const conflict = await approveSystemRequest(authed(`http://x/api/admin/system-requests/${id1}/approve`, 'POST', tk), ctxId(id1))
+    expect(conflict.status).toBe(409)
+    expect((await conflict.json()).error).toMatch(/系统编码已存在/)
+    expect(getDeps().systems.list()).toHaveLength(1)
+
+    const id2 = await seedRequest({ system_code: 'REJ' })
+    expect((await rejectSystemRequest(authed(`http://x/api/admin/system-requests/${id2}/reject`, 'POST', tk, {}), ctxId(id2))).status).toBe(400)
+    const rejected = await rejectSystemRequest(authed(`http://x/api/admin/system-requests/${id2}/reject`, 'POST', tk, { reason: '重复系统' }), ctxId(id2))
+    expect(rejected.status).toBe(200)
+    expect(getDeps().systemRequests.getById(id2)).toMatchObject({ status: 'rejected', reject_reason: '重复系统' })
+    expect(getDeps().systems.getByCode('REJ')).toBeUndefined()
+    expect((await rejectSystemRequest(authed(`http://x/api/admin/system-requests/${id2}/reject`, 'POST', tk, { reason: 'x' }), ctxId(id2))).status).toBe(409)
   })
 })

@@ -131,7 +131,7 @@ npm run dev      # http://localhost:3000（申请门户）；/admin/login（管�
 ```
 
 - 申请门户：`/`（经统一应用网关登录后填表，申请人免填姓名/工号；看板**只看自己的**（自己提交的 ∪ 自己负责系统的）；**看不到明文 Key**）。归属系统仅可选**自己负责的系统**（新系统建档已收归管理端，申请门户不再随单建档），申请类型三选一（新增 / 续期 / 撤销），逐模型可设不同到期日（留空=长期）。
-- 「我的系统」：`/my-systems`（登录用户查看自己负责的系统与消费者状态，按需揭示/复制自己系统的明文 Key；替代管理员线下转交）。
+- 「我的系统」：`/my-systems`（登录用户查看自己负责的系统与消费者状态，按需揭示/复制自己系统的明文 Key，并按已授权模型生成 **CURL 验证示例**一键复制——网关地址由管理员在「模型目录」页配置，未配置时弹层留输入槽位由用户自行填写；替代管理员线下转交）。页面下方可**申请新建系统**（管理员在「系统申请」页审批，通过即建档）。
 - 管理端：`/admin/login` 登录（JWT 存 localStorage）→
   - `/admin`：审批队列（展示「系统当前权限 → 本次变更」+ 新系统待确认提示）+ 同步异常卡（总览已迁至「数据看板」）。
   - `/admin/dashboard`：**数据看板**（导航位于系统管理与申请审批之间）——统计窗口支持预设（近 1/7/30/90/180/365 天）与**自定义 1–366 天**（锚定数据截止日）；全局总览（Token 与**调用量** TopN 消费者、按业务系统用量、即将到期）+ 单系统下钻（点击系统名或经系统选择器，URL `?system=<id>` 承载，展示该系统完整用量图表：趋势/自然月/按模型，趋势随窗口与粒度取数）；图表面板可**导出当前窗口+粒度的趋势 CSV**（UTF-8 BOM，Excel/WPS 直开）。
@@ -207,7 +207,7 @@ kubectl logs -l app=higress-consumer-portal | grep usage-rollup  # 应见 "[usag
 - **到期自动回收**：服务启动时 `instrumentation.register()` 拉起 Reaper，每 `EXPIRY_SCAN_INTERVAL_MIN` 分钟扫描到期权限，从对应模型路由名单移除并置 `expired`；**不删除系统消费者身份**。回收为最终一致（受扫描间隔与网关配置传播延迟影响），回收失败会展示并告警，本期不承诺秒级或控制面宕机时强制 TTL。
 - **一致性巡检**：`ConsistencyScheduler` 每 10 分钟以 DB 中有效授权为期望态，比对各受管模型路由（**含当前授权数为零的路由**）的 `authConfig` 名单：本地有而网关无→自动补写（自愈，失败降级告警）；网关有而本地无的**未知身份仅告警不删除**（不按名称前缀批量删，可能是运维手工添加）。**已认领的外部接入消费者**虽已在本地 `consumers` 表（故属「已知身份」），但因其只读、由 Higress 侧管理，巡检**绝不将其从路由名单移除**（否则共享路由上的外部业务流量会被每 10 分钟切断）。结果落 `audit_logs` `action='consistency_check'`，有漂移时日志级别 `warn`。
 - **审批与同步解耦**：审批结果、权限更新、待办标记、审计在同一 SQLite 事务提交，网络请求不在事务内。批准后触发统一同步服务；同步开通失败不退回待审批、不删已批记录，界面提供重试入口（`/api/admin/grants/retry`）。
-- **schema 版本守卫**：`openDb` 读 `PRAGMA user_version`（当前要求 `REQUIRED_SCHEMA_VERSION=6`）。全新库→执行 `schema.sql` 建表并写 `user_version=6`；旧库按链路逐版自动迁移（加列/加表，均幂等、数据保留、无需换库）：v1→v2 加 `origin` 列 → v3 加日汇总三表 → v4 加任务历史表 → v5 品牌文案列 → **v6 新增 `system_owners` 多负责人表**（从 `business_systems.owner_empno` 首工号回填）。其余版本不匹配（含更早的 v0 旧结构、未来版本 >6）→**抛「schema 版本不兼容」，不自动清空或破坏性升级**。
+- **schema 版本守卫**：`openDb` 读 `PRAGMA user_version`（当前要求 `REQUIRED_SCHEMA_VERSION=7`）。全新库→执行 `schema.sql` 建表并写 `user_version=7`；旧库按链路逐版自动迁移（均幂等、数据与主键保留、无需换库）：v1→v2 加 `origin` 列 → v3 加日汇总三表 → v4 加任务历史表 → v5 存量日汇总取整 → v6 新增 `system_owners` 多负责人表（从 `business_systems.owner_empno` 首工号回填）→ **v7 重建 `model_catalog`**（`route_name` 由列级 UNIQUE 改为仅约束启用模型的部分唯一索引，解决「禁用写错 model_key 的条目后新建条目无法绑定同一路由」）并新增 `system_requests`、`app_settings` 两表。其余版本不匹配（含更早的 v0 旧结构、未来版本 >7）→**抛「schema 版本不兼容」，不自动清空或破坏性升级**。
 - **用量统计（T+1 日汇总）**：用量按 **T+1 日汇总落 SQLite**（`daily_usage_rollups`），看板只读日汇总；Prometheus 降为**采集源**。`UsageRollupScheduler`（node-cron，内嵌单副本进程）每日结算前一闭合日、近 7 日重算吸收迟到数据、缺口重试；首次启动 **bootstrap** 回填上游可恢复的全部历史（受 retention 限制），经**影子校验**（与实时 Prometheus 对比、容差内）通过后才置 `complete` 并切换看板读源；校验未通过则 `blocked`、看板回退实时数据并告警，绝不静默切换。**retention 兼容**：可回溯左端（available_from）受上游保留期限制，早于该日的数据已过保留期、不可恢复（看板标注「可归档起始」，不会把不可恢复误显示为「当期无用量」）。**手工重建**：管理端「统计数据状态」卡（`/admin/dashboard` 底部）展示 bootstrap 进度/数据截至/可归档起始/来源保留期/最后错误，并支持手工重建**近 N 天**（预设 5/15/30 + 自定义天数，前端按状态带回的 `rebuild_to` 锚点换算为截止昨日的 from/to 区间；服务端校验结束日不晚于昨日、跨度 ≤366 天），重建成功后重新影子校验、通过则恢复自动读日汇总（含 blocked→complete 恢复）。**若某采集失败日已滑出上游保留期**（早于可恢复边界，bootstrap 与每日结算均以该边界为下界、不再重采），台账级门控会持续压住 `blocked`；此时对该日发起手工重建，`collectRange` 会将其标记为 `source_unavailable`（不再计为失败），门控随即放行。**任务级执行历史**：每次采集任务（bootstrap/scheduled/retry/manual）另落一行 `usage_rollup_jobs`（起止时间、触发者 actor、区间、天数、成功/失败/过期计数、终态、错误文案、当次异常日快照），仅供管理端 `/admin/rollups` 展示与排查，**不参与权限与读源判定**（有效期与状态仍以 `usage_rollup_state`/台账为唯一事实源）；写入为 best-effort（落库失败仅 `console.error`，不影响采集与结算）；进程重启遗留的 running 行由调度器启动时自愈标记为失败。除 Token 外同时统计**调用量（请求数）**：趋势、按模型与全局 TopN。粒度为日/周/月（**已移除小时粒度**）；月维度按自然月分组、归属按桶起点回标。不做申请单级归因，避免多张申请重复计算同一份用量。
 - **系统建档与手动授权**：新系统建档已收归管理端（`POST /api/admin/systems`，支持多负责人工号数组），申请门户只能基于**自己负责的系统**提交、不再随单建档。管理员可在系统详情页手动**新增/改期/撤销**模型权限，每次变更同样生成 `admin` 发起的申请单 + 前后快照留痕，并在首次授权时懒开通该系统唯一消费者与 Key。管理员改期不受「不得缩短」限制（可缩短、可转长期），但仍拒绝**已过期**的到期日。
 - **数据备份**：SQLite 位于 PVC，按集群常规 PVC/快照策略备份即可。
@@ -218,7 +218,10 @@ kubectl logs -l app=higress-consumer-portal | grep usage-rollup  # 应见 "[usag
 
 **用户面（统一应用网关注入 `X-Employeenum`，无头→401；工号由服务端从可信头注入，身份字段不随单提交）**
 - `GET /api/me` — 当前登录用户 `{empno}`。
-- `GET /api/me/systems` — 自己负责的系统 + 各自 consumer 摘要（掩码，无明文）。
+- `GET /api/me/systems` — 自己负责的系统 + 各自 consumer 摘要（掩码，无明文）+ `model_keys`（当前有效权限的模型名，供 CURL 示例选择）。
+- `GET /api/me/gateway` — 管理端配置的 Higress 网关地址 `{gateway_url|null}`（未配置为 null）。
+- `POST /api/me/system-requests` — 提交新建系统申请 `{system_code, name, owner_empnos: string[], reason?}` → 201 `{id}`；编码已存在或同编码已有待审批申请→400。审批通过前不建档。
+- `GET /api/me/system-requests` — 本人提交的系统申请列表 `{requests}`（含状态、驳回原因、通过后的 `system_id`）。
 - `GET /api/me/consumers/[id]/credential` — 负责人按需揭示自己系统的明文 Key：id 非法→400、不存在→404、非负责人→403、成功 200 `{consumer_name, credential|null}` 并审计 `reveal_credential`。
 - `POST /api/applications` — 提交申请（仅限自己负责的系统，服务端校验），返回 `{id, systemId, systemStatus}`（**不含 Key**）。body 经共享 `submitApplicationSchema` 校验：归属系统 `system_id` **必填**（正整数；不再接受 `new_system`，建档收归管理端）、`request_type`（add/renew/revoke）、逐模型 `items[{model_id, requested_expires_at|null}]`。
 - `GET /api/applications?status=&page=&pageSize=` — 「我的」看板（自己提交的 ∪ 自己负责系统的；不含姓名，仅工号；剔除密钥与内部快照）。
@@ -250,6 +253,10 @@ kubectl logs -l app=higress-consumer-portal | grep usage-rollup  # 应见 "[usag
 - `GET /api/admin/metrics/rollups/jobs?type=&status=&page=&pageSize=` — 任务级执行历史（`/admin/rollups` 看板数据源）：`{items,total,page,pageSize}`，`items` 为 `usage_rollup_jobs` 行原样返回（`detail` 是异常日快照的 JSON **字符串**，由前端展开时解析），按 `started_at DESC` 排序。`type` 仅 `bootstrap|scheduled|retry|manual`、`status` 仅 `running|success|partial|failed`（缺省=不过滤；非白名单值含空串→400）；`page`/`pageSize` 须为 ≥1 整数（默认 1/20，`pageSize` 上限 100 并回传生效值，非法→400）。
 - `GET /api/admin/grants/failed` — 待补偿/失败的同步项（含 consumer_name/model_key/route_name/system）。
 - `POST /api/admin/grants/retry` — 触发统一同步服务处理全部待办，返回 SyncResult。
-- `GET|POST /api/admin/models`、`PATCH /api/admin/models/[id]` — 模型目录读写（每模型绑定唯一路由）。
+- `GET|POST /api/admin/models`、`PATCH /api/admin/models/[id]` — 模型目录读写。路由唯一性只约束**启用中**的模型：与另一启用模型撞路由→400（可读错误）；已禁用模型占用的路由可直接复用。
+- `GET|PUT /api/admin/settings` — 平台设置读写 `{gateway_url|null}`（用户端 CURL 示例使用的网关地址；PUT 传 null/空串=清除；非法 URL→400）。
+- `GET /api/admin/system-requests?status=` — 新建系统申请列表（审批队列，`status` 可选 pending|approved|rejected）。
+- `POST /api/admin/system-requests/[id]/approve` — 审批通过并建档（`active`、负责人为申请填写的工号）→ 200 `{ok, systemId}`；非 pending 或编码已被占用→409、不存在→404。
+- `POST /api/admin/system-requests/[id]/reject` — 驳回 `{reason}`（必填）→ 200；非 pending→409、缺原因→400、不存在→404。
 - `GET /api/admin/routes` — 代理 Console 列出全部 AI 路由（供模型目录绑定 `route_name` 下拉）；网关异常→502。
 - `GET /api/admin/overview` — `{topN, topNByRequests, byBusinessSystem, expiringSoon}`（`topN`=Token 用量、`topNByRequests`=调用量，均按消费者排名；其余按系统聚合）。
