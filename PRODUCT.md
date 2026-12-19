@@ -27,7 +27,7 @@ web
 
 - 部署在企业内网 K8s：单副本 Deployment（Recreate 策略 + ReadWriteOnce PVC），后台任务（Reaper / ConsistencyScheduler / UsageRollupScheduler）内嵌进程，单副本是硬约束。
 - 生产已自带 Higress 网关（ai-proxy + ai-statistics + key-auth，每模型独立路由 + 路由级允许名单，空名单默认拒绝）与 Prometheus（retention 约 45 天）。
-- 交付为本地 `make release` 离线包人工安装，无 CI 服务器。
+- 交付为本地 `make offline` 离线包人工安装，无 CI 服务器。
 - 登录限流、TLS、访问控制由 Ingress/Higress 层承担，应用自身不做；公开看板会展示申请人姓名/工号，仅限内网可信环境发布。
 - 时区默认 Asia/Shanghai；短期权限到期时刻为到期日 23:59:59（按时区换算 UTC 存储）。
 

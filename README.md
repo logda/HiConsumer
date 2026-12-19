@@ -115,20 +115,26 @@
 ## 4. 本地开发
 
 ```bash
-npm install
+# 一键：安装依赖 → 生成 .env.local（首次，模板副本）→ 拉起本地 Higress 联调栈（deploy/local）→ 后台启动 dev 服务
+make up              # http://localhost:3000（申请门户）；/admin/login（管理端）
+make logs            # 跟看 dev 服务与联调栈日志
+make down            # 一键停止
+```
 
-# 备齐环境变量（示例，亦可写入 .env.local）
+首次 `make up` 生成的 `.env.local` 需按本地联调栈填写后再重启（`make down && make up`），关键项示例：
+
+```bash
 export SQLITE_PATH="./data/app.sqlite"
 export CONSOLE_URL="http://localhost:8001"
 export CONSOLE_ADMIN_USER="admin"
-export CONSOLE_ADMIN_PASSWORD="change-me"
+export CONSOLE_ADMIN_PASSWORD="change-me"      # 与 deploy/local/higress.env 一致
 export PROMETHEUS_URL="http://localhost:9090"
 export ADMIN_USERNAME="admin"
 export ADMIN_PASSWORD="admin123"
 export JWT_SECRET="dev-secret-change-me"
-
-npm run dev      # http://localhost:3000（申请门户）；/admin/login（管理端）
 ```
+
+不用联调栈时也可直接 `npm run dev` 前台运行（Ctrl-C 即停）。
 
 - 申请门户：`/`（经统一应用网关登录后填表，申请人免填姓名/工号；看板**只看自己的**（自己提交的 ∪ 自己负责系统的）；**看不到明文 Key**）。归属系统仅可选**自己负责的系统**（新系统建档已收归管理端，申请门户不再随单建档），申请类型三选一（新增 / 续期 / 撤销），逐模型可设不同到期日（留空=长期）。
 - 「我的系统」：`/my-systems`（登录用户查看自己负责的系统与消费者状态，按需揭示/复制自己系统的明文 Key，并按已授权模型生成 **CURL 验证示例**一键复制——网关地址由管理员在「模型目录」页配置，未配置时弹层留输入槽位由用户自行填写；替代管理员线下转交）。页面下方可**申请新建系统**（管理员在「系统申请」页审批，通过即建档）。
@@ -147,6 +153,7 @@ npm run dev      # http://localhost:3000（申请门户）；/admin/login（管�
 ```bash
 npm test              # vitest run（全量单测 + 冒烟）
 npx tsc --noEmit      # 类型检查
+make ci               # 以上两项一键执行（合并前门禁）
 npm run build         # Next 生产构建（页面静态、API 路由 force-dynamic）
 ```
 
@@ -155,6 +162,11 @@ npm run build         # Next 生产构建（页面静态、API 路由 force-dyna
 ## 5. 构建镜像
 
 ```bash
+# 一键离线交付包：质量门禁 → 构建生产镜像 → 组装离线包 + SHA256 自检 → dist/higress-consumer-portal-<版本>-offline.tar.gz
+# 部署到统一应用网关时须带 BASE_PATH=/<应用ID>（构建期烘进镜像，运行期不可改）
+make offline
+
+# 仅构建镜像（不打包）
 docker build -t <your-registry>/higress-consumer-portal:<tag> .
 docker push <your-registry>/higress-consumer-portal:<tag>
 ```

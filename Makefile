@@ -1,20 +1,18 @@
-# Higress 系统级模型授权管理系统 —— 本地 CI/CD 一体化 Makefile
+# Higress 系统级模型授权管理系统 —— Makefile
 #
-# 交付模型（无 CI 服务器）：本地 make 打包 → 生成离线包(tar.gz) → 人工传到生产 Linux → install.sh
+# 交付模型（无 CI 服务器）：本地 make offline 打包 → 生成离线包(tar.gz) → 人工传到生产 Linux → install.sh
 # 生产环境已自带一套 Higress 网关，故本流水线只交付【主应用】(Next.js consumer portal)；
-# deploy/local/single-image 的网关三合一镜像仅供本地联调，不进生产交付（见“本地联调栈”区）。
-#
-# 流水线分层：
-#   CI 阶段（质量门禁）： make ci      = typecheck + test + build
-#   CD 阶段（构建交付）： make offline = docker-build + 组装离线包 + SHA256
-#   一条龙：             make release = ci + offline + verify
+# deploy/local 的联调栈与网关三合一镜像仅供本地开发，不进生产交付。
 #
 # 常用：
-#   make help           查看所有目标
-#   make install dev    本地开发
-#   make ci             仅跑质量门禁（供人工/外部系统调用）
-#   make release        完整流水线：校验 + 打包 + 自检
-#   make verify         校验已生成离线包的完整性
+#   make up        一键起开发环境（依赖 + .env.local + 本地 Higress 联调栈 + dev 服务）
+#   make down      一键停开发环境
+#   make logs      跟看 dev 服务与联调栈日志
+#   make ci        质量门禁：typecheck + test（合并前必须全绿）
+#   make offline   一键出离线包：ci + 构建镜像 + 组装离线包 + SHA256 自检
+#   make clean     清理构建产物
+#
+# 本地网关三合一镜像（低频，非生产交付）：bash deploy/local/single-image/build.sh
 #
 # 可覆盖变量（make VAR=值 或 环境变量）：
 #   IMAGE=higress-consumer-portal  镜像名
@@ -40,9 +38,9 @@ VERSION    ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo d
 GIT_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_TIME := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
-FULL_IMAGE   := $(IMAGE):$(TAG)
-BUNDLE_NAME  := $(IMAGE)-$(VERSION)-offline
-BUNDLE_DIR   := $(DIST)/$(BUNDLE_NAME)
+FULL_IMAGE    := $(IMAGE):$(TAG)
+BUNDLE_NAME   := $(IMAGE)-$(VERSION)-offline
+BUNDLE_DIR    := $(DIST)/$(BUNDLE_NAME)
 BUNDLE_TARBALL := $(DIST)/$(BUNDLE_NAME).tar.gz
 
 # OCI 标准 label：版本/修订/构建时间随镜像走，生产可 docker inspect 溯源
@@ -55,13 +53,16 @@ LABELS := --label org.opencontainers.image.title=$(IMAGE) \
 # 本地联调用的 Higress all-in-one 栈（三容器 compose）
 COMPOSE_FILE := deploy/local/docker-compose.yml
 COMPOSE      := docker compose -f $(COMPOSE_FILE)
-# 本地联调用的网关三合一单镜像（single-image，非生产交付）
-SINGLE_IMAGE_DIR := deploy/local/single-image
-
 # 联调栈启动前置检查用：Console env 文件与发布到宿主的端口（须与 docker-compose.yml 的 ports 保持一致）
 HIGRESS_ENV         := deploy/local/higress.env
 HIGRESS_ENV_EXAMPLE := deploy/local/higress.env.example
 STACK_PORTS         := 8001 8080 8443 15020 9090
+
+# dev 服务运行时文件（PID / 日志）与端口（须与 next dev 默认端口一致）
+RUN_DIR  := .run
+DEV_PID  := $(RUN_DIR)/dev.pid
+DEV_LOG  := $(RUN_DIR)/dev.log
+DEV_PORT := 3000
 
 # 离线包内附带的 K8s 清单（不含 secret.yaml：真实凭证不入库、不打包）
 DEPLOY_FILES := pvc.yaml configmap.yaml secret.example.yaml deployment.yaml service.yaml
@@ -70,90 +71,89 @@ DEPLOY_FILES := pvc.yaml configmap.yaml secret.example.yaml deployment.yaml serv
 SHA256 := $(shell command -v sha256sum >/dev/null 2>&1 && echo sha256sum || echo "shasum -a 256")
 
 .DEFAULT_GOAL := help
-.PHONY: help install dev typecheck test build \
-        stack-check stack-up stack-down stack-logs stack-image \
-        ci docker-build offline package verify release clean
-
-## —— 本地开发 ——
+.PHONY: help up down logs ci offline clean
 
 help: ## 显示本帮助
 	@awk 'BEGIN{FS=":.*##"; printf "\n可用目标：\n"} \
-		/^[a-zA-Z_-]+:.*##/ {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
-	@printf "\n变量： IMAGE=%s  TAG=%s  VERSION=%s  PLATFORM=%s  DIST=%s\n  镜像： %s\n  离线包： %s\n\n" \
-		"$(IMAGE)" "$(TAG)" "$(VERSION)" "$(PLATFORM)" "$(DIST)" "$(FULL_IMAGE)" "$(BUNDLE_TARBALL)"
+		/^[a-zA-Z_-]+:.*##/ {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@printf "\n变量： IMAGE=%s  TAG=%s  VERSION=%s  PLATFORM=%s  BASE_PATH=%s\n  镜像： %s\n  离线包： %s\n\n" \
+		"$(IMAGE)" "$(TAG)" "$(VERSION)" "$(PLATFORM)" "$(if $(BASE_PATH),$(BASE_PATH),无前缀)" "$(FULL_IMAGE)" "$(BUNDLE_TARBALL)"
 
-install: ## 安装依赖（npm ci）
-	npm ci
+## —— 开发环境：一键起停 ——
 
-dev: ## 启动本地开发服务（http://localhost:3000）
-	npm run dev
-
-typecheck: ## TypeScript 类型检查（tsc --noEmit）
-	npx tsc --noEmit
-
-test: ## 运行单元/冒烟测试（vitest run）
-	npm test
-
-build: ## Next.js 生产构建（next build）
-	npm run build
-
-## —— 本地联调栈（非生产交付）——
-
-stack-check: ## 联调栈启动前置检查（higress.env 存在 + 宿主端口未被其它进程占用）
+up: ## 一键起开发环境（依赖 + .env.local + 本地 Higress 联调栈 + dev 服务，均后台运行）
+	@command -v docker >/dev/null 2>&1 || { echo "✗ 未安装 docker"; exit 1; }
+	@if [ ! -d node_modules ]; then echo "==> 安装依赖"; npm ci; fi
+	@if [ ! -f .env.local ]; then cp .env.example .env.local; echo "==> 已从 .env.example 生成 .env.local，请按需填写后重启（make down && make up）"; fi
 	@test -f $(HIGRESS_ENV) || { \
 		echo "✗ 缺少 $(HIGRESS_ENV)"; \
 		echo "  请先基于模板创建并按需填写： cp $(HIGRESS_ENV_EXAMPLE) $(HIGRESS_ENV)"; \
 		exit 1; \
 	}
-	@echo "==> higress.env 就绪： $(HIGRESS_ENV)"
-	@running=$$($(COMPOSE) ps --status running -q 2>/dev/null | wc -l | tr -d ' ' || true); \
-	if [ "$${running:-0}" -gt 0 ] 2>/dev/null; then \
-		echo "==> 检测到联调栈已在运行（$$running 个容器），跳过端口检查（up -d 幂等）"; \
-		exit 0; \
+	@mkdir -p $(RUN_DIR)
+	@if [ -f $(DEV_PID) ] && kill -0 "$$(cat $(DEV_PID))" 2>/dev/null; then \
+		echo "==> dev 服务已在运行 (PID $$(cat $(DEV_PID)))，日志： $(DEV_LOG)"; dev_running=1; \
+	else \
+		rm -f $(DEV_PID); dev_running=0; \
 	fi; \
+	stack_running=$$($(COMPOSE) ps --status running -q 2>/dev/null | grep -c . || true); \
 	conflict=0; \
-	for p in $(STACK_PORTS); do \
-		pid=$$(lsof -nP -iTCP:$$p -sTCP:LISTEN -t 2>/dev/null | head -1 || true); \
+	check_port() { \
+		pid=$$(lsof -nP -iTCP:$$1 -sTCP:LISTEN -t 2>/dev/null | head -1 || true); \
 		if [ -n "$$pid" ]; then \
 			cmd=$$(ps -o comm= -p "$$pid" 2>/dev/null | xargs basename 2>/dev/null || echo unknown); \
-			echo "✗ 端口 $$p 已被占用： PID=$$pid ($$cmd)"; \
-			conflict=1; \
+			echo "✗ 端口 $$1 已被占用： PID=$$pid ($$cmd)"; conflict=1; \
 		fi; \
-	done; \
+	}; \
+	if [ "$$dev_running" -eq 0 ]; then check_port $(DEV_PORT); fi; \
+	if [ "$$stack_running" -eq 0 ]; then for p in $(STACK_PORTS); do check_port $$p; done; fi; \
 	if [ "$$conflict" -ne 0 ]; then \
 		echo ""; \
-		echo "  以上端口被其它进程占用，stack-up 会失败（bind: address already in use）。"; \
-		echo "  请确认可安全停止后释放端口（如 kill <PID>），再重试 make stack-up。"; \
+		echo "  以上端口被其它进程占用，make up 会失败（bind: address already in use）。"; \
+		echo "  请确认可安全停止后释放端口（如 kill <PID>），再重试 make up。"; \
 		exit 1; \
 	fi; \
-	echo "==> 端口检查通过： $(STACK_PORTS) 均空闲"
+	$(COMPOSE) up -d; \
+	if [ "$$dev_running" -eq 0 ]; then \
+		(nohup npm run dev > $(DEV_LOG) 2>&1 & echo $$! > $(DEV_PID)); \
+		echo "==> 正在等待 dev 服务监听 $(DEV_PORT) 端口..."; \
+		for i in $$(seq 1 60); do \
+			lsof -nP -iTCP:$(DEV_PORT) -sTCP:LISTEN -t >/dev/null 2>&1 && break; sleep 1; \
+		done; \
+	fi
+	@echo "==> 申请门户： http://localhost:$(DEV_PORT)   管理端： http://localhost:$(DEV_PORT)/admin/login"
+	@echo "    Higress Console: http://localhost:8001  网关: http://localhost:8080  Prometheus: http://localhost:9090"
+	@echo "    日志： make logs   停止： make down"
 
-stack-up: stack-check ## 起本地 Higress 联调栈（deploy/local compose，三容器）
-	$(COMPOSE) up -d
-	@echo "==> Higress Console: http://localhost:8001  网关: http://localhost:8080  Prometheus: http://localhost:9090"
+down: ## 一键停开发环境（dev 服务 + 本地联调栈）
+	@if [ -f $(DEV_PID) ]; then \
+		pid=$$(cat $(DEV_PID)); \
+		pkill -P $$pid 2>/dev/null || true; kill $$pid 2>/dev/null || true; \
+		rm -f $(DEV_PID); echo "==> 已停止 dev 服务 (PID $$pid)"; \
+	fi
+	@$(COMPOSE) down
+	@echo "==> 已停止本地联调栈"
 
-stack-down: ## 停本地 Higress 联调栈
-	$(COMPOSE) down
+logs: ## 跟看 dev 服务与联调栈日志（Ctrl-C 退出）
+	@test -f $(DEV_LOG) || { echo "缺少 $(DEV_LOG)，请先 make up"; exit 1; }
+	@tail -n 20 -f $(DEV_LOG) & t=$$!; \
+	$(COMPOSE) logs -f --tail 20 & c=$$!; \
+	trap 'kill $$t $$c 2>/dev/null; exit 0' INT TERM; \
+	wait
 
-stack-logs: ## 查看本地 Higress 栈日志（Ctrl-C 退出）
-	$(COMPOSE) logs -f
+## —— 质量门禁 ——
 
-stack-image: ## 构建本地网关三合一单镜像（single-image；仅本地联调，生产已有 Higress 不需此包）
-	PLATFORM=$(PLATFORM) bash $(SINGLE_IMAGE_DIR)/build.sh
-	@echo "==> 本地网关镜像与其离线包见 $(SINGLE_IMAGE_DIR)/dist/（非生产交付物）"
+ci: ## 质量门禁：typecheck + test（合并前必须全绿）
+	npx tsc --noEmit
+	npm test
+	@echo "==> ci 通过：typecheck + test  (VERSION=$(VERSION) COMMIT=$(GIT_COMMIT))"
 
-## —— CI 阶段：质量门禁 ——
+## —— 一键离线交付包 ——
 
-ci: typecheck test build ## CI：typecheck + test + build（供人工/外部系统调用）
-	@echo "==> ci 通过：typecheck + test + build  (VERSION=$(VERSION) COMMIT=$(GIT_COMMIT))"
-
-## —— CD 阶段：构建镜像 + 离线交付包 ——
-
-docker-build: ## 构建生产镜像（IMAGE:TAG，--platform=PLATFORM，注入溯源 label；BASE_PATH 烘进构建期）
+offline: ci ## 一键出离线包：ci + 构建镜像 + 组装离线包 + SHA256 自检 → DIST/IMAGE-VERSION-offline.tar.gz
+	@command -v docker >/dev/null 2>&1 || { echo "✗ 未安装 docker"; exit 1; }
 	docker build --platform=$(PLATFORM) --build-arg BASE_PATH=$(BASE_PATH) $(LABELS) -t $(FULL_IMAGE) .
 	@echo "==> 已构建镜像： $(FULL_IMAGE)  (platform=$(PLATFORM) version=$(VERSION) basePath=$(if $(BASE_PATH),$(BASE_PATH),无前缀))"
-
-offline: docker-build ## CD：打出离线交付包到 DIST/IMAGE-VERSION-offline.tar.gz
 	@rm -rf $(BUNDLE_DIR)
 	@mkdir -p $(BUNDLE_DIR)/deploy
 	docker save $(FULL_IMAGE) -o $(BUNDLE_DIR)/image.tar
@@ -169,22 +169,11 @@ offline: docker-build ## CD：打出离线交付包到 DIST/IMAGE-VERSION-offlin
 	  echo "BUILD_TIME=\"$(BUILD_TIME)\""; \
 	} > $(BUNDLE_DIR)/bundle.env
 	@cd $(BUNDLE_DIR) && $(SHA256) image.tar install.sh bundle.env deploy/*.yaml > SHA256SUMS
+	@cd $(BUNDLE_DIR) && $(SHA256) -c SHA256SUMS
 	@cd $(DIST) && tar czf $(BUNDLE_NAME).tar.gz $(BUNDLE_NAME)
-	@echo "==> 离线包已生成： $(BUNDLE_TARBALL)"
+	@echo "==> 离线包已生成并通过 SHA256 自检： $(BUNDLE_TARBALL)"
 	@echo "    版本溯源： VERSION=$(VERSION) COMMIT=$(GIT_COMMIT) basePath=$(if $(BASE_PATH),$(BASE_PATH),无前缀) BUILT=$(BUILD_TIME)"
 	@echo "    传到生产后： tar xzf $(BUNDLE_NAME).tar.gz && cd $(BUNDLE_NAME) && ./install.sh"
-
-package: offline ## offline 的语义别名（构建镜像 + 打离线包）
-
-verify: ## 校验离线包完整性（解包后 sha256 -c，交付前自检）
-	@test -f $(BUNDLE_TARBALL) || { echo "缺少 $(BUNDLE_TARBALL)，请先 make offline"; exit 1; }
-	@tmp=$$(mktemp -d); \
-	 tar xzf $(BUNDLE_TARBALL) -C $$tmp; \
-	 ( cd $$tmp/$(BUNDLE_NAME) && $(SHA256) -c SHA256SUMS ); \
-	 rm -rf $$tmp
-	@echo "==> 离线包校验通过： $(BUNDLE_TARBALL)"
-
-release: ci offline verify ## 一条龙：CI 门禁 + 构建镜像 + 打离线包 + 自检
 
 ## —— 清理 ——
 

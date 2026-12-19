@@ -23,6 +23,8 @@ deploy/secret.yaml
 # 本地 Higress 验证栈（deploy/local）：容器持久化数据与含密钥的 env-file 不入库
 deploy/local/data/
 deploy/local/higress.env
+# make up 的 dev 服务运行时文件（PID / 日志）
+/.run/
 
 # SDD 执行账本/临时产物（git-ignored scratch）
 .superpowers/

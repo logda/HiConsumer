@@ -52,9 +52,10 @@ deploy/                    # K8s 清单 + 本地联调 compose + 离线安装脚
 ## 环境搭建
 
 ```bash
-npm ci                     # 安装依赖（等价于 make install）
-cp .env.example .env.local # 按需填写；敏感项勿提交
+make up                      # 一键起开发环境（自动 npm ci + 生成 .env.local + 本地 Higress 联调栈 + dev 服务）
 ```
+
+- `make up` 产出的 `.env.local` 是模板副本，`CONSOLE_URL`/`PROMETHEUS_URL` 需指向本地联调栈（`http://localhost:8001`、`http://localhost:9090`），并填写 `CONSOLE_ADMIN_PASSWORD`、`ADMIN_PASSWORD`、`JWT_SECRET` 后 `make down && make up`；敏感项勿提交。
 
 关键环境变量（详见 README 第 3 节）：
 
@@ -67,7 +68,10 @@ cp .env.example .env.local # 按需填写；敏感项勿提交
 ## 开发工作流
 
 ```bash
-npm run dev                # 本地开发服务 http://localhost:3000（申请门户）；/admin/login（管理端）
+make up                     # 后台启动：依赖 + 本地 Higress 联调栈 + dev 服务（http://localhost:3000 申请门户；/admin/login 管理端）
+make logs                   # 跟看 dev 服务与联调栈日志
+make down                   # 一键停止
+npm run dev                 # 不起联调栈、仅前台跑 dev（Ctrl-C 即停）
 ```
 
 - Next 14 需在 `next.config.mjs` 保持 `experimental.instrumentationHook: true`，`instrumentation.register()` 才会拉起后台任务。
@@ -103,15 +107,13 @@ npx tsc --noEmit           # TypeScript 类型检查（strict）
 ## 构建与部署
 
 ```bash
-make ci                    # 质量门禁：typecheck + test + build（合并前必须全绿）
-make build                 # 仅 Next 生产构建（产出 .next/standalone）
-make docker-build          # 构建生产镜像（多阶段 node:20-alpine，非 root，注入溯源 label）
-make offline               # docker-build + 组装离线交付包到 dist/
-make release               # 一条龙：ci + offline + verify
-make clean                 # 清理 .next 与 dist
+make ci                     # 质量门禁：typecheck + test（合并前必须全绿）
+make offline                # 一键出离线交付包到 dist/：ci + 构建生产镜像 + 组装 + SHA256 自检
+make clean                  # 清理 .next 与 dist
 ```
 
-- **交付模型（无 CI 服务器）**：本地 `make release` 打包 → 生成离线包 `tar.gz`（含 SHA256SUMS）→ 人工传到生产 Linux → 执行 `install.sh`。生产已自带 Higress 网关，本流水线只交付主应用。
+- **交付模型（无 CI 服务器）**：本地 `make offline BASE_PATH=/<应用ID>` 打包 → 生成离线包 `tar.gz`（含 SHA256SUMS）→ 人工传到生产 Linux → 执行 `install.sh`。生产已自带 Higress 网关，本流水线只交付主应用。
+- 生产镜像是多阶段 `node:20-alpine`、非 root、注入 OCI 溯源 label；`BASE_PATH` 在 `docker build` 的 `next build` 阶段烘进镜像，运行期不可改。
 - **K8s 部署**：`Deployment replicas:1 + strategy: Recreate`（ReadWriteOnce PVC 独占，滚动更新会死锁）；Service ClusterIP:80 → 容器 3000。清单见 `deploy/`（`pvc/configmap/secret.example/deployment/service`），`secret.yaml` 已在 `.gitignore` 中，勿提交真实凭证。
 - 就绪探针 `/api/models?enabled=1`，存活探针 `/`。启动日志应见 `[reaper] started`、`[consistency] started` 与 `[usage-rollup] started`。
 - `deploy/local` 的网关三合一镜像仅供本地联调，**不进生产交付**。
@@ -131,7 +133,7 @@ make clean                 # 清理 .next 与 dist
 
 ## PR 指南
 
-- 合并前必须通过：`make ci`（= `npx tsc --noEmit` + `npm test` + `npm run build`）。
+- 合并前必须通过：`make ci`（= `npx tsc --noEmit` + `npm test`）。
 - 提交信息遵循 Conventional Commits（`feat:` / `fix:` / `refactor:` / `docs:` / `test:` 等）。
 - 改动业务逻辑须同步更新 `tests/` 下对应用例；改动对 Higress/Prometheus 的契约须同步更新 README 第 2 节的「部署前人工验证清单」。
 - 不要把 `secret.yaml`、`.env.local`、`data/*.sqlite` 或 `dist/` 产物提交入库。
