@@ -55,7 +55,7 @@ deploy/                    # K8s 清单 + 本地联调 compose + 离线安装脚
 make up                      # 一键起开发环境（自动 npm ci + 生成 .env.local + 本地 Higress 联调栈 + dev 服务）
 ```
 
-- `make up` 产出的 `.env.local` 是模板副本，`CONSOLE_URL`/`PROMETHEUS_URL` 需指向本地联调栈（`http://localhost:8001`、`http://localhost:9090`），并填写 `CONSOLE_ADMIN_PASSWORD`、`ADMIN_PASSWORD`、`JWT_SECRET` 后 `make down && make up`；敏感项勿提交。
+- `make up` 产出的 `.env.local` 是模板副本，`CONSOLE_URL`/`PROMETHEUS_URL` 需指向本地联调栈（`http://localhost:8001`、`http://localhost:19090`），并填写 `CONSOLE_ADMIN_PASSWORD`、`ADMIN_PASSWORD`、`JWT_SECRET` 后 `make down && make up`；敏感项勿提交。
 
 关键环境变量（详见 README 第 3 节）：
 

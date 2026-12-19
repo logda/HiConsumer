@@ -1,7 +1,7 @@
 # 本地验证栈：Higress all-in-one（网关 + Console + ai-proxy/ai-statistics/model-router）+ 独立 Prometheus。
 #
 # 为什么不用 o11y 镜像内置的 Prometheus：它只监听容器内 localhost:9090、走 /prometheus 反代、
-# retention 仅 6h，与本项目 .env.local 里 PROMETHEUS_URL=http://localhost:9090 的直连假设不匹配。
+# retention 仅 6h，与本项目 .env.local 里 PROMETHEUS_URL 直连宿主端口的假设不匹配。
 # 这里改为独立 Prometheus 容器，直连网关指标端口 15020(/stats/prometheus)，retention 30d，端口对齐 9090。
 #
 # 端口（均绑定 127.0.0.1，仅本机可访问）：
@@ -9,7 +9,7 @@
 #   8080  Higress 网关 HTTP（AI 路由：POST /v1/chat/completions）
 #   8443  Higress 网关 HTTPS
 #   15020 网关 Envoy 指标（供 Prometheus 抓取；all-in-one 默认不发布，这里显式暴露）
-#   9090  Prometheus（本项目 PROMETHEUS_URL 指向此处）
+#   19090 Prometheus 容器内 9090（宿主 9090 常被 mihomo 等本地代理占用，故映射到 19090；PROMETHEUS_URL 指向此处）
 services:
   higress:
     image: higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/all-in-one:latest
@@ -61,13 +61,16 @@ services:
     image: prom/prometheus:v2.45.6
     container_name: higress-prometheus-local
     restart: unless-stopped
+    # 镜像默认以 nobody 运行，但 Linux 下 Docker 以 root 创建宿主 bind-mount 目录，
+    # nobody 无法写 /prometheus/queries.active 会 panic 重启；本地联调栈直接以 root 运行。
+    user: root
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=30d
       - --web.listen-address=:9090
     ports:
-      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:19090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./data/prometheus:/prometheus

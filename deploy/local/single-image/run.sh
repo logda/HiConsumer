@@ -35,7 +35,7 @@ docker rm -f "$NAME" >/dev/null 2>&1 || true
 
 echo "==> 启动容器 $NAME"
 # 端口均绑 127.0.0.1，仅本机可访问；如需对外暴露按需改绑定地址。
-#   8001 Console / 8080 网关 HTTP / 8443 网关 HTTPS / 15020 Envoy 指标 / 9090 Prometheus
+#   8001 Console / 8080 网关 HTTP / 8443 网关 HTTPS / 15020 Envoy 指标 / 19090 Prometheus（与 docker-compose.yml 一致）
 docker run -d --name "$NAME" \
   --restart unless-stopped \
   --env-file "$ENV_FILE" \
@@ -43,7 +43,7 @@ docker run -d --name "$NAME" \
   -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:8443:8443 \
   -p 127.0.0.1:15020:15020 \
-  -p 127.0.0.1:9090:9090 \
+  -p 127.0.0.1:19090:9090 \
   -v "$HERE/data":/data \
   -v "$HERE/prometheus-data":/prometheus \
   "$IMAGE"
@@ -52,5 +52,5 @@ echo "==> 已启动。查看进程： docker exec $NAME ps -ef | grep -E 'promet
 echo "    （基础镜像未配 supervisorctl socket，故用 ps 查看；supervisord 仍统一守护各进程）"
 echo "    Console:    http://127.0.0.1:8001"
 echo "    网关 HTTP:  http://127.0.0.1:8080  (POST /v1/chat/completions)"
-echo "    Prometheus: http://127.0.0.1:9090"
+echo "    Prometheus: http://127.0.0.1:19090"
 echo "    日志:       docker exec $NAME tail -f /var/log/higress/prometheus.log"

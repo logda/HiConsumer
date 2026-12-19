@@ -56,7 +56,7 @@ COMPOSE      := docker compose -f $(COMPOSE_FILE)
 # 联调栈启动前置检查用：Console env 文件与发布到宿主的端口（须与 docker-compose.yml 的 ports 保持一致）
 HIGRESS_ENV         := deploy/local/higress.env
 HIGRESS_ENV_EXAMPLE := deploy/local/higress.env.example
-STACK_PORTS         := 8001 8080 8443 15020 9090
+STACK_PORTS         := 8001 8080 8443 15020 19090
 
 # dev 服务运行时文件（PID / 日志）与端口（须与 next dev 默认端口一致）
 RUN_DIR  := .run
@@ -99,11 +99,15 @@ up: ## 一键起开发环境（依赖 + .env.local + 本地 Higress 联调栈 + 
 	stack_running=$$($(COMPOSE) ps --status running -q 2>/dev/null | grep -c . || true); \
 	conflict=0; \
 	check_port() { \
+		if ! (exec 3<>/dev/tcp/127.0.0.1/$$1) 2>/dev/null; then return 0; fi; \
 		pid=$$(lsof -nP -iTCP:$$1 -sTCP:LISTEN -t 2>/dev/null | head -1 || true); \
 		if [ -n "$$pid" ]; then \
 			cmd=$$(ps -o comm= -p "$$pid" 2>/dev/null | xargs basename 2>/dev/null || echo unknown); \
-			echo "✗ 端口 $$1 已被占用： PID=$$pid ($$cmd)"; conflict=1; \
+			echo "✗ 端口 $$1 已被占用： PID=$$pid ($$cmd)"; \
+		else \
+			echo "✗ 端口 $$1 已被占用（占用进程属其它用户，可用 sudo lsof -iTCP:$$1 查看）"; \
 		fi; \
+		conflict=1; \
 	}; \
 	if [ "$$dev_running" -eq 0 ]; then check_port $(DEV_PORT); fi; \
 	if [ "$$stack_running" -eq 0 ]; then for p in $(STACK_PORTS); do check_port $$p; done; fi; \
@@ -122,13 +126,17 @@ up: ## 一键起开发环境（依赖 + .env.local + 本地 Higress 联调栈 + 
 		done; \
 	fi
 	@echo "==> 申请门户： http://localhost:$(DEV_PORT)   管理端： http://localhost:$(DEV_PORT)/admin/login"
-	@echo "    Higress Console: http://localhost:8001  网关: http://localhost:8080  Prometheus: http://localhost:9090"
+	@echo "    Higress Console: http://localhost:8001  网关: http://localhost:8080  Prometheus: http://localhost:19090"
 	@echo "    日志： make logs   停止： make down"
 
 down: ## 一键停开发环境（dev 服务 + 本地联调栈）
 	@if [ -f $(DEV_PID) ]; then \
 		pid=$$(cat $(DEV_PID)); \
-		pkill -P $$pid 2>/dev/null || true; kill $$pid 2>/dev/null || true; \
+		kill_tree() { for c in $$(pgrep -P "$$1" 2>/dev/null || true); do kill_tree "$$c"; done; kill "$$1" 2>/dev/null || true; }; \
+		kill_tree $$pid; \
+		for i in $$(seq 1 50); do \
+			(exec 3<>/dev/tcp/127.0.0.1/$(DEV_PORT)) 2>/dev/null || break; sleep 0.1; \
+		done; \
 		rm -f $(DEV_PID); echo "==> 已停止 dev 服务 (PID $$pid)"; \
 	fi
 	@$(COMPOSE) down
