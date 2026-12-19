@@ -58,6 +58,7 @@ make up                      # 一键起开发环境（自动 npm ci + 生成 .e
 
 - **Node 版本约束**：以 `.nvmrc`（20）为准；`package.json` 的 `engines.node`（`>=20 <23`）配合 `.npmrc` 的 `engine-strict=true`，版本不符时 `npm ci` 直接拒绝（Node 24+ 的 V8 API 与 `better-sqlite3@11` 不兼容）。
 - `make up` 产出的 `.env.local` 是模板副本，`CONSOLE_URL`/`PROMETHEUS_URL` 需指向本地联调栈（`http://localhost:8001`、`http://localhost:19090`），并填写 `CONSOLE_ADMIN_PASSWORD`、`ADMIN_PASSWORD`、`JWT_SECRET` 后 `make down && make up`；敏感项勿提交。
+- **Console 鉴权前提**：Console 的 Basic Auth 默认关闭，compose 已设 `HIGRESS_CONSOLE_ADMIN_BASIC_AUTH_ENABLED=true`；管理员账号不内置，`make up` 会调 `deploy/local/init-console-admin.sh` 按 `.env.local` 幂等初始化（Console 已初始化时密码须与之一致）。两者任一不满足，所有 `/v1/*` 调用都 401 `Login required.`（表现为模型目录「路由列表获取失败（网关同步异常）」、审批同步失败）。
 
 关键环境变量（详见 README 第 3 节）：
 

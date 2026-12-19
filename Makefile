@@ -118,6 +118,8 @@ up: ## 一键起开发环境（依赖 + .env.local + 本地 Higress 联调栈 + 
 		exit 1; \
 	fi; \
 	$(COMPOSE) up -d; \
+	bash deploy/local/init-console-admin.sh \
+	  || echo "⚠ Console 管理员/Basic Auth 未就绪：模型目录路由列表与审批同步会 401，修复后可单独重跑 deploy/local/init-console-admin.sh"; \
 	if [ "$$dev_running" -eq 0 ]; then \
 		(nohup npm run dev > $(DEV_LOG) 2>&1 & echo $$! > $(DEV_PID)); \
 		echo "==> 正在等待 dev 服务监听 $(DEV_PORT) 端口..."; \

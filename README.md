@@ -60,6 +60,7 @@
 > - [ ] **每模型独立 AI 路由 + 路由级 `authConfig` 允许名单**（见下 1）：授权=把系统消费者名写入该模型路由的 `allowedConsumers`，撤权=移出。
 > - [ ] **空允许名单 = 默认拒绝**（见下 1）：`authConfig.enabled=true` 且 `allowedConsumers=[]` 时，任何身份调用该模型均被拒（HTTP 403）。
 > - [ ] **Console REST 字段契约**（见下 2）：`/v1/consumers` 与 `/v1/ai/routes`。
+> - [ ] **Console Basic Auth 已开启且管理员已初始化**（见下 2）：`curl -u "$CONSOLE_ADMIN_USER:$CONSOLE_ADMIN_PASSWORD" "$CONSOLE_URL/v1/ai/routes"` 返回 200 而非 401 `Login required.`。
 > - [ ] **Prometheus `ai_consumer` 标签值 == 本系统 `consumer_name`**（见下 3）。
 > - [ ] **外部消费者导入依赖 `/v1/consumers` 列表项含 `name` 字段**（见下 2）：`GET {CONSOLE_URL}/v1/consumers`（Basic Auth）返回的每个消费者条目须含非空字符串 `name`，作为可认领列表与导入后 `consumer_name`（== Prometheus `ai_consumer`）对齐的依据；缺失将导致外部用量无法归属。
 > - [ ] **上游指标 retention 与 `METRICS_SOURCE_RETENTION_DAYS` 一致**（见下 4）：日汇总首次回填只能归档上游仍留存的历史，配置值应与实际 retention 相符（生产约 45 天），否则看板可回溯左端（available_from）与预期不符。
@@ -78,7 +79,7 @@
    - 授权即把系统消费者名加入目标模型路由 `authConfig.allowedConsumers`（落地为 `key-auth` 的 internal 允许名单）；撤权即移出。
    - **空名单默认拒绝**：`enabled=true` 且名单为空时该模型对所有人 403，杜绝「无授权记录=放行」的绕过。
    - 生产环境每模型精确路由、无通配兜底路由；本地 all-in-one 模板可能自动播种 `.*`/前缀兜底路由，会遮蔽精确路由，验收时需临时移除（属开发环境产物，不代表生产）。
-2. **Higress Console REST API 可达**：`/v1/consumers`（增删查改）与 `/v1/ai/routes`（读写路由及其 `authConfig`），HTTP Basic Auth（管理员账号）。若与实际 Console 版本不符，仅需改 `src/lib/higress/consoleClient.ts`。
+2. **Higress Console REST API 可达**：`/v1/consumers`（增删查改）与 `/v1/ai/routes`（读写路由及其 `authConfig`），HTTP Basic Auth（管理员账号）。Console 的 Basic Auth **默认关闭**，须显式开启 `higress-console.admin.basic-auth.enabled=true`（all-in-one 容器即环境变量 `HIGRESS_CONSOLE_ADMIN_BASIC_AUTH_ENABLED=true`，本地联调栈已配置）；且管理员须已初始化（本地由 `make up` 调 `deploy/local/init-console-admin.sh` 按 `.env.local` 幂等创建；生产经 Console 首启向导创建）。验证：`curl -u "$CONSOLE_ADMIN_USER:$CONSOLE_ADMIN_PASSWORD" "$CONSOLE_URL/v1/ai/routes"` 返回 200——若返回 401 `Login required.`，即 Basic Auth 未开启或管理员未初始化/密码不符。若与实际 Console 版本不符，仅需改 `src/lib/higress/consoleClient.ts`。
 3. **集群已有 Prometheus 在抓取 Higress 网关指标**。`ai-statistics` 依据网关注入的 `X-Mse-Consumer` 头产出带 `ai_consumer` 标签的指标，`ai_consumer` 值即本系统的 `consumer_name`，用于用量对齐。指标前缀 `route_upstream_model_consumer_metric_`（`input_token`/`output_token`/`llm_service_duration`/`llm_duration_count`/`llm_first_token_duration`）。
 4. **Prometheus retention 与 `METRICS_SOURCE_RETENTION_DAYS`**：日汇总首次回填（bootstrap）只能归档上游仍留存的历史，故看板可回溯左端（available_from）受上游 retention 限制。`METRICS_SOURCE_RETENTION_DAYS` 应与上游实际 retention 一致（生产 Higress 当前约 45 天）；未配置时由启动探测（RetentionProbe）自动识别，探测失败回退该配置值。bootstrap 完成后月维度统计可展示超过 retention 的已归档历史——看板始终只读 SQLite 日汇总（左端以 available_from 为准，早于该日的数据已过保留期、不可恢复，看板会标注「可归档起始」而非误显示为「当期无用量」）。
 
@@ -127,7 +128,7 @@ make down            # 一键停止
 export SQLITE_PATH="./data/app.sqlite"
 export CONSOLE_URL="http://localhost:8001"
 export CONSOLE_ADMIN_USER="admin"
-export CONSOLE_ADMIN_PASSWORD="change-me"      # 与 deploy/local/higress.env 一致
+export CONSOLE_ADMIN_PASSWORD="change-me"      # make up 用它初始化本地 Console 管理员；Console 已初始化时须与其现有密码一致
 export PROMETHEUS_URL="http://localhost:19090"
 export ADMIN_USERNAME="admin"
 export ADMIN_PASSWORD="admin123"

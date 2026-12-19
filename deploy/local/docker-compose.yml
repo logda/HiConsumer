@@ -17,6 +17,10 @@ services:
     restart: unless-stopped
     env_file:
       - ./higress.env
+    environment:
+      # Console 的 HTTP Basic Auth 默认关闭（higress-console.admin.basic-auth.enabled=false），
+      # 关闭时 /v1/* 只认 _hi_sess 会话 Cookie，本项目的 Basic Auth 请求会 401 "Login required."。
+      HIGRESS_CONSOLE_ADMIN_BASIC_AUTH_ENABLED: "true"
     ports:
       - "127.0.0.1:8001:8001"
       - "127.0.0.1:8080:8080"
